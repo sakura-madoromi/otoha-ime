@@ -1,10 +1,18 @@
-//! 平台适配层：Linux 严格禁止程序本体覆盖更新，Windows 支持 UAC 静默升级与一键拉起官方卸载器。
+//! 平台适配层：Linux 严格禁止程序本体覆盖更新；Windows 支持 UAC 静默升级与一键卸载，
+//! macOS 支持调用已验签 `.pkg`/`.dmg` 安装器升级与控制面板交互卸载。
 //!
 //! 许可证：GPL-3.0-or-later
 
 use crate::updater::verify::ensure_valid_https_url;
 use anyhow::{Result, bail};
 use std::path::{Path, PathBuf};
+
+/// 为 macOS 后台子进程设置独立进程组，避免随父进程退出或信号广播被连带中断。
+#[cfg(target_os = "macos")]
+pub(crate) fn detach_process_group(cmd: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+    cmd.process_group(0);
+}
 
 /// 返回当前协议约定操作系统标识（`"windows"`、`"macos"` 或 `"linux"`）。
 pub fn current_os() -> &'static str {
@@ -38,14 +46,14 @@ pub fn current_arch() -> &'static str {
     }
 }
 
-/// 当前平台是否允许自动下载并执行程序本体更新（Linux 明确禁用）。
+/// 当前平台是否允许自动下载并执行程序本体更新（Linux 明确禁用，Windows 与 macOS 支持）。
 pub fn can_auto_update_app() -> bool {
-    cfg!(windows)
+    cfg!(any(windows, target_os = "macos"))
 }
 
 /// 当前平台是否允许在 Otoha Studio 控制面板内直接拉起卸载程序。
 pub fn can_uninstall_from_studio() -> bool {
-    cfg!(windows)
+    cfg!(any(windows, target_os = "macos"))
 }
 
 /// 剥离 Windows `std::fs::canonicalize` 返回的 `\\?\` / `\\?\UNC\` 扩展前缀。
@@ -124,7 +132,7 @@ pub fn open_https_url(url: &str) -> Result<()> {
     }
 }
 
-/// 拉起已通过 SHA-256 核验的 Windows Inno Setup 安装包（UAC 提权、跳过默认模型重下并在完成后拉回 Studio 托盘）。
+/// 拉起已通过 SHA-256 核验的程序安装包（Windows 走 UAC 静默升级；macOS 自动清除隔离属性并打开 `.pkg`/`.dmg`）。
 pub fn launch_windows_installer(installer_path: &Path) -> Result<()> {
     #[cfg(windows)]
     {
@@ -137,8 +145,25 @@ pub fn launch_windows_installer(installer_path: &Path) -> Result<()> {
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = installer_path;
-        bail!("macOS 端暂不支持程序本体自动覆盖更新，请使用新版安装包或运行 macos/install.sh 升级")
+        if !installer_path.is_file() {
+            bail!("待执行安装包不存在：{}", installer_path.display());
+        }
+        // 清理可能存在的下载隔离属性，确保本地已通过 SHA-256 校验的安装包可直接由系统安装器打开。
+        let _ = std::process::Command::new("xattr")
+            .args(["-d", "com.apple.quarantine"])
+            .arg(installer_path)
+            .status();
+        let status = std::process::Command::new("/usr/bin/open")
+            .arg(installer_path)
+            .status()
+            .map_err(|e| anyhow::anyhow!("无法调用 macOS 安装程序打开安装包：{e}"))?;
+        if !status.success() {
+            bail!(
+                "macOS 未能打开安装包（退出码：{status}），请手动前往缓存目录打开：{}",
+                installer_path.display()
+            );
+        }
+        Ok(())
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
@@ -236,7 +261,7 @@ fn read_hklm_string(subkey: &str, value_name: &str) -> Option<String> {
     Some(String::from_utf16_lossy(&buf[..end]))
 }
 
-/// 从 Otoha Studio 控制面板直接拉起 Windows 官方卸载向导（UAC 提权）。
+/// 从 Otoha Studio 控制面板直接拉起官方卸载流程（Windows 走 UAC 卸载向导；macOS 弹出原生保留数据确认框并执行清理）。
 pub fn launch_windows_uninstaller() -> Result<()> {
     #[cfg(windows)]
     {
@@ -250,7 +275,84 @@ pub fn launch_windows_uninstaller() -> Result<()> {
     }
     #[cfg(target_os = "macos")]
     {
-        bail!("macOS 端请运行仓库内 macos/uninstall.sh 或手动移除 ~/Library/Input Methods/Otoha.app 卸载")
+        use std::process::{Command, Stdio};
+
+        let ask_script = r#"set btn to button returned of (display dialog "确定要卸载 Otoha 音羽输入法吗？将自动停止后台服务、移除输入法与启动项。" buttons {"取消", "彻底清除数据", "卸载并保留模型"} default button "卸载并保留模型" with title "卸载 Otoha 音羽输入法" with icon caution)
+return btn"#;
+        let out = Command::new("osascript")
+            .args(["-e", ask_script])
+            .output()
+            .map_err(|e| anyhow::anyhow!("无法弹出 macOS 卸载确认对话框：{e}"))?;
+        if !out.status.success() {
+            bail!("已取消卸载");
+        }
+        let choice = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        let purge_data = match choice.as_str() {
+            "卸载并保留模型" => false,
+            "彻底清除数据" => true,
+            _ => bail!("已取消卸载"),
+        };
+
+        // 在独立进程组中延迟执行清理：优先处理需要管理员授权的系统级应用包，
+        // 若用户取消授权或移除受保护目录失败，立即中止并告警，绝不继续执行数据清除。
+        let purge_flag = if purge_data { "1" } else { "0" };
+        let cleanup_script = r#"set -eu
+sleep 0.8
+pkill -x otoha-studio 2>/dev/null || true
+pkill -x Otoha 2>/dev/null || true
+pkill -x otoha-runtime 2>/dev/null || true
+sleep 0.3
+
+NEED_ADMIN=0
+if [ -e "/Library/Input Methods/Otoha.app" ] || [ -e "/Library/Application Support/Otoha" ]; then
+  NEED_ADMIN=1
+fi
+if [ -e "/Applications/Otoha Studio.app" ] && [ ! -w "/Applications" ]; then
+  NEED_ADMIN=1
+fi
+
+if [ "$NEED_ADMIN" = "1" ]; then
+  if ! osascript -e 'do shell script "rm -rf \"/Library/Input Methods/Otoha.app\" \"/Library/Application Support/Otoha\" \"/Applications/Otoha Studio.app\"" with administrator privileges' >/dev/null 2>&1; then
+    osascript -e 'display alert "卸载已中止" message "未获得管理员授权或移除系统目录失败，已保留您的个人配置与模型数据。" as warning' 2>/dev/null || true
+    exit 1
+  fi
+elif [ -e "/Applications/Otoha Studio.app" ]; then
+  if ! rm -rf "/Applications/Otoha Studio.app" 2>/dev/null; then
+    if ! osascript -e 'do shell script "rm -rf \"/Applications/Otoha Studio.app\"" with administrator privileges' >/dev/null 2>&1; then
+      osascript -e 'display alert "卸载已中止" message "移除 /Applications/Otoha Studio.app 失败，已保留您的个人配置与模型数据。" as warning' 2>/dev/null || true
+      exit 1
+    fi
+  fi
+fi
+
+UID_NUM="$(id -u)"
+for plist in "$HOME/Library/LaunchAgents/dev.otoha.worker.plist" "$HOME/Library/LaunchAgents/dev.otoha.studio.plist"; do
+  if [ -f "$plist" ]; then
+    launchctl bootout "gui/$UID_NUM" "$plist" 2>/dev/null || launchctl unload "$plist" 2>/dev/null || true
+    rm -f "$plist"
+  fi
+done
+rm -rf "$HOME/Library/Input Methods/Otoha.app"
+rm -rf "$HOME/Applications/Otoha Studio.app"
+rm -f "$HOME/.local/bin/otoha-runtime"
+rm -f "$HOME/Library/Caches/otoha/worker.sock" "/tmp/otoha/worker.sock"
+
+if [ "${OTOHA_PURGE_DATA:-0}" = "1" ]; then
+  rm -rf "$HOME/.config/otoha" "$HOME/.local/share/otoha" "$HOME/.cache/otoha" "$HOME/Library/Caches/otoha"
+fi
+killall TextInputMenuAgent TextInputSwitcher 2>/dev/null || true
+osascript -e 'display notification "Otoha 音羽输入法已完成卸载。" with title "Otoha 音羽输入法"' 2>/dev/null || true"#;
+
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", cleanup_script])
+            .env("OTOHA_PURGE_DATA", purge_flag)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        detach_process_group(&mut cmd);
+        cmd.spawn()
+            .map_err(|e| anyhow::anyhow!("无法启动 macOS 后台卸载脚本：{e}"))?;
+        Ok(())
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {

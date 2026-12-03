@@ -178,6 +178,7 @@ final class OtohaInputController: IMKInputController {
     private var sawHintShown: Bool = false
 
     private weak var activeClient: (any IMKTextInput)?
+    private var lastValidAnchorRect: NSRect = .zero
 
     override init!(server: IMKServer!, delegate: Any!, client inputClient: Any!) {
         self.wireId = OtohaSharedEngine.shared.allocateWireId()
@@ -961,9 +962,9 @@ final class OtohaInputController: IMKInputController {
             if !shared.ipc.sendOnly(["type": "commit_stats", "event": ev]) {
                 shared.onDisconnect()
             }
-            clearSession(client: client, sendClear: false)
+            clearSession(client: client, sendClear: false, clearMarked: finalCommit.isEmpty)
         } else {
-            clearSession(client: client, sendClear: true)
+            clearSession(client: client, sendClear: true, clearMarked: finalCommit.isEmpty)
         }
 
         insertCommitted(finalCommit, client: client)
@@ -1031,7 +1032,8 @@ final class OtohaInputController: IMKInputController {
         let tail = preeditMapped.text
         let inline = shared.config.inlinePreedit
 
-        // 行内预编辑模式在宿主内展示带下划线的编码；非行内模式仅保留零宽占位或已确认前缀以固定候选窗位置
+        // 行内预编辑模式在宿主内展示带下划线的编码；非行内模式写入零宽空格 U+200B 作为非空标记文本，
+        // 既避免可见空格引起宿主光标抖动，又能确保 Qt6（微信）/ Electron / 终端等宿主维持活跃组合态，不漏出原始拼音字母。
         if let client = client {
             let markedStr: String
             let caretLoc: Int
@@ -1040,8 +1042,7 @@ final class OtohaInputController: IMKInputController {
                 caretLoc = (confirmed as NSString).length
                     + OtohaText.utf16LengthForUtf8Prefix(tail, byteLimit: preeditMapped.cursorUtf8)
             } else {
-                // 在非行内模式下向宿主同步最小标记文本以保持 IMKit 活跃组合态，完整音节切分在悬浮窗顶栏固定展示。
-                markedStr = confirmed.isEmpty ? " " : confirmed
+                markedStr = confirmed.isEmpty ? "\u{200B}" : confirmed
                 caretLoc = (markedStr as NSString).length
             }
             let attr = NSAttributedString(
@@ -1079,7 +1080,7 @@ final class OtohaInputController: IMKInputController {
     }
 
     private func queryAnchorRect(client: (any IMKTextInput)?) -> NSRect {
-        guard let client = client else { return .zero }
+        guard let client = client else { return lastValidAnchorRect }
         var lineRect = NSRect.zero
         _ = client.attributes(forCharacterIndex: 0, lineHeightRectangle: &lineRect)
         if lineRect == .zero {
@@ -1087,7 +1088,11 @@ final class OtohaInputController: IMKInputController {
             let idx = (sel.location == NSNotFound) ? 0 : sel.location
             _ = client.attributes(forCharacterIndex: idx, lineHeightRectangle: &lineRect)
         }
-        return lineRect
+        if lineRect != .zero {
+            lastValidAnchorRect = lineRect
+            return lineRect
+        }
+        return lastValidAnchorRect
     }
 
     private func scheduleHintTimer(client: (any IMKTextInput)?) {
@@ -1137,7 +1142,7 @@ final class OtohaInputController: IMKInputController {
         sawHintShown = false
     }
 
-    private func clearSession(client: (any IMKTextInput)?, sendClear: Bool) {
+    private func clearSession(client: (any IMKTextInput)?, sendClear: Bool, clearMarked: Bool = true) {
         let hadRaw = !raw.isEmpty
         clearCompositionState()
         lastKeyWasDigit = false
@@ -1146,7 +1151,9 @@ final class OtohaInputController: IMKInputController {
                 shared.onDisconnect()
             }
         }
-        clearMarkedText(client: client)
+        if clearMarked {
+            clearMarkedText(client: client)
+        }
         shared.panel.hide()
     }
 
@@ -1197,23 +1204,25 @@ final class OtohaInputController: IMKInputController {
 
     private func isExcludedApp(_ bundleId: String) -> Bool {
         guard !bundleId.isEmpty else { return false }
-        if shared.config.excludedApps.contains(bundleId) {
+        let lower = bundleId.lowercased()
+        if shared.config.excludedApps.contains(lower) {
             return true
         }
         // 同时支持用户在排除列表填写末尾应用名片段（例如 keepassxc）
-        if let tail = bundleId.split(separator: ".").last {
-            return shared.config.excludedApps.contains(String(tail).lowercased())
+        if let tail = lower.split(separator: ".").last {
+            return shared.config.excludedApps.contains(String(tail))
         }
         return false
     }
 
     private func isStatsExcludedApp(_ bundleId: String) -> Bool {
         guard !bundleId.isEmpty else { return false }
-        if shared.config.statsExcludedApps.contains(bundleId) {
+        let lower = bundleId.lowercased()
+        if shared.config.statsExcludedApps.contains(lower) {
             return true
         }
-        if let tail = bundleId.split(separator: ".").last {
-            return shared.config.statsExcludedApps.contains(String(tail).lowercased())
+        if let tail = lower.split(separator: ".").last {
+            return shared.config.statsExcludedApps.contains(String(tail))
         }
         return false
     }

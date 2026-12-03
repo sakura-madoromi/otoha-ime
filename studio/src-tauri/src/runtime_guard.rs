@@ -301,11 +301,13 @@ fn locate_macos_runtime_exe() -> Result<PathBuf, String> {
 #[cfg(target_os = "macos")]
 pub fn spawn_macos_worker(ep: &str) -> Result<(), String> {
     let bin = locate_macos_runtime_exe()?;
-    let mut child = Command::new(&bin)
-        .args(["serve", "--auto", ep])
+    let mut cmd = Command::new(&bin);
+    cmd.args(["serve", "--auto", ep])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::null());
+    crate::updater::platform::detach_process_group(&mut cmd);
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("无法拉起 {}：{e}", bin.display()))?;
 
