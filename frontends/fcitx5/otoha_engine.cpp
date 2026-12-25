@@ -196,14 +196,17 @@ OtohaEngine::OtohaEngine(fcitx::Instance* instance)
         if (!ic) return;
         auto* st = ic->propertyFor(&factory_);
         if (!st) return;
+        const bool pwd = isPassword(ic);
         const bool sens = isSensitive(ic);
         const bool excl = cfg_.is_app_excluded(ic->program());
-        syncPrivacy(*st, sens, excl);
+        syncPrivacy(*st, pwd, excl);
         if (sens || excl) {
           if (ctx_store_) {
             const std::string app = ic->program();
             otoha_ctx_store_clear_session(ctx_store_, app.data(), app.size(), st->wire_id_);
           }
+        }
+        if (pwd || excl) {
           st->shift_pressed_alone_ = false;
           st->pre_shift_escape_ = false;
           st->pending_early_switch_ = 0;
@@ -238,7 +241,7 @@ OtohaEngine::OtohaEngine(fcitx::Instance* instance)
           return;
         }
         if (key_ev.filtered()) return;
-        if (isSensitive(ic) || cfg_.is_app_excluded(ic->program())) {
+        if (isPassword(ic) || cfg_.is_app_excluded(ic->program())) {
           st->pre_shift_escape_ = false;
           return;
         }
@@ -290,6 +293,10 @@ OtohaEngine::~OtohaEngine() {
     ctx_store_ = nullptr;
   }
   ipc_.disconnect(0);
+}
+
+bool OtohaEngine::isPassword(fcitx::InputContext* ic) {
+  return ic && ic->capabilityFlags().test(fcitx::CapabilityFlag::Password);
 }
 
 bool OtohaEngine::isSensitive(fcitx::InputContext* ic) {
@@ -789,18 +796,26 @@ void OtohaEngine::applyAppInitialMode(fcitx::InputContext* ic, OtohaState* st,
   if (ctx_store_ && !prev_app.empty() && prev_app != app) {
     otoha_ctx_store_focus_out(ctx_store_, prev_app.data(), prev_app.size(), st->wire_id_, 0);
   }
+  const bool pwd = isPassword(ic);
   const bool sens = isSensitive(ic);
   const bool excl = !app.empty() && cfg_.is_app_excluded(app);
-  syncPrivacy(*st, sens, excl);
+  syncPrivacy(*st, pwd, excl);
   if (app.empty() || sens || excl) {
     if (ctx_store_ && (sens || excl)) {
       otoha_ctx_store_clear_session(ctx_store_, app.data(), app.size(), st->wire_id_);
     }
-    st->active_app_.clear();
+    if (app.empty() || pwd || excl) {
+      st->active_app_.clear();
+    } else {
+      // Keep active_app_ set for non-password Sensitive fields so keyEvent's
+      // `ic->program() != st->active_app_` check does not re-enter this
+      // function and clear the preedit buffer on every keystroke.
+      st->active_app_ = app;
+    }
     st->app_activated_us_ = 0;
     st->app_had_input_ = false;
     st->pending_early_switch_ = 0;
-    if (force_chinese && !sens && !excl && otoha_fsm_ascii_mode(st->fsm_)) {
+    if (force_chinese && !pwd && !excl && otoha_fsm_ascii_mode(st->fsm_)) {
       otoha_fsm_set_ascii_mode(st->fsm_, false);
       ic->updateProperty(&factory_);
       refreshStatusActions(ic);
@@ -896,7 +911,7 @@ void OtohaEngine::activate(const fcitx::InputMethodEntry&, fcitx::InputContextEv
                      reason == fcitx::InputMethodSwitchedReason::Other);
   }
   if (auto* st = ic->propertyFor(&factory_)) {
-    syncPrivacy(*st, isSensitive(ic), cfg_.is_app_excluded(ic->program()));
+    syncPrivacy(*st, isPassword(ic), cfg_.is_app_excluded(ic->program()));
     applyAppInitialMode(ic, st, force_chinese);
   }
   refreshStatusActions(ic);
@@ -982,10 +997,10 @@ void OtohaEngine::composeAndRender(fcitx::InputContext* ic, OtohaState* st,
     return;
   }
 
-  const bool sens = isSensitive(ic);
+  const bool pwd = isPassword(ic);
   const bool excl = cfg_.is_app_excluded(ic->program());
-  syncPrivacy(*st, sens, excl);
-  if (sens || excl) {
+  syncPrivacy(*st, pwd, excl);
+  if (pwd || excl) {
     clearSession(ic, st, true);
     return;
   }

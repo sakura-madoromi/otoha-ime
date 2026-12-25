@@ -150,6 +150,7 @@ class OtohaEngine final : public fcitx::InputMethodEngineV2 {
                               const OtohaFsmCommitView* cv, uint64_t override_ks = 0,
                               uint64_t override_bs = 0);
   void sendContextWarmup(fcitx::InputContext* ic, OtohaState* st);
+  static bool isPassword(fcitx::InputContext* ic);
   static bool isSensitive(fcitx::InputContext* ic);
 
   fcitx::Instance* instance_;
