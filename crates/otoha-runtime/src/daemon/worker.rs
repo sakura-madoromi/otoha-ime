@@ -250,7 +250,21 @@ pub fn spawn_inference_worker(
                         continue;
                     };
 
-                    let learning_guard = if !job.private && cfg.learning_active() {
+                    let no_record = job.privacy.suppresses_recording();
+                    let block_neural = job.privacy.blocks_compose();
+                    // 非密码敏感输入框（ComposeNoRecord）允许正常神经组词，但按单会话 ZDR 视图
+                    // 屏蔽学习索引、前文上下文、诊断快照与跨会话 LRU 缓存；回包配置仍发送真实全局 cfg。
+                    let compose_cfg = if no_record && !cfg.privacy_mode {
+                        let mut c = cfg.clone();
+                        c.privacy_mode = true;
+                        c.trace_capture_active = false;
+                        Some(c)
+                    } else {
+                        None
+                    };
+                    let effective_cfg = compose_cfg.as_ref().unwrap_or(&cfg);
+
+                    let learning_guard = if !no_record && cfg.learning_active() {
                         shared.learning_store.read_index()
                     } else {
                         None
@@ -261,8 +275,8 @@ pub fn spawn_inference_worker(
                     let mut sess_map = shared.compose_sessions.lock().unwrap();
                     let outcome = run_compose_with_extensions(
                         req,
-                        &cfg,
-                        job.private,
+                        effective_cfg,
+                        block_neural,
                         active_model,
                         &active_pack.lexicon,
                         &active_pack.pinyin,
@@ -299,7 +313,7 @@ pub fn spawn_inference_worker(
                     let active_scheme = cfg.input_scheme.clone();
                     // 在发出回包前记录展示首选基线，避免紧随回包的 CommitLearn 抢先到达漏掉纠错对比
                     if learning_active
-                        && !job.private
+                        && !no_record
                         && req.seg_start == 0
                         && req.cycle_index == 0
                         && !outcome.is_partial
@@ -319,14 +333,16 @@ pub fn spawn_inference_worker(
                                 .record_shown_top1(req.session, syls, txt.to_owned());
                         }
                     }
-                    if cfg.trace_capture_active() && !job.private {
+                    if no_record {
+                        shared.trace_recorder.clear_session(req.session);
+                    } else if cfg.trace_capture_active() {
                         shared.trace_recorder.on_compose(
                             req,
                             &outcome,
                             &meta,
                             &cfg,
                             elapsed_ms,
-                            job.private,
+                            false,
                         );
                     }
                     // 优先向客户端回包，再记录零明文聚合遥测数据。
@@ -356,7 +372,7 @@ pub fn spawn_inference_worker(
                             vocabulary_version: Some(meta.vocabulary_version),
                         },
                     );
-                    if outcome.ran_neural && stats_active && !job.private {
+                    if outcome.ran_neural && stats_active && !no_record {
                         shared.stats_store.record_predict_ext(
                             &meta.model_id,
                             &active_scheme,
@@ -370,6 +386,7 @@ pub fn spawn_inference_worker(
                     }
                 }
                 JobPayload::Predict(req) => {
+                    let no_record = job.privacy.suppresses_recording();
                     let start = Instant::now();
                     let mut any_cache_hit = false;
                     let mut all_cache_hit = true;
@@ -431,7 +448,7 @@ pub fn spawn_inference_worker(
                                 req.context_before_cursor.as_deref(),
                                 &req.pinyin,
                                 req.prefix.as_deref(),
-                                job.private,
+                                no_record,
                                 Duration::from_millis(120),
                                 &mut any_cache_hit,
                                 &mut all_cache_hit,
@@ -468,7 +485,7 @@ pub fn spawn_inference_worker(
                                     req.context_before_cursor.as_deref(),
                                     alt,
                                     req.prefix.as_deref(),
-                                    job.private,
+                                    no_record,
                                     alt_budget,
                                     &mut any_cache_hit,
                                     &mut all_cache_hit,
@@ -533,7 +550,7 @@ pub fn spawn_inference_worker(
                             vocabulary_version: Some(meta.vocabulary_version),
                         },
                     );
-                    if succeeded && stats_active && !job.private {
+                    if succeeded && stats_active && !no_record {
                         shared.stats_store.record_predict_ext(
                             &meta.model_id,
                             req.scheme.as_deref().unwrap_or("full_pinyin"),

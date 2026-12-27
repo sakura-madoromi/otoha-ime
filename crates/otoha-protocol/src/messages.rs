@@ -364,6 +364,10 @@ pub enum Message {
         session: u64,
         sensitive: bool,
         excluded: bool,
+        /// 非密码敏感输入框（如浏览器隐私窗口）设为 `true`：允许正常组词，但运行时按单会话 ZDR
+        /// 禁用学习读写、诊断追踪、统计落盘、前文上下文与跨会话缓存；省略时默认 `false`（整句阻断）。
+        #[serde(default)]
+        allow_compose: bool,
     },
     Cancel {
         session: u64,
