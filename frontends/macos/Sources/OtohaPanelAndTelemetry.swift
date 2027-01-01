@@ -540,6 +540,37 @@ extension OtohaInputController {
         }
     }
 
+    func handleMatrixClickCell(
+        zone: UInt8,
+        colIdx: Int,
+        rowInZone: Int,
+        shiftHeld: Bool,
+        client: (any IMKTextInput)?
+    ) {
+        guard otoha_session_is_matrix_active(fsm), colIdx >= 0, rowInZone >= 0 else { return }
+        let out = otoha_session_matrix_click_cell(fsm, zone, colIdx, rowInZone, shiftHeld)
+        handleFsmOutcome(out, client: client, appId: clientBundleId(client))
+    }
+
+    func handleMatrixScrollCol(colIdx: Int, delta: Int32, client: (any IMKTextInput)?) {
+        guard otoha_session_is_matrix_active(fsm), colIdx >= 0, delta != 0 else { return }
+        if otoha_session_matrix_scroll_col(fsm, colIdx, delta) {
+            renderPanel(client: client)
+        }
+    }
+
+    func handleMatrixMoveCol(delta: Int32, client: (any IMKTextInput)?) {
+        guard otoha_session_is_matrix_active(fsm), delta != 0 else { return }
+        let key: UInt8 = delta < 0
+            ? UInt8(OTOHA_FSM_KEY_LEFT.rawValue)
+            : UInt8(OTOHA_FSM_KEY_RIGHT.rawValue)
+        let nowUs = UInt64(max(0.0, ProcessInfo.processInfo.systemUptime * 1_000_000.0))
+        let ev = OtohaFsmKeyEvent(key: key, ascii_ch: 0, mods: 0, now_us: nowUs)
+        var fcfg = shared.config.buildFsmConfig()
+        let out = otoha_fsm_on_key(fsm, ev, &fcfg)
+        handleFsmOutcome(out, client: client, appId: clientBundleId(client))
+    }
+
     func commitFromFsm(client: (any IMKTextInput)?) {
         var cv = OtohaFsmCommitView()
         guard otoha_fsm_last_commit(fsm, &cv),
@@ -1045,6 +1076,140 @@ extension OtohaInputController {
             hasMarkedTextInClient = true
         }
 
+        let anchorRect = queryAnchorRect(client: client)
+        shared.modeToast.hide()
+
+        // 二维多粒度词组修订矩阵激活态：直接向 Fluent 2 渲染器推送矩阵结构，同时构造经典窗优雅降级快照
+        if !sum.readonly_notice && otoha_session_is_matrix_active(fsm) {
+            var mi = OtohaMatrixInfo()
+            if otoha_session_matrix_info(fsm, &mi), mi.active, mi.col_count > 0 {
+                var chunks: [MatrixChunkItem] = []
+                chunks.reserveCapacity(mi.chunk_count)
+                var activeChunkIdx: Int? = nil
+                for i in 0..<mi.chunk_count {
+                    var ch = OtohaMatrixChunkView()
+                    guard otoha_session_matrix_chunk_at(fsm, i, &ch) else { continue }
+                    if mi.col_idx >= ch.col_start && mi.col_idx < ch.col_end {
+                        activeChunkIdx = chunks.count
+                    }
+                    var altWords: [String] = []
+                    altWords.reserveCapacity(ch.alt_words_len)
+                    for r in 0..<ch.alt_words_len {
+                        let w = OtohaText.strViewToString(otoha_session_matrix_chunk_alt_at(fsm, i, r))
+                        altWords.append(w)
+                    }
+                    chunks.append(MatrixChunkItem(
+                        colStart: ch.col_start,
+                        colEnd: ch.col_end,
+                        currentText: OtohaText.strViewToString(ch.current_text),
+                        minMargin: ch.min_margin,
+                        pinned: ch.pinned,
+                        explicitPin: ch.explicit_pin,
+                        altWords: altWords
+                    ))
+                }
+
+                var charCols: [MatrixCharColItem] = []
+                charCols.reserveCapacity(mi.col_count)
+                for c in 0..<mi.col_count {
+                    var col = OtohaMatrixColView()
+                    guard otoha_session_matrix_col_at(fsm, c, &col) else { continue }
+                    var altChars: [String] = []
+                    altChars.reserveCapacity(col.alt_chars_len)
+                    for r in 0..<col.alt_chars_len {
+                        let ch = OtohaText.strViewToString(otoha_session_matrix_col_alt_at(fsm, c, r))
+                        altChars.append(ch)
+                    }
+                    charCols.append(MatrixCharColItem(
+                        colIdx: col.col_idx,
+                        currentChar: OtohaText.strViewToString(col.current_char),
+                        margin: col.margin,
+                        pinned: col.pinned,
+                        scrollOffset: col.scroll_offset,
+                        altChars: altChars
+                    ))
+                }
+
+                let matrixSnap = MatrixPanelSnapshot(
+                    preeditConfirmed: confirmed,
+                    preeditTail: tail,
+                    preeditCursorUtf8: preeditMapped.cursorUtf8,
+                    showPreeditBar: !inline,
+                    ghostPunct: "",
+                    lowMarginThreshold: shared.config.chunkLowMarginThreshold,
+                    wordRowCount: mi.word_row_count,
+                    focusZone: mi.zone,
+                    focusColIdx: mi.col_idx,
+                    focusRowInZone: mi.row_in_zone,
+                    chunks: chunks,
+                    charCols: charCols
+                )
+
+                // 关闭 Fluent 2 候选框时，经典窗降级展示当前词块/单字列的平铺备选列表
+                var fallbackCands: [ComposedCandidate] = []
+                var fallbackHighlight = 0
+                if let ci = activeChunkIdx, ci < chunks.count {
+                    for (r, alt) in chunks[ci].altWords.enumerated() where !alt.isEmpty {
+                        if mi.zone == UInt8(OTOHA_MATRIX_ZONE_WORD_ROWS.rawValue) && mi.row_in_zone == r {
+                            fallbackHighlight = fallbackCands.count
+                        }
+                        fallbackCands.append(ComposedCandidate(
+                            text: alt,
+                            comment: "词",
+                            preedit: tail,
+                            source: "otoha_alt",
+                            start: clampedSegStart,
+                            end: raw.utf8.count,
+                            underlineBytes: 0
+                        ))
+                    }
+                }
+                if mi.col_idx < charCols.count {
+                    let col = charCols[mi.col_idx]
+                    let visCount = col.altChars.count > col.scrollOffset
+                        ? min(4, col.altChars.count - col.scrollOffset)
+                        : 0
+                    for vr in 0..<visCount {
+                        let alt = col.altChars[col.scrollOffset + vr]
+                        guard !alt.isEmpty else { continue }
+                        if mi.zone == UInt8(OTOHA_MATRIX_ZONE_CHAR_ROWS.rawValue) && mi.row_in_zone == vr {
+                            fallbackHighlight = fallbackCands.count
+                        }
+                        fallbackCands.append(ComposedCandidate(
+                            text: alt,
+                            comment: "字",
+                            preedit: tail,
+                            source: "otoha_alt",
+                            start: clampedSegStart,
+                            end: raw.utf8.count,
+                            underlineBytes: 0
+                        ))
+                    }
+                }
+                let fallbackSnap = CandidatePanelSnapshot(
+                    preeditConfirmed: confirmed,
+                    preeditTail: tail,
+                    preeditCursorUtf8: preeditMapped.cursorUtf8,
+                    showPreeditBar: !inline,
+                    candidates: fallbackCands,
+                    pageStart: 0,
+                    pageSize: max(3, min(fallbackCands.count, 9)),
+                    highlightedIndex: fallbackHighlight,
+                    totalCount: fallbackCands.count,
+                    vertical: true,
+                    showUnderline: false,
+                    readonlyNotice: false
+                )
+
+                shared.panel.updateMatrix(
+                    snapshot: matrixSnap,
+                    fallbackSnapshot: fallbackSnap,
+                    anchorRect: anchorRect
+                )
+                return
+            }
+        }
+
         var cands: [ComposedCandidate] = []
         cands.reserveCapacity(sum.candidates_len)
         for i in 0..<sum.candidates_len {
@@ -1086,8 +1251,6 @@ extension OtohaInputController {
             readonlyNotice: sum.readonly_notice
         )
 
-        let anchorRect = queryAnchorRect(client: client)
-        shared.modeToast.hide()
         shared.panel.update(snapshot: snapshot, anchorRect: anchorRect)
     }
 

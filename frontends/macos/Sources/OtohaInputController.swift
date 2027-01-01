@@ -98,6 +98,30 @@ final class OtohaInputController: IMKInputController {
             }
             self.turnCandidatePage(delta: delta, client: c)
         }
+        shared.panel.onMatrixClickCell = { [weak self] zone, colIdx, rowInZone, shiftHeld in
+            guard let self = self, let c = self.activeClient ?? self.client() else {
+                return
+            }
+            self.handleMatrixClickCell(
+                zone: zone,
+                colIdx: colIdx,
+                rowInZone: rowInZone,
+                shiftHeld: shiftHeld,
+                client: c
+            )
+        }
+        shared.panel.onMatrixScrollCol = { [weak self] colIdx, delta in
+            guard let self = self, let c = self.activeClient ?? self.client() else {
+                return
+            }
+            self.handleMatrixScrollCol(colIdx: colIdx, delta: delta, client: c)
+        }
+        shared.panel.onMatrixMoveCol = { [weak self] delta in
+            guard let self = self, let c = self.activeClient ?? self.client() else {
+                return
+            }
+            self.handleMatrixMoveCol(delta: delta, client: c)
+        }
         _ = shared.ensureSynced(forcePoll: true)
         syncMatrixConfig()
         let appId = clientBundleId(client)
