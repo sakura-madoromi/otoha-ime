@@ -7,6 +7,7 @@ import ModalDialog from "./ModalDialog.vue";
 const props = defineProps<{
   open: boolean;
   saving: boolean;
+  standalone?: boolean;
   online?: boolean;
 }>();
 
@@ -48,6 +49,8 @@ function confirmClear() {
       </button>
     </header>
     <div class="space-y-3 px-5 py-4 text-xs leading-relaxed text-text-secondary">
+      <p v-if="standalone">将删除本机已学短词和应用中英文偏好。自定义短语和其他设置会保留。</p>
+      <template v-else>
       <p>
         此操作将不可恢复地物理删除本机 <code class="font-mono text-text">user_learning.db</code>（含 WAL / SHM 附属文件），并立即清零内存索引、会话上下文与预测缓存，包含全部自动学习的选词偏好、分段造词、上下文搭配、应用默认态统计与遗忘墓碑。
       </p>
@@ -58,6 +61,7 @@ function confirmClear() {
         <input v-model="includeStats" type="checkbox" class="accent-primary" />
         同时清空本地零明文打字统计（<code class="font-mono">stats.sqlite3</code>）
       </label>
+      </template>
     </div>
     <footer class="flex items-center justify-end gap-2 border-t border-border-subtle bg-bg-sunken/40 px-5 py-3">
       <button

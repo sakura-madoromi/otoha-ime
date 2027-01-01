@@ -361,6 +361,16 @@ pub fn build_layout(
     snap: &PanelSnapshot,
     cfg: &RenderConfig,
 ) -> PanelLayout {
+    build_layout_inner(font_system, fonts, snap, cfg, false)
+}
+
+pub(crate) fn build_layout_inner(
+    font_system: &mut FontSystem,
+    fonts: &ResolvedFonts,
+    snap: &PanelSnapshot,
+    cfg: &RenderConfig,
+    wrap: bool,
+) -> PanelLayout {
     let base_fs = cfg.font_size_px.clamp(11.0, 28.0);
     let base_lh = (base_fs * 1.38).round();
     let label_fs = (base_fs * 0.82).round().max(11.0);
@@ -533,6 +543,19 @@ pub fn build_layout(
                 None
             };
 
+            // 先按实际字形宽度换行，再确定所有绘制与命中坐标。
+            if wrap {
+                let width = ITEM_PAD_LEFT + ITEM_PAD_RIGHT + text.width
+                    + label.as_ref().map_or(0., |t| t.width + LABEL_TEXT_GAP)
+                    + ghost_punct.as_ref().map_or(0., |t| t.width + 1.)
+                    + comment.as_ref().map_or(0., |t| t.width + TEXT_COMMENT_GAP);
+                let reserved = if show_pager { 6. + pager_total_w } else { 0. };
+                if cur_x > PANEL_PAD_X && cur_x + width + reserved + PANEL_PAD_X > cfg.max_logical_w {
+                    max_content_w = max_content_w.max(cur_x - ITEM_GAP_H - PANEL_PAD_X);
+                    cur_x = PANEL_PAD_X;
+                    cur_y += item_h + 2.;
+                }
+            }
             let mut inner_x = cur_x + ITEM_PAD_LEFT;
             let label_x = inner_x;
             let label_y = cur_y + (item_h - label_lh) * 0.5;

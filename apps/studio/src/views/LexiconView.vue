@@ -42,6 +42,7 @@ const props = defineProps<{
   loadingLearned: boolean;
   activeSection?: "phrases" | "learned";
   saving: boolean;
+  standalone?: boolean;
   online: boolean;
 }>();
 
@@ -705,7 +706,7 @@ function submitImport() {
     </section>
 
     <!-- 渐进披露：内置经典词库内部统计 -->
-    <DisclosureSection title="内置经典词库详情" :summary="lexiconSummary">
+    <DisclosureSection v-if="!standalone || lexicon" title="内置经典词库详情" :summary="lexiconSummary">
       <div v-if="lexicon?.loaded" class="divide-y divide-border-subtle">
         <div class="grid grid-cols-2 divide-x divide-y divide-border-subtle sm:grid-cols-3 lg:grid-cols-6 lg:divide-y-0">
           <div class="px-4 py-3">
@@ -745,6 +746,7 @@ function submitImport() {
     </template>
 
     <ClearLearningModal
+      :standalone="standalone"
       :open="clearModalOpen"
       :saving="saving"
       :online="online"

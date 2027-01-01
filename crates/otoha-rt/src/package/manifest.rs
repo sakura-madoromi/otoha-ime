@@ -1001,7 +1001,7 @@ pub fn verify_safetensors_component_file(
 
     let mut cur = dir.to_path_buf();
     let mut comps = rel.components().peekable();
-    let mut expected_meta: Option<fs::Metadata> = None;
+    let mut _expected_meta: Option<fs::Metadata> = None;
     while let Some(comp) = comps.next() {
         cur.push(comp);
         let md = fs::symlink_metadata(&cur)
@@ -1026,7 +1026,7 @@ pub fn verify_safetensors_component_file(
                 spec.size_bytes,
                 md.len()
             );
-            expected_meta = Some(md);
+            _expected_meta = Some(md);
         }
     }
 
@@ -1110,7 +1110,7 @@ pub fn verify_safetensors_component_file(
         fd_meta.len()
     );
     #[cfg(unix)]
-    if let Some(exp) = &expected_meta {
+    if let Some(exp) = &_expected_meta {
         use std::os::unix::fs::MetadataExt;
         ensure!(
             fd_meta.dev() == exp.dev() && fd_meta.ino() == exp.ino(),

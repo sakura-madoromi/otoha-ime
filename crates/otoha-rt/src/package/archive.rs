@@ -68,13 +68,19 @@ pub fn is_omp_archive(path: &Path) -> bool {
 }
 
 fn sanitize_archive_rel_path(path: &Path) -> Result<PathBuf> {
+    // Windows 的 components() 会拆分反斜杠，须在拆分前检查归档的原始路径。
+    ensure!(
+        !path.as_os_str().as_encoded_bytes().contains(&b'\\'),
+        "归档路径不允许反斜杠：{}",
+        path.display()
+    );
     let mut clean = PathBuf::new();
     for comp in path.components() {
         match comp {
             Component::Normal(part) => {
                 let s = part.to_string_lossy();
                 ensure!(
-                    !s.is_empty() && !s.contains(':') && !s.contains('\\'),
+                    !s.is_empty() && !s.contains(':'),
                     "归档内包含非法文件名：{s}"
                 );
                 clean.push(part);
@@ -646,6 +652,11 @@ mod tests {
         // 3. 路径内含 ':' 或 '\\' 必须拒绝；单文件体积与条目数精确边界（== 允许，+1 拒绝）
         assert!(sanitize_archive_rel_path(Path::new("a:b")).is_err());
         assert!(sanitize_archive_rel_path(Path::new("a\\b")).is_err());
+        assert!(sanitize_archive_rel_path(Path::new("a/b\\c")).is_err());
+        assert_eq!(
+            sanitize_archive_rel_path(Path::new("a/b")).unwrap(),
+            Path::new("a").join("b")
+        );
 
         let exact_tar = build_tar(&[("a.bin", b"1234"), ("b.bin", b"5678")]);
         let exact_omp = root.join("exact.omp");

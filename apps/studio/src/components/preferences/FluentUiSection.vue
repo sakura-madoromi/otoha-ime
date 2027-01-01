@@ -21,6 +21,7 @@ defineProps<{
   fontSize: number;
   reducedMotion: boolean;
   saving: boolean;
+  standalone?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -51,9 +52,9 @@ const PALETTE_OPTIONS: { value: FluentUiPalette; label: string; dot: string }[] 
 <template>
   <SettingsGroup
     title="流畅动效候选框（Fluent 2）"
-    description="由纯 Rust 动效渲染器（otoha-ui-renderer）驱动，支持 macOS 与 Linux（KDE Wayland / X11）；关闭后即时回退经典静态 UI"
+    :description="standalone ? '由纯 Rust 动效渲染器（otoha-ui-renderer）驱动' : '由纯 Rust 动效渲染器（otoha-ui-renderer）驱动，支持 macOS 与 Linux（KDE Wayland / X11）；关闭后即时回退经典静态 UI'"
   >
-    <SettingsCard
+    <SettingsCard v-if="!standalone"
       title="启用 Fluent 2 流畅候选框"
       description="关闭后立即切回经典静态候选窗，无需重启输入法"
       :icon="Sparkles"

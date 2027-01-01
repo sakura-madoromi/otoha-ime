@@ -7,6 +7,8 @@ import type { RuntimeConfig, StatusPayload } from "../../types/runtime";
 
 const props = defineProps<{
   collapsed: boolean;
+  groups?: typeof NAV_GROUPS;
+  hideRuntime?: boolean;
   activeTab: NavTab;
   hasUpdatesBadge: boolean;
   online: boolean;
@@ -145,7 +147,7 @@ watch(
       />
 
       <div
-        v-for="(group, gIdx) in NAV_GROUPS"
+        v-for="(group, gIdx) in (groups ?? NAV_GROUPS)"
         :key="group.title"
         :class="gIdx > 0 ? 'mt-4 pt-3 border-t border-border-subtle' : ''"
       >
@@ -193,7 +195,7 @@ watch(
     </nav>
 
     <!-- 侧栏底部：精炼引擎状态卡 -->
-    <div class="p-2.5">
+    <div v-if="!hideRuntime" class="p-2.5">
       <button
         v-if="online && config"
         type="button"

@@ -17,6 +17,7 @@ const BRACE_PUNCT_OPTIONS: { value: BracePunctMode; label: string }[] = [
 const props = defineProps<{
   config: RuntimeConfig;
   saving: boolean;
+  standalone?: boolean;
   online: boolean;
 }>();
 
@@ -98,7 +99,7 @@ function removeStatsExcludedApp(name: string) {
 <template>
   <DisclosureSection
     title="高级手感与隐私选项"
-    summary="翻页键 · 直角引号 · 以词定字 · 轮换灵敏度 · 隐私直通与统计排除"
+    :summary="standalone ? '翻页键 · 直角引号 · 以词定字 · 候选下划线 · 修订矩阵低置信提示阈值' : '翻页键 · 直角引号 · 以词定字 · 轮换灵敏度 · 隐私直通与统计排除'"
     :icon="SlidersHorizontal"
   >
     <div class="divide-y divide-border-subtle">
@@ -167,6 +168,7 @@ function removeStatsExcludedApp(name: string) {
         />
       </div>
 
+      <template v-if="!standalone">
       <div class="flex items-center justify-between gap-4 px-4 py-3">
         <div>
           <div class="text-[13px] font-semibold text-text">整句轮换差异字标亮</div>
@@ -221,6 +223,7 @@ function removeStatsExcludedApp(name: string) {
           <span class="mono-num w-12 text-right text-xs font-semibold text-text">{{ hintDelayMs }} ms</span>
         </div>
       </div>
+      </template>
 
       <div class="flex flex-wrap items-center justify-between gap-4 px-4 py-3">
         <div>
@@ -244,6 +247,7 @@ function removeStatsExcludedApp(name: string) {
         </div>
       </div>
 
+      <template v-if="!standalone">
       <div class="flex items-center justify-between gap-4 px-4 py-3">
         <div>
           <div class="flex items-center gap-2 text-[13px] font-semibold text-text">
@@ -354,6 +358,7 @@ function removeStatsExcludedApp(name: string) {
           </button>
         </div>
       </div>
+      </template>
     </div>
   </DisclosureSection>
 </template>

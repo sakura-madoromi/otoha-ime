@@ -37,6 +37,7 @@ import type {
 export type InferenceSection = "omp" | "olp" | "orp";
 
 const props = defineProps<{
+  standalone?: boolean;
   activeSection?: InferenceSection;
   models: ModelInfo[];
   activeModelId: string;
@@ -291,9 +292,9 @@ const isRefreshing = computed(
     <!-- 顶部标题与三大核心模块切换 -->
     <PageHeader
       :title="INFERENCE_CENTER_TITLE"
-      description="管理本地神经模型、单模型 SAE 补丁与跨模型扩展包"
+      :description="standalone ? '管理本地神经模型' : '管理本地神经模型、单模型 SAE 补丁与跨模型扩展包'"
     >
-      <template #actions>
+      <template v-if="!standalone" #actions>
         <SegmentedControl
           :model-value="section"
           :options="SECTION_OPTIONS"
@@ -331,6 +332,7 @@ const isRefreshing = computed(
 
         <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5 pl-4.5 text-[12px] text-text-muted">
           <span class="mono-num">{{ formatMiB(activeModelInfo.size_bytes) }}</span>
+          <template v-if="!standalone">
           <span>·</span>
           <span>
             SAE：<span :class="activeModelPatch ? 'text-text-secondary' : ''">{{
@@ -353,6 +355,7 @@ const isRefreshing = computed(
           >
             规则 <span class="mono-num text-text-secondary">{{ enabledRuleCount }}/{{ rulePacks.length }}</span>
           </button>
+          </template>
         </div>
 
         <div v-if="activeOnlineEntry?.deprecated" class="pl-4.5 text-xs text-warning">
@@ -428,6 +431,7 @@ const isRefreshing = computed(
         <!-- 精简工具栏：单一分段开关 + 导入 + 统一刷新图标 -->
         <div class="flex flex-wrap items-center justify-between gap-3">
           <SegmentedControl
+            v-if="!standalone"
             :model-value="listTab"
             :options="listTabOptions"
             @update:model-value="(v) => (listTab = v)"
@@ -549,7 +553,7 @@ const isRefreshing = computed(
               </div>
 
               <!-- 静默单行可展开 SAE 补丁条 -->
-              <SaePatchManager
+              <SaePatchManager v-if="!standalone"
                 :model="m"
                 :patches="patchesForModel(m.id)"
                 :is-active-model="Boolean(m.active || m.id === activeModelId)"
