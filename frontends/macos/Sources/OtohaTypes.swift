@@ -38,7 +38,16 @@ struct LiveConfig {
     var candidateNavMode: String = "horizontal"
     var candidatePageSize: Int = 7
     var inlinePreedit: Bool = false
+    var doublePinyinPreeditMode: String = "expanded"
     var candidateUnderline: Bool = true
+    var chunkGridEnabled: Bool = true
+    var chunkGridTriggerKey: String = "ctrl_down"
+    var chunkRepredictMode: String = "lock_left_auto"
+    var chunkLowMarginThreshold: Float = 0.35
+    var autoPunctEnabled: Bool = false
+    var autoPunctCommitKey: String = "ctrl_enter"
+    var autoPunctGhostPreview: Bool = true
+    var modelSupportsAutoPunct: Bool = false
     var toolsCalculator: Bool = true
     var toolsUnicode: Bool = true
     var statsEnabled: Bool = true
@@ -83,7 +92,41 @@ struct LiveConfig {
             candidatePageSize = min(max(v, 3), 9)
         }
         if let v = json["inline_preedit"] as? Bool { inlinePreedit = v }
+        if let v = json["double_pinyin_preedit_mode"] as? String {
+            let norm = v.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if norm == "expanded" || norm == "compact" {
+                doublePinyinPreeditMode = norm
+            }
+        }
         if let v = json["candidate_underline"] as? Bool { candidateUnderline = v }
+        if let v = json["chunk_grid_enabled"] as? Bool { chunkGridEnabled = v }
+        if let v = json["chunk_grid_trigger_key"] as? String {
+            let tk = v.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if tk == "ctrl_down" || tk == "tab" || tk == "down" || tk == "shift_tab" || tk == "off" {
+                chunkGridTriggerKey = tk
+            }
+        }
+        if let v = json["chunk_repredict_mode"] as? String {
+            let rm = v.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if rm == "lock_left_auto" || rm == "explicit" {
+                chunkRepredictMode = rm
+            }
+        }
+        if let v = json["chunk_low_margin_threshold"] as? NSNumber {
+            let thr = v.floatValue
+            if thr.isFinite {
+                chunkLowMarginThreshold = min(max(thr, 0.0), 5.0)
+            }
+        }
+        if let v = json["auto_punct_enabled"] as? Bool { autoPunctEnabled = v }
+        if let v = json["auto_punct_commit_key"] as? String {
+            let ak = v.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if ak == "ctrl_enter" || ak == "shift_space" || ak == "off" {
+                autoPunctCommitKey = ak
+            }
+        }
+        if let v = json["auto_punct_ghost_preview"] as? Bool { autoPunctGhostPreview = v }
+        if let v = json["model_supports_auto_punct"] as? Bool { modelSupportsAutoPunct = v }
         if let tools = json["tools_enabled"] as? [String: Any] {
             let calc = (tools["calculator"] as? Bool) ?? toolsCalculator
             let conv = (tools["converter"] as? Bool) ?? calc
@@ -143,6 +186,76 @@ struct LiveConfig {
             return mode
         }
         return nil
+    }
+
+    /// 转换为 `otoha-session` 共享状态机配置结构体。
+    func buildFsmConfig() -> OtohaFsmConfig {
+        var mask: UInt8 = 0
+        for key in punctAutoCommitKeys where key.utf8.count == 1 {
+            if let b = key.utf8.first {
+                mask |= otoha_fsm_auto_commit_punct_bit(b)
+            }
+        }
+        let cycleKeyVal: UInt8
+        switch sentenceCycleKey {
+        case "off":
+            cycleKeyVal = UInt8(OTOHA_FSM_CYCLE_OFF.rawValue)
+        case "grave":
+            cycleKeyVal = UInt8(OTOHA_FSM_CYCLE_GRAVE.rawValue)
+        default:
+            cycleKeyVal = UInt8(OTOHA_FSM_CYCLE_TAB.rawValue)
+        }
+        return OtohaFsmConfig(
+            page_size: UInt8(min(max(candidatePageSize, 3), 9)),
+            horizontal_nav: candidateNavMode != "vertical",
+            comma_period_paging: commaPeriodPaging,
+            select_char_brackets: selectCharBrackets,
+            punct_auto_commit: punctAutoCommit,
+            punct_auto_commit_mask: mask,
+            smart_number_punct: smartNumberPunct,
+            tools_calculator: toolsCalculator,
+            tools_unicode: toolsUnicode,
+            scheme_uses_semicolon: schemeUsesSemicolon,
+            cycle_key: cycleKeyVal,
+            hint_delay_ms: Int32(min(max(sentenceCycleHintDelayMs, 0), 2000)),
+            brace_punct_mode: bracePunctMode
+        )
+    }
+
+    /// 转换为 `otoha-session` 二维修订矩阵与自动标点热键配置结构体。
+    func buildMatrixConfig() -> OtohaMatrixConfig {
+        let triggerKey: UInt8
+        switch chunkGridTriggerKey {
+        case "tab":
+            triggerKey = UInt8(OTOHA_MATRIX_TRIGGER_TAB.rawValue)
+        case "down":
+            triggerKey = UInt8(OTOHA_MATRIX_TRIGGER_DOWN.rawValue)
+        case "shift_tab":
+            triggerKey = UInt8(OTOHA_MATRIX_TRIGGER_SHIFT_TAB.rawValue)
+        case "off":
+            triggerKey = UInt8(OTOHA_MATRIX_TRIGGER_OFF.rawValue)
+        default:
+            triggerKey = UInt8(OTOHA_MATRIX_TRIGGER_CTRL_DOWN.rawValue)
+        }
+        let repredictMode: UInt8 = (chunkRepredictMode == "explicit")
+            ? UInt8(OTOHA_MATRIX_REPREDICT_EXPLICIT.rawValue)
+            : UInt8(OTOHA_MATRIX_REPREDICT_LOCK_LEFT_AUTO.rawValue)
+        let autoPunctKey: UInt8
+        switch autoPunctCommitKey {
+        case "shift_space":
+            autoPunctKey = UInt8(OTOHA_AUTO_PUNCT_KEY_SHIFT_SPACE.rawValue)
+        case "off":
+            autoPunctKey = UInt8(OTOHA_AUTO_PUNCT_KEY_OFF.rawValue)
+        default:
+            autoPunctKey = UInt8(OTOHA_AUTO_PUNCT_KEY_CTRL_ENTER.rawValue)
+        }
+        return OtohaMatrixConfig(
+            chunk_grid_enabled: chunkGridEnabled,
+            chunk_grid_trigger_key: triggerKey,
+            chunk_repredict_mode: repredictMode,
+            auto_punct_enabled: autoPunctEnabled && modelSupportsAutoPunct,
+            auto_punct_commit_key: autoPunctKey
+        )
     }
 }
 
@@ -346,6 +459,16 @@ enum OtohaText {
         }
         let text = String(decoding: buf.prefix(res.display_len).map { UInt8(bitPattern: $0) }, as: UTF8.self)
         return (text, res.mapped_cursor)
+    }
+
+    /// 将 `otoha-session` 返回的只读 UTF-8 视图安全解码为 Swift String。
+    static func strViewToString(_ view: OtohaStrView) -> String {
+        guard let ptr = view.ptr, view.len > 0 else { return "" }
+        let buf = UnsafeBufferPointer(
+            start: UnsafeRawPointer(ptr).assumingMemoryBound(to: UInt8.self),
+            count: view.len
+        )
+        return String(decoding: buf, as: UTF8.self)
     }
 
     /// 映射中文全角标点（委托共享 Rust 核心 otoha-session，中英文成对引号状态由调用方维护，支持 `{`/`}` 直角引号模式）。

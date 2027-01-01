@@ -19,6 +19,74 @@ struct CandidatePanelSnapshot {
     let vertical: Bool
     let showUnderline: Bool
     let readonlyNotice: Bool
+    let ghostPunct: String
+
+    init(
+        preeditConfirmed: String,
+        preeditTail: String,
+        preeditCursorUtf8: Int,
+        showPreeditBar: Bool,
+        candidates: [ComposedCandidate],
+        pageStart: Int,
+        pageSize: Int,
+        highlightedIndex: Int,
+        totalCount: Int,
+        vertical: Bool,
+        showUnderline: Bool,
+        readonlyNotice: Bool,
+        ghostPunct: String = ""
+    ) {
+        self.preeditConfirmed = preeditConfirmed
+        self.preeditTail = preeditTail
+        self.preeditCursorUtf8 = preeditCursorUtf8
+        self.showPreeditBar = showPreeditBar
+        self.candidates = candidates
+        self.pageStart = pageStart
+        self.pageSize = pageSize
+        self.highlightedIndex = highlightedIndex
+        self.totalCount = totalCount
+        self.vertical = vertical
+        self.showUnderline = showUnderline
+        self.readonlyNotice = readonlyNotice
+        self.ghostPunct = ghostPunct
+    }
+}
+
+/// 二维修订矩阵上半区的单个词块列簇快照。
+struct MatrixChunkItem {
+    let colStart: Int
+    let colEnd: Int
+    let currentText: String
+    let minMargin: Float
+    let pinned: Bool
+    let explicitPin: Bool
+    let altWords: [String]
+}
+
+/// 二维修订矩阵下半区的单个音节窄列快照。
+struct MatrixCharColItem {
+    let colIdx: Int
+    let currentChar: String
+    let margin: Float
+    let pinned: Bool
+    let scrollOffset: Int
+    let altChars: [String]
+}
+
+/// 二维多粒度词组修订矩阵完整展示快照。
+struct MatrixPanelSnapshot {
+    let preeditConfirmed: String
+    let preeditTail: String
+    let preeditCursorUtf8: Int
+    let showPreeditBar: Bool
+    let ghostPunct: String
+    let lowMarginThreshold: Float
+    let wordRowCount: Int
+    let focusZone: UInt8
+    let focusColIdx: Int
+    let focusRowInZone: Int
+    let chunks: [MatrixChunkItem]
+    let charCols: [MatrixCharColItem]
 }
 
 /// 从 `~/.config/otoha/studio_ui.json` 读取的 Fluent 2 候选框偏好（与 Otoha Studio 热同步）。
@@ -222,12 +290,17 @@ private final class FluentPixelLease {
     }
 }
 
-/// 纯 Rust Fluent 2 光栅化帧呈现视图：通过 `CALayer.contents` 直接绘制预乘 BGRA8888 图像，并转发点击与悬停命中测试。
+/// 纯 Rust Fluent 2 光栅化帧呈现视图：通过 `CALayer.contents` 直接绘制预乘 BGRA8888 图像，并转发点击、悬停与滚轮命中测试。
 private final class FluentCandidateView: NSView {
-    var onHitTest: ((Float, Float) -> Void)?
+    var onHitTest: ((Float, Float, Bool) -> Void)?
     var onHover: ((Float, Float) -> Void)?
+    var onScrollWheel: ((Float, Float, Bool) -> Void)?
     var onMouseExit: (() -> Void)?
     var onAppearanceChanged: (() -> Void)?
+
+    /// 累积触控板惯性微滚动位移，避免轻拨一次连续翻过多页或单列过快滚动。
+    private var wheelAccumY: CGFloat = 0
+    private var lastWheelTime: TimeInterval = 0
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -275,7 +348,8 @@ private final class FluentCandidateView: NSView {
         // CoreGraphics/AppKit 视图默认左下角为原点，转换为渲染器使用的左上角逻辑坐标
         let lx = Float(pt.x)
         let ly = Float(bounds.height - pt.y)
-        onHitTest?(lx, ly)
+        let shiftHeld = event.modifierFlags.contains(.shift)
+        onHitTest?(lx, ly, shiftHeld)
     }
 
     override func mouseMoved(with event: NSEvent) {
@@ -283,6 +357,31 @@ private final class FluentCandidateView: NSView {
         let lx = Float(pt.x)
         let ly = Float(bounds.height - pt.y)
         onHover?(lx, ly)
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        let dy = event.scrollingDeltaY
+        guard abs(dy) > 0.01 else { return }
+        let pt = convert(event.locationInWindow, from: nil)
+        let lx = Float(pt.x)
+        let ly = Float(bounds.height - pt.y)
+
+        if event.hasPreciseScrollingDeltas {
+            let now = ProcessInfo.processInfo.systemUptime
+            if now - lastWheelTime > 0.18 {
+                wheelAccumY = 0
+            }
+            lastWheelTime = now
+            wheelAccumY += dy
+            let threshold: CGFloat = 14.0
+            guard abs(wheelAccumY) >= threshold else { return }
+            let scrollDown = wheelAccumY < 0
+            wheelAccumY = 0
+            onScrollWheel?(lx, ly, scrollDown)
+        } else {
+            // 鼠标滚轮离散刻度：向下滚（deltaY < 0）对应向后翻页 / 下滚单字列
+            onScrollWheel?(lx, ly, dy < 0)
+        }
     }
 
     override func mouseExited(with event: NSEvent) {
@@ -306,6 +405,7 @@ final class CandidatePanelController {
     private var lastPageStart: Int = 0
     private var lastReadonlyNotice: Bool = false
     private var fadingOut: Bool = false
+    private var matrixModeActive: Bool = false
 
     private static let releasePixelLease: CGDataProviderReleaseDataCallback = { info, _, _ in
         guard let info = info else { return }
@@ -328,6 +428,12 @@ final class CandidatePanelController {
 
     /// 点击 Fluent 2 候选框翻页箭头时回调：`-1` 表示上一页，`+1` 表示下一页。
     var onPageTurn: ((Int) -> Void)?
+    /// 点击二维修订矩阵单元格时回调：`(zone, colIdx, rowInZone, shiftHeld)`。
+    var onMatrixClickCell: ((UInt8, Int, Int, Bool) -> Void)?
+    /// 滚动二维修订矩阵单字列时回调：`(colIdx, delta)`（`-1` 上滚，`+1` 下滚）。
+    var onMatrixScrollCol: ((Int, Int32) -> Void)?
+    /// 点击二维修订矩阵左右视口翻页箭头时回调：`-1` 向左，`-1/+1` 切换列焦点。
+    var onMatrixMoveCol: ((Int32) -> Void)?
 
     init() {
         let classic = CandidateContentView(frame: NSRect(x: 0, y: 0, width: 320, height: 64))
@@ -353,11 +459,14 @@ final class CandidatePanelController {
         p.contentView = classic
         self.panel = p
 
-        fluent.onHitTest = { [weak self] lx, ly in
-            self?.handleFluentClick(logicalX: lx, logicalY: ly)
+        fluent.onHitTest = { [weak self] lx, ly, shiftHeld in
+            self?.handleFluentClick(logicalX: lx, logicalY: ly, shiftHeld: shiftHeld)
         }
         fluent.onHover = { [weak self] lx, ly in
             self?.handleFluentHover(logicalX: lx, logicalY: ly)
+        }
+        fluent.onScrollWheel = { [weak self] lx, ly, scrollDown in
+            self?.handleFluentScroll(logicalX: lx, logicalY: ly, scrollDown: scrollDown)
         }
         fluent.onMouseExit = { [weak self] in
             self?.handleFluentHoverClear()
@@ -403,6 +512,7 @@ final class CandidatePanelController {
         } else {
             stopFrameTimer()
             fadingOut = false
+            matrixModeActive = false
             if let r = fluentRenderer {
                 otoha_ui_reset_immediate(r)
             }
@@ -420,6 +530,7 @@ final class CandidatePanelController {
             return
         }
 
+        matrixModeActive = false
         switchViewMode(fluent: false)
         classicView.applyUiSettings(prefsWatcher.settings)
         let size = classicView.update(snapshot: snapshot)
@@ -428,11 +539,34 @@ final class CandidatePanelController {
         panel.orderFrontRegardless()
     }
 
-    func hide(immediate: Bool = false) {
+    /// 渲染二维多粒度词组修订矩阵；当 Fluent 2 候选框关闭时自动优雅降级为经典候选窗列表。
+    func updateMatrix(
+        snapshot: MatrixPanelSnapshot,
+        fallbackSnapshot: CandidatePanelSnapshot,
+        anchorRect: NSRect
+    ) {
+        prefsWatcher.reloadIfChanged(force: false)
+        if prefsWatcher.settings.enabled, let renderer = fluentRenderer {
+            switchViewMode(fluent: true)
+            updateFluentMatrix(renderer: renderer, snapshot: snapshot, anchorRect: anchorRect)
+            return
+        }
+
+        matrixModeActive = false
+        switchViewMode(fluent: false)
+        classicView.applyUiSettings(prefsWatcher.settings)
+        let size = classicView.update(snapshot: fallbackSnapshot)
+        let origin = computeOrigin(panelSize: size, anchorRect: anchorRect, anchorOffsetX: 0, anchorOffsetY: 0, shadowBottom: 0)
+        panel.setFrame(NSRect(origin: origin, size: size), display: true)
+        panel.orderFrontRegardless()
+    }
+
+    func hide(immediate: Bool = false, exitReason: OtohaUiExitReason = OTOHA_UI_EXIT_CANCEL) {
         if usingFluentView, let renderer = fluentRenderer {
             if immediate || !panel.isVisible || prefsWatcher.settings.reducedMotion {
                 stopFrameTimer()
                 fadingOut = false
+                matrixModeActive = false
                 otoha_ui_reset_immediate(renderer)
                 if panel.isVisible {
                     panel.orderOut(nil)
@@ -444,19 +578,30 @@ final class CandidatePanelController {
             }
             fadingOut = true
             let nowMs = Self.monotonicNowMs()
-            var empty = OtohaUiSnapshotInput()
-            empty.preedit_cursor = -1
-            empty.cursor_index = -1
-            empty.page_index = -1
-            empty.visible = 0
-            _ = otoha_ui_set_hover(renderer, -1)
-            otoha_ui_update_snapshot(renderer, &empty, nowMs)
+            otoha_ui_set_next_exit_reason(renderer, UInt8(exitReason.rawValue))
+            if matrixModeActive {
+                var emptyHit = OtohaUiMatrixHit()
+                _ = otoha_ui_matrix_set_hover_at(renderer, &emptyHit, nowMs)
+                var emptyMatrix = OtohaUiMatrixState()
+                emptyMatrix.preedit_cursor = -1
+                emptyMatrix.visible = 0
+                otoha_ui_update_matrix(renderer, &emptyMatrix, nowMs)
+            } else {
+                var empty = OtohaUiSnapshotInput()
+                empty.preedit_cursor = -1
+                empty.cursor_index = -1
+                empty.page_index = -1
+                empty.visible = 0
+                _ = otoha_ui_set_hover_at(renderer, -1, nowMs)
+                otoha_ui_update_snapshot(renderer, &empty, nowMs)
+            }
             renderFluentFrame(renderer: renderer, nowMs: nowMs, freezePosition: true)
             return
         }
 
         stopFrameTimer()
         fadingOut = false
+        matrixModeActive = false
         if panel.isVisible {
             panel.orderOut(nil)
         }
@@ -464,6 +609,12 @@ final class CandidatePanelController {
 
     private func updateFluent(renderer: OpaquePointer, snapshot: CandidatePanelSnapshot, anchorRect: NSRect) {
         fadingOut = false
+        let nowMs = Self.monotonicNowMs()
+        if matrixModeActive {
+            var emptyHit = OtohaUiMatrixHit()
+            _ = otoha_ui_matrix_set_hover_at(renderer, &emptyHit, nowMs)
+            matrixModeActive = false
+        }
         lastAnchorRect = anchorRect
         lastPageStart = snapshot.pageStart
         lastReadonlyNotice = snapshot.readonlyNotice
@@ -500,6 +651,7 @@ final class CandidatePanelController {
             : -1
         let auxUpSpan = appendUtf8("")
         let auxDownSpan = appendUtf8("")
+        let ghostPunctSpan = appendUtf8(snapshot.ghostPunct)
 
         let end = min(snapshot.candidates.count, snapshot.pageStart + snapshot.pageSize)
         let slice = snapshot.pageStart < end ? Array(snapshot.candidates[snapshot.pageStart..<end]) : []
@@ -541,7 +693,6 @@ final class CandidatePanelController {
         let hasPrev: UInt8 = (!snapshot.readonlyNotice && snapshot.pageStart > 0) ? 1 : 0
         let hasNext: UInt8 = (!snapshot.readonlyNotice && snapshot.pageStart + snapshot.pageSize < snapshot.totalCount) ? 1 : 0
         let hasContent = !preeditText.isEmpty || !slice.isEmpty
-        let nowMs = Self.monotonicNowMs()
 
         arena.withUnsafeBufferPointer { rawBuf in
             guard let base = rawBuf.baseAddress else { return }
@@ -575,6 +726,11 @@ final class CandidatePanelController {
                     has_next_page: hasNext,
                     visible: hasContent ? 1 : 0
                 )
+                otoha_ui_set_ghost_punct(
+                    renderer,
+                    ghostPunctSpan.1 > 0 ? charBase.advanced(by: ghostPunctSpan.0) : nil,
+                    ghostPunctSpan.1
+                )
                 otoha_ui_update_snapshot(renderer, &snap, nowMs)
             }
         }
@@ -582,11 +738,195 @@ final class CandidatePanelController {
         renderFluentFrame(renderer: renderer, nowMs: nowMs, freezePosition: false)
     }
 
+    private func updateFluentMatrix(renderer: OpaquePointer, snapshot: MatrixPanelSnapshot, anchorRect: NSRect) {
+        fadingOut = false
+        let nowMs = Self.monotonicNowMs()
+        if !matrixModeActive {
+            _ = otoha_ui_set_hover_at(renderer, -1, nowMs)
+        }
+        lastAnchorRect = anchorRect
+        lastReadonlyNotice = false
+
+        let targetScreen = Self.bestScreen(for: anchorRect)
+        let backingScale = max(1.0, min(4.0, targetScreen?.backingScaleFactor ?? 2.0))
+        lastScaleFactor = backingScale
+
+        let visibleW = targetScreen?.visibleFrame.width ?? 1440
+        let maxLogicalW = UInt32(max(480, min(920, Int((visibleW - 32.0) / Self.macOpticalScale))))
+        let renderScale = Float(max(0.75, min(4.0, backingScale * Self.macOpticalScale)))
+        var cfg = OtohaUiConfig(
+            theme: prefsWatcher.settings.resolvedTheme(appearance: panel.effectiveAppearance),
+            reduced_motion: prefsWatcher.settings.reducedMotion ? 1 : 0,
+            font_size_px: prefsWatcher.settings.fontSizePx,
+            scale_factor: renderScale,
+            max_logical_w: maxLogicalW
+        )
+        otoha_ui_set_config(renderer, &cfg)
+
+        // 将矩阵全部 UTF-8 字符串紧凑存入单一连续内存区，避免跨闭包悬空指针。
+        var arena: [UInt8] = []
+        arena.reserveCapacity(1024)
+        func appendUtf8(_ s: String) -> (Int, Int) {
+            let start = arena.count
+            arena.append(contentsOf: s.utf8)
+            return (start, arena.count - start)
+        }
+
+        let preeditText = snapshot.showPreeditBar ? (snapshot.preeditConfirmed + snapshot.preeditTail) : ""
+        let preeditSpan = appendUtf8(preeditText)
+        let preeditCursor: Int32 = snapshot.showPreeditBar
+            ? Int32(snapshot.preeditConfirmed.utf8.count + snapshot.preeditCursorUtf8)
+            : -1
+        let ghostSpan = appendUtf8(snapshot.ghostPunct)
+
+        struct SpanChunk {
+            let colStart: UInt32
+            let colEnd: UInt32
+            let currentText: (Int, Int)
+            let minMargin: Float
+            let pinned: UInt8
+            let explicitPin: UInt8
+            let altRange: Range<Int>
+        }
+        struct SpanCol {
+            let colIdx: UInt32
+            let currentChar: (Int, Int)
+            let margin: Float
+            let pinned: UInt8
+            let scrollOffset: UInt32
+            let altRange: Range<Int>
+        }
+
+        var altWordSpans: [(Int, Int)] = []
+        var spanChunks: [SpanChunk] = []
+        spanChunks.reserveCapacity(snapshot.chunks.count)
+        for ch in snapshot.chunks {
+            let altStart = altWordSpans.count
+            for w in ch.altWords {
+                altWordSpans.append(appendUtf8(w))
+            }
+            spanChunks.append(SpanChunk(
+                colStart: UInt32(max(0, ch.colStart)),
+                colEnd: UInt32(max(0, ch.colEnd)),
+                currentText: appendUtf8(ch.currentText),
+                minMargin: ch.minMargin,
+                pinned: ch.pinned ? 1 : 0,
+                explicitPin: ch.explicitPin ? 1 : 0,
+                altRange: altStart..<altWordSpans.count
+            ))
+        }
+
+        var altCharSpans: [(Int, Int)] = []
+        var spanCols: [SpanCol] = []
+        spanCols.reserveCapacity(snapshot.charCols.count)
+        for col in snapshot.charCols {
+            let altStart = altCharSpans.count
+            for c in col.altChars {
+                altCharSpans.append(appendUtf8(c))
+            }
+            spanCols.append(SpanCol(
+                colIdx: UInt32(max(0, col.colIdx)),
+                currentChar: appendUtf8(col.currentChar),
+                margin: col.margin,
+                pinned: col.pinned ? 1 : 0,
+                scrollOffset: UInt32(max(0, col.scrollOffset)),
+                altRange: altStart..<altCharSpans.count
+            ))
+        }
+
+        if arena.isEmpty {
+            arena.append(0)
+        }
+
+        arena.withUnsafeBufferPointer { rawBuf in
+            guard let base = rawBuf.baseAddress else { return }
+            let charBase = UnsafeRawPointer(base).assumingMemoryBound(to: CChar.self)
+            func strPtr(_ span: (Int, Int)) -> UnsafePointer<CChar>? {
+                span.1 > 0 ? charBase.advanced(by: span.0) : nil
+            }
+
+            let altWordSlices: [OtohaUiUtf8Slice] = altWordSpans.map { sp in
+                OtohaUiUtf8Slice(ptr: strPtr(sp), len: sp.1)
+            }
+            let altCharSlices: [OtohaUiUtf8Slice] = altCharSpans.map { sp in
+                OtohaUiUtf8Slice(ptr: strPtr(sp), len: sp.1)
+            }
+
+            altWordSlices.withUnsafeBufferPointer { awBuf in
+                altCharSlices.withUnsafeBufferPointer { acBuf in
+                    let ffiChunks: [OtohaUiMatrixChunk] = spanChunks.map { sc in
+                        let altPtr = (!sc.altRange.isEmpty && awBuf.baseAddress != nil)
+                            ? awBuf.baseAddress!.advanced(by: sc.altRange.lowerBound)
+                            : nil
+                        return OtohaUiMatrixChunk(
+                            col_start: sc.colStart,
+                            col_end: sc.colEnd,
+                            current_text_ptr: strPtr(sc.currentText),
+                            current_text_len: sc.currentText.1,
+                            min_margin: sc.minMargin,
+                            pinned: sc.pinned,
+                            explicit_pin: sc.explicitPin,
+                            alt_words: altPtr,
+                            alt_word_count: sc.altRange.count
+                        )
+                    }
+                    let ffiCols: [OtohaUiMatrixCharCol] = spanCols.map { sc in
+                        let altPtr = (!sc.altRange.isEmpty && acBuf.baseAddress != nil)
+                            ? acBuf.baseAddress!.advanced(by: sc.altRange.lowerBound)
+                            : nil
+                        return OtohaUiMatrixCharCol(
+                            col_idx: sc.colIdx,
+                            current_char_ptr: strPtr(sc.currentChar),
+                            current_char_len: sc.currentChar.1,
+                            margin: sc.margin,
+                            pinned: sc.pinned,
+                            scroll_offset: sc.scrollOffset,
+                            alt_chars: altPtr,
+                            alt_char_count: sc.altRange.count
+                        )
+                    }
+                    ffiChunks.withUnsafeBufferPointer { cBuf in
+                        ffiCols.withUnsafeBufferPointer { lBuf in
+                            var mstate = OtohaUiMatrixState(
+                                preedit_ptr: strPtr(preeditSpan),
+                                preedit_len: preeditSpan.1,
+                                preedit_cursor: preeditSpan.1 > 0 ? preeditCursor : -1,
+                                aux_up_ptr: nil,
+                                aux_up_len: 0,
+                                ghost_punct_ptr: strPtr(ghostSpan),
+                                ghost_punct_len: ghostSpan.1,
+                                chunks: cBuf.isEmpty ? nil : cBuf.baseAddress,
+                                chunk_count: cBuf.count,
+                                char_cols: lBuf.isEmpty ? nil : lBuf.baseAddress,
+                                char_col_count: lBuf.count,
+                                word_row_count: UInt32(max(0, snapshot.wordRowCount)),
+                                visible_char_rows: 4,
+                                focus_zone: snapshot.focusZone,
+                                focus_col_idx: UInt32(max(0, snapshot.focusColIdx)),
+                                focus_row_in_zone: UInt32(max(0, snapshot.focusRowInZone)),
+                                low_margin_threshold: snapshot.lowMarginThreshold,
+                                visible: 1
+                            )
+                            otoha_ui_update_matrix(renderer, &mstate, nowMs)
+                        }
+                    }
+                }
+            }
+        }
+        for i in 0..<arena.count { arena[i] = 0 }
+
+        matrixModeActive = true
+        renderFluentFrame(renderer: renderer, nowMs: nowMs, freezePosition: false)
+    }
+
     private func renderFluentFrame(renderer: OpaquePointer, nowMs: UInt64, freezePosition: Bool) {
-        let metrics = otoha_ui_measure(renderer, nowMs)
+        let metrics = matrixModeActive
+            ? otoha_ui_measure_matrix(renderer, nowMs)
+            : otoha_ui_measure(renderer, nowMs)
         if metrics.visible == 0 || metrics.buffer_w == 0 || metrics.buffer_h == 0 {
             stopFrameTimer()
             fadingOut = false
+            matrixModeActive = false
             if panel.isVisible {
                 panel.orderOut(nil)
             }
@@ -598,14 +938,23 @@ final class CandidatePanelController {
         let stride = bufW * 4
         let byteCount = stride * bufH
         let buffer = pixelPool.acquire(minBytes: byteCount)
-        let needsNext = otoha_ui_render_bgra(
-            renderer,
-            nowMs,
-            buffer.pointer,
-            metrics.buffer_w,
-            metrics.buffer_h,
-            UInt32(stride)
-        )
+        let needsNext = matrixModeActive
+            ? otoha_ui_render_matrix_bgra(
+                renderer,
+                nowMs,
+                buffer.pointer,
+                metrics.buffer_w,
+                metrics.buffer_h,
+                UInt32(stride)
+            )
+            : otoha_ui_render_bgra(
+                renderer,
+                nowMs,
+                buffer.pointer,
+                metrics.buffer_w,
+                metrics.buffer_h,
+                UInt32(stride)
+            )
 
         // 通过自定义释放回调将缓冲直接交给 CGDataProvider，避免每帧整图堆分配与拷贝；
         // 像素缓冲在对应 CGImage 释放后才归还复用池，避免被后续帧覆写。
@@ -692,10 +1041,34 @@ final class CandidatePanelController {
         frameTimer = nil
     }
 
-    private func handleFluentClick(logicalX: Float, logicalY: Float) {
+    private func handleFluentClick(logicalX: Float, logicalY: Float, shiftHeld: Bool) {
         guard !lastReadonlyNotice, let renderer = fluentRenderer else { return }
         let invScale = Float(1.0 / Self.macOpticalScale)
-        let hit = otoha_ui_hit_test(renderer, logicalX * invScale, logicalY * invScale)
+        let rx = logicalX * invScale
+        let ry = logicalY * invScale
+        if matrixModeActive {
+            let hit = otoha_ui_matrix_hit_test(renderer, rx, ry)
+            switch hit.kind {
+            case UInt8(OTOHA_UI_MATRIX_HIT_HEADER_ROW0.rawValue):
+                onMatrixClickCell?(UInt8(OTOHA_UI_MATRIX_ZONE_HEADER_ROW0.rawValue), Int(hit.col_idx), 0, shiftHeld)
+            case UInt8(OTOHA_UI_MATRIX_HIT_WORD_CELL.rawValue):
+                onMatrixClickCell?(UInt8(OTOHA_UI_MATRIX_ZONE_WORD_ROWS.rawValue), Int(hit.col_idx), Int(hit.row_in_zone), shiftHeld)
+            case UInt8(OTOHA_UI_MATRIX_HIT_CHAR_CELL.rawValue):
+                onMatrixClickCell?(UInt8(OTOHA_UI_MATRIX_ZONE_CHAR_ROWS.rawValue), Int(hit.col_idx), Int(hit.row_in_zone), shiftHeld)
+            case UInt8(OTOHA_UI_MATRIX_HIT_COL_SCROLL_UP.rawValue):
+                onMatrixScrollCol?(Int(hit.col_idx), -1)
+            case UInt8(OTOHA_UI_MATRIX_HIT_COL_SCROLL_DOWN.rawValue):
+                onMatrixScrollCol?(Int(hit.col_idx), 1)
+            case UInt8(OTOHA_UI_MATRIX_HIT_VIEWPORT_PREV.rawValue):
+                onMatrixMoveCol?(-1)
+            case UInt8(OTOHA_UI_MATRIX_HIT_VIEWPORT_NEXT.rawValue):
+                onMatrixMoveCol?(1)
+            default:
+                break
+            }
+            return
+        }
+        let hit = otoha_ui_hit_test(renderer, rx, ry)
         if hit >= 0 {
             onSelectIndex?(lastPageStart + Int(hit))
         } else if hit == -2 {
@@ -705,19 +1078,53 @@ final class CandidatePanelController {
         }
     }
 
+    private func handleFluentScroll(logicalX: Float, logicalY: Float, scrollDown: Bool) {
+        guard usingFluentView, !fadingOut, !lastReadonlyNotice, let renderer = fluentRenderer else { return }
+        if matrixModeActive {
+            let invScale = Float(1.0 / Self.macOpticalScale)
+            let hit = otoha_ui_matrix_hit_test(renderer, logicalX * invScale, logicalY * invScale)
+            if hit.kind == UInt8(OTOHA_UI_MATRIX_HIT_CHAR_CELL.rawValue)
+                || hit.kind == UInt8(OTOHA_UI_MATRIX_HIT_COL_SCROLL_UP.rawValue)
+                || hit.kind == UInt8(OTOHA_UI_MATRIX_HIT_COL_SCROLL_DOWN.rawValue)
+            {
+                onMatrixScrollCol?(Int(hit.col_idx), scrollDown ? 1 : -1)
+            }
+            return
+        }
+        onPageTurn?(scrollDown ? 1 : -1)
+    }
+
     private func handleFluentHover(logicalX: Float, logicalY: Float) {
         guard usingFluentView, !fadingOut, !lastReadonlyNotice, let renderer = fluentRenderer else { return }
         let invScale = Float(1.0 / Self.macOpticalScale)
-        let hit = otoha_ui_hit_test(renderer, logicalX * invScale, logicalY * invScale)
-        if otoha_ui_set_hover(renderer, hit) {
-            renderFluentFrame(renderer: renderer, nowMs: Self.monotonicNowMs(), freezePosition: true)
+        let rx = logicalX * invScale
+        let ry = logicalY * invScale
+        let nowMs = Self.monotonicNowMs()
+        if matrixModeActive {
+            var hit = otoha_ui_matrix_hit_test(renderer, rx, ry)
+            if otoha_ui_matrix_set_hover_at(renderer, &hit, nowMs) {
+                renderFluentFrame(renderer: renderer, nowMs: nowMs, freezePosition: true)
+            }
+            return
+        }
+        let hit = otoha_ui_hit_test(renderer, rx, ry)
+        if otoha_ui_set_hover_at(renderer, hit, nowMs) {
+            renderFluentFrame(renderer: renderer, nowMs: nowMs, freezePosition: true)
         }
     }
 
     private func handleFluentHoverClear() {
         guard usingFluentView, !fadingOut, let renderer = fluentRenderer else { return }
-        if otoha_ui_set_hover(renderer, -1) {
-            renderFluentFrame(renderer: renderer, nowMs: Self.monotonicNowMs(), freezePosition: true)
+        let nowMs = Self.monotonicNowMs()
+        if matrixModeActive {
+            var empty = OtohaUiMatrixHit()
+            if otoha_ui_matrix_set_hover_at(renderer, &empty, nowMs) {
+                renderFluentFrame(renderer: renderer, nowMs: nowMs, freezePosition: true)
+            }
+            return
+        }
+        if otoha_ui_set_hover_at(renderer, -1, nowMs) {
+            renderFluentFrame(renderer: renderer, nowMs: nowMs, freezePosition: true)
         }
     }
 

@@ -103,6 +103,7 @@ final class OtohaSharedEngine {
             configVersion = ver
         }
         hasConfigSnapshot = true
+        activeController?.syncMatrixConfig()
         if let store = ctxStore,
            (config.privacyMode && !prevPriv) || (!config.contextDisambiguationEnabled && prevCtx)
         {
