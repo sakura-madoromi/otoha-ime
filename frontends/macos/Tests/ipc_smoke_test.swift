@@ -71,12 +71,48 @@ struct OtohaMacOSSmokeTest {
         cfgCheck.apply(json: [
             "excluded_apps": ["keepassxc"],
             "stats_excluded_apps": ["wechat"],
+            "double_pinyin_preedit_mode": "compact",
+            "chunk_grid_enabled": true,
+            "chunk_grid_trigger_key": "ctrl_down",
+            "chunk_repredict_mode": "explicit",
+            "chunk_low_margin_threshold": 0.42,
+            "auto_punct_enabled": true,
+            "auto_punct_commit_key": "shift_space",
+            "model_supports_auto_punct": true,
+            "scheme_uses_semicolon": true,
         ])
         assertTrue(cfgCheck.excludedApps.contains("keepassxc"), "隐私直通应用解码")
         assertTrue(cfgCheck.statsExcludedApps.contains("wechat"), "仅排除统计应用解码")
+        assertEqual(cfgCheck.doublePinyinPreeditMode, "compact", "双拼紧凑预编辑配置解码")
+        assertEqual(cfgCheck.chunkRepredictMode, "explicit", "矩阵重预测模式解码")
+        assertTrue(abs(cfgCheck.chunkLowMarginThreshold - 0.42) < 0.001, "矩阵低置信阈值解码")
         assertTrue(OtohaText.appIdMatches("Terminal", "com.apple.Terminal"), "Bundle ID 末段匹配")
         assertTrue(OtohaText.appIdMatches("windowsterminal", "WindowsTerminal.exe"), ".exe 归一化匹配")
         assertTrue(!OtohaText.appIdMatches("Terminal", "com.apple.Notes"), "非匹配应用返回 false")
+
+        // 1.8 SessionFsm C99 ABI 与双拼分号奇偶位 / 二维修订矩阵配置往返校验
+        guard let fsm = otoha_fsm_new() else {
+            fputs("ASSERTION FAILED: otoha_fsm_new 返回 nil\n", stderr)
+            exit(1)
+        }
+        defer { otoha_fsm_free(fsm) }
+        var mcfg = cfgCheck.buildMatrixConfig()
+        otoha_session_set_matrix_config(fsm, &mcfg)
+        var readMcfg = OtohaMatrixConfig()
+        assertTrue(otoha_session_get_matrix_config(fsm, &readMcfg), "读取矩阵配置成功")
+        assertEqual(readMcfg.chunk_grid_enabled, true, "矩阵开关透传一致")
+        assertEqual(readMcfg.chunk_repredict_mode, UInt8(OTOHA_MATRIX_REPREDICT_EXPLICIT.rawValue), "矩阵重预测模式一致")
+        assertEqual(readMcfg.auto_punct_enabled, true, "自动标点开关受模型能力门控开启")
+        assertEqual(readMcfg.auto_punct_commit_key, UInt8(OTOHA_AUTO_PUNCT_KEY_SHIFT_SPACE.rawValue), "自动标点热键一致")
+
+        var fcfg = cfgCheck.buildFsmConfig()
+        let keyK = OtohaFsmKeyEvent(key: UInt8(OTOHA_FSM_KEY_ASCII.rawValue), ascii_ch: UInt8(ascii: "k"), mods: 0, now_us: 1)
+        let outK = otoha_fsm_on_key(fsm, keyK, &fcfg)
+        assertTrue(outK.consumed && outK.need_compose, "SessionFsm 接收首字母 k")
+        let keySemi = OtohaFsmKeyEvent(key: UInt8(OTOHA_FSM_KEY_ASCII.rawValue), ascii_ch: UInt8(ascii: ";"), mods: 0, now_us: 2)
+        let outSemi = otoha_fsm_on_key(fsm, keySemi, &fcfg)
+        assertTrue(outSemi.consumed && outSemi.need_compose, "双拼奇数声母位后分号作为韵母插入")
+        assertEqual(OtohaText.strViewToString(otoha_fsm_raw_view(fsm)), "k;", "双拼原码为 k;")
 
         // 2. 端到端 IPC 冒烟测试（由命令行传入 --runtime <path> 时执行）
         let args = CommandLine.arguments

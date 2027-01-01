@@ -1,4 +1,4 @@
-// Otoha macOS 键盘事件分发与预编辑光标、退格、选词翻页及标点顶屏处理。
+// Otoha macOS 薄壳键盘事件适配：隐私门控、NSEvent 键码翻译并委托至 otoha-session SessionFsm。
 //
 // 许可证：GPL-3.0-or-later
 
@@ -6,30 +6,255 @@ import Cocoa
 import InputMethodKit
 
 extension OtohaInputController {
+    /// 将 macOS `NSEvent` 翻译为平台无关的 `OtohaFsmKeyEvent`。
+    ///
+    /// - 组句态：将裸 `Option + Backspace` 归一化为 `Ctrl + Backspace`（按音节退格），保留 `Command` 快捷键透传。
+    /// - 非组句态：将 `Command + A/V/X/Z/Y`（含 `Command + Shift + Z` 重做）、`Option/Command + Backspace/方向键`
+    ///   归一化为 `Ctrl` 修饰，使 `SessionFsm` 准确分类直通前文池动作（`consumed` 仍保持 `false` 不拦截宿主快捷键）。
+    private func translateMacKey(_ event: NSEvent, isComposing: Bool) -> OtohaFsmKeyEvent {
+        let flags = event.modifierFlags
+        let keyCode = event.keyCode
+        let chars = event.characters ?? ""
+        let charsIgnoring = event.charactersIgnoringModifiers ?? ""
+
+        let hasShift = flags.contains(.shift)
+        let hasCtrl = flags.contains(.control)
+        let hasOption = flags.contains(.option)
+        let hasCommand = flags.contains(.command)
+        let hasCapsLock = flags.contains(.capsLock)
+
+        var mods: UInt8 = 0
+        if hasShift { mods |= UInt8(OTOHA_MAC_FSM_MOD_SHIFT) }
+        if hasCtrl { mods |= UInt8(OTOHA_MAC_FSM_MOD_CTRL) }
+        if hasOption { mods |= UInt8(OTOHA_MAC_FSM_MOD_ALT) }
+        if hasCommand { mods |= UInt8(OTOHA_MAC_FSM_MOD_SUPER) }
+        if hasCapsLock { mods |= UInt8(OTOHA_MAC_FSM_MOD_CAPSLOCK) }
+
+        var fsmKey = UInt8(OTOHA_FSM_KEY_OTHER.rawValue)
+        var asciiCh: UInt8 = 0
+
+        switch keyCode {
+        case 51: // Backspace
+            fsmKey = UInt8(OTOHA_FSM_KEY_BACKSPACE.rawValue)
+            if isComposing && hasOption && !hasCtrl && !hasCommand && !hasShift {
+                mods = (mods & ~UInt8(OTOHA_MAC_FSM_MOD_ALT)) | UInt8(OTOHA_MAC_FSM_MOD_CTRL)
+            } else if !isComposing && (hasOption || hasCommand) && !hasCtrl {
+                mods = (mods & ~(UInt8(OTOHA_MAC_FSM_MOD_ALT) | UInt8(OTOHA_MAC_FSM_MOD_SUPER))) | UInt8(OTOHA_MAC_FSM_MOD_CTRL)
+            }
+        case 117: // Forward Delete
+            fsmKey = UInt8(OTOHA_FSM_KEY_DELETE.rawValue)
+        case 36, 76: // Return / Numpad Enter
+            fsmKey = UInt8(OTOHA_FSM_KEY_RETURN.rawValue)
+        case 53: // Escape
+            fsmKey = UInt8(OTOHA_FSM_KEY_ESCAPE.rawValue)
+        case 49: // Space
+            fsmKey = UInt8(OTOHA_FSM_KEY_SPACE.rawValue)
+        case 48: // Tab / Backtab
+            fsmKey = hasShift
+                ? UInt8(OTOHA_FSM_KEY_ISO_LEFT_TAB.rawValue)
+                : UInt8(OTOHA_FSM_KEY_TAB.rawValue)
+        case 123: // Left
+            fsmKey = UInt8(OTOHA_FSM_KEY_LEFT.rawValue)
+        case 124: // Right
+            fsmKey = UInt8(OTOHA_FSM_KEY_RIGHT.rawValue)
+        case 126: // Up
+            fsmKey = UInt8(OTOHA_FSM_KEY_UP.rawValue)
+        case 125: // Down
+            fsmKey = UInt8(OTOHA_FSM_KEY_DOWN.rawValue)
+        case 115: // Home
+            fsmKey = UInt8(OTOHA_FSM_KEY_HOME.rawValue)
+        case 119: // End
+            fsmKey = UInt8(OTOHA_FSM_KEY_END.rawValue)
+        case 116: // PageUp
+            fsmKey = UInt8(OTOHA_FSM_KEY_PAGE_UP.rawValue)
+        case 121: // PageDown
+            fsmKey = UInt8(OTOHA_FSM_KEY_PAGE_DOWN.rawValue)
+        // 小键盘数字与运算符
+        case 82: fsmKey = UInt8(OTOHA_FSM_KEY_KEYPAD_DIGIT.rawValue); asciiCh = UInt8(ascii: "0")
+        case 83: fsmKey = UInt8(OTOHA_FSM_KEY_KEYPAD_DIGIT.rawValue); asciiCh = UInt8(ascii: "1")
+        case 84: fsmKey = UInt8(OTOHA_FSM_KEY_KEYPAD_DIGIT.rawValue); asciiCh = UInt8(ascii: "2")
+        case 85: fsmKey = UInt8(OTOHA_FSM_KEY_KEYPAD_DIGIT.rawValue); asciiCh = UInt8(ascii: "3")
+        case 86: fsmKey = UInt8(OTOHA_FSM_KEY_KEYPAD_DIGIT.rawValue); asciiCh = UInt8(ascii: "4")
+        case 87: fsmKey = UInt8(OTOHA_FSM_KEY_KEYPAD_DIGIT.rawValue); asciiCh = UInt8(ascii: "5")
+        case 88: fsmKey = UInt8(OTOHA_FSM_KEY_KEYPAD_DIGIT.rawValue); asciiCh = UInt8(ascii: "6")
+        case 89: fsmKey = UInt8(OTOHA_FSM_KEY_KEYPAD_DIGIT.rawValue); asciiCh = UInt8(ascii: "7")
+        case 91: fsmKey = UInt8(OTOHA_FSM_KEY_KEYPAD_DIGIT.rawValue); asciiCh = UInt8(ascii: "8")
+        case 92: fsmKey = UInt8(OTOHA_FSM_KEY_KEYPAD_DIGIT.rawValue); asciiCh = UInt8(ascii: "9")
+        case 69: fsmKey = UInt8(OTOHA_FSM_KEY_KEYPAD_ADD.rawValue)
+        case 78: fsmKey = UInt8(OTOHA_FSM_KEY_KEYPAD_SUB.rawValue)
+        case 67: fsmKey = UInt8(OTOHA_FSM_KEY_KEYPAD_MUL.rawValue)
+        case 75: fsmKey = UInt8(OTOHA_FSM_KEY_KEYPAD_DIV.rawValue)
+        case 65: fsmKey = UInt8(OTOHA_FSM_KEY_KEYPAD_DEC.rawValue)
+        default:
+            // Control / Command 组合键下 `characters` 常为控制字符，优先取 `charactersIgnoringModifiers` 的可见 ASCII。
+            let preferRawAscii = hasCtrl || hasCommand
+            if !preferRawAscii, chars.count == 1, let ch = chars.first, let b = ch.asciiValue,
+               b >= 0x20 && b < 0x7F
+            {
+                fsmKey = UInt8(OTOHA_FSM_KEY_ASCII.rawValue)
+                asciiCh = b
+            } else if charsIgnoring.count == 1, let ch = charsIgnoring.first, let b = ch.asciiValue,
+                      b >= 0x20 && b < 0x7F
+            {
+                fsmKey = UInt8(OTOHA_FSM_KEY_ASCII.rawValue)
+                asciiCh = b
+            } else if keyCode == 47 && hasCtrl && !hasOption && !hasCommand && !hasShift {
+                // 兼容部分键盘布局下 Control+. 的句号键码回退
+                fsmKey = UInt8(OTOHA_FSM_KEY_ASCII.rawValue)
+                asciiCh = UInt8(ascii: ".")
+            }
+        }
+
+        // 非组句态：将 macOS 的 Command+A/V/X/Z/Y 及 Option/Command 方向键归一化为 Ctrl，便于共享前文池识别编辑断层
+        if !isComposing {
+            let isNavKey = fsmKey == UInt8(OTOHA_FSM_KEY_LEFT.rawValue)
+                || fsmKey == UInt8(OTOHA_FSM_KEY_RIGHT.rawValue)
+                || fsmKey == UInt8(OTOHA_FSM_KEY_UP.rawValue)
+                || fsmKey == UInt8(OTOHA_FSM_KEY_DOWN.rawValue)
+                || fsmKey == UInt8(OTOHA_FSM_KEY_HOME.rawValue)
+                || fsmKey == UInt8(OTOHA_FSM_KEY_END.rawValue)
+                || fsmKey == UInt8(OTOHA_FSM_KEY_PAGE_UP.rawValue)
+                || fsmKey == UInt8(OTOHA_FSM_KEY_PAGE_DOWN.rawValue)
+            if isNavKey && (hasOption || hasCommand) {
+                mods &= ~(UInt8(OTOHA_MAC_FSM_MOD_ALT) | UInt8(OTOHA_MAC_FSM_MOD_SUPER))
+            } else if hasCommand && !hasCtrl && !hasOption && fsmKey == UInt8(OTOHA_FSM_KEY_ASCII.rawValue) {
+                let lower = (asciiCh >= UInt8(ascii: "A") && asciiCh <= UInt8(ascii: "Z"))
+                    ? (asciiCh + 32)
+                    : asciiCh
+                let isMacEditCmd = (!hasShift && (lower == UInt8(ascii: "a") || lower == UInt8(ascii: "v")
+                    || lower == UInt8(ascii: "x") || lower == UInt8(ascii: "z") || lower == UInt8(ascii: "y")))
+                    || (hasShift && lower == UInt8(ascii: "z"))
+                if isMacEditCmd {
+                    mods = (mods & ~UInt8(OTOHA_MAC_FSM_MOD_SUPER)) | UInt8(OTOHA_MAC_FSM_MOD_CTRL)
+                }
+            }
+        }
+
+        let nowUs = UInt64(max(0.0, ProcessInfo.processInfo.systemUptime * 1_000_000.0))
+        return OtohaFsmKeyEvent(key: fsmKey, ascii_ch: asciiCh, mods: mods, now_us: nowUs)
+    }
+
+    func applyDirectContextAction(_ action: UInt8, asciiCh: UInt8, appId: String) {
+        guard let store = shared.ctxStore, isContextAllowed(appId: appId) else { return }
+        guard action != UInt8(OTOHA_FSM_DIRECT_CTX_NONE.rawValue) else { return }
+        switch action {
+        case UInt8(OTOHA_FSM_DIRECT_CTX_ENTER.rawValue):
+            appId.withCString { aPtr in
+                otoha_ctx_store_on_enter(store, aPtr, appId.utf8.count, wireId, 0)
+            }
+        case UInt8(OTOHA_FSM_DIRECT_CTX_BARE_BACKSPACE.rawValue):
+            appId.withCString { aPtr in
+                otoha_ctx_store_on_bare_backspace(store, aPtr, appId.utf8.count, wireId, 0)
+            }
+        case UInt8(OTOHA_FSM_DIRECT_CTX_CURSOR_BREAK.rawValue):
+            appId.withCString { aPtr in
+                otoha_ctx_store_on_cursor_break(store, aPtr, appId.utf8.count, wireId, false, 0)
+            }
+        case UInt8(OTOHA_FSM_DIRECT_CTX_CURSOR_BREAK_CLEARED_ALL.rawValue):
+            appId.withCString { aPtr in
+                otoha_ctx_store_on_cursor_break(store, aPtr, appId.utf8.count, wireId, true, 0)
+            }
+        case UInt8(OTOHA_FSM_DIRECT_CTX_COMMIT_ASCII.rawValue):
+            var ch = CChar(bitPattern: asciiCh)
+            appId.withCString { aPtr in
+                withUnsafePointer(to: &ch) { cPtr in
+                    otoha_ctx_store_on_commit(store, aPtr, appId.utf8.count, wireId, cPtr, 1, true, false, 0)
+                }
+            }
+        default:
+            break
+        }
+    }
+
+    func handleFsmOutcome(_ out: OtohaFsmOutcome, client: (any IMKTextInput)?, appId: String) {
+        if out.en_turn_report_chars > 0 {
+            reportEnTurnChars(out.en_turn_report_chars)
+        }
+
+        if out.punct_mode_toggled {
+            shared.asciiPunct = otoha_fsm_ascii_punct(fsm)
+            let anchor = queryAnchorRect(client: client)
+            shared.modeToast.show(
+                label: shared.asciiPunct ? "." : "。",
+                isChinese: !shared.asciiPunct,
+                anchorRect: anchor
+            )
+        }
+
+        if out.direct_ctx_action != UInt8(OTOHA_FSM_DIRECT_CTX_NONE.rawValue) {
+            applyDirectContextAction(out.direct_ctx_action, asciiCh: out.direct_ctx_ascii, appId: appId)
+        }
+
+        if out.aborted {
+            let sum = fsmSummary()
+            reportAbortTelemetry(
+                appId: appId,
+                keystrokes: sum.last_abort_keystrokes,
+                backspaces: sum.last_abort_backspaces
+            )
+            clearSessionPanelOnly(
+                client: client,
+                sendClear: out.need_notify_session_clear,
+                exitReason: OTOHA_UI_EXIT_CANCEL
+            )
+            return
+        }
+
+        if out.has_forget {
+            _ = forgetCandidate(at: out.forget_candidate_idx, client: client)
+            return
+        }
+
+        if out.commit_kind != UInt8(OTOHA_FSM_COMMIT_NONE.rawValue) {
+            commitFromFsm(client: client)
+            return
+        }
+
+        if out.need_compose {
+            composeAndRender(client: client, isCycleOrHint: out.is_cycle_or_hint)
+            return
+        }
+
+        if out.panel_changed {
+            renderPanel(client: client)
+            return
+        }
+
+        if out.need_clear_panel {
+            clearSessionPanelOnly(
+                client: client,
+                sendClear: out.need_notify_session_clear,
+                exitReason: OTOHA_UI_EXIT_CANCEL
+            )
+        }
+    }
+
     func handleKeyEvent(_ event: NSEvent!, client sender: Any!) -> Bool {
         guard let event = event else { return false }
         let client: (any IMKTextInput)? = (sender as? (any IMKTextInput)) ?? self.client()
         activeClient = client
 
-        // 1. 密码框 / 排除应用立即透传并清理会话
+        // 1. 密码框 / 排除应用立即透传并零化会话缓冲
         let appId = clientBundleId(client)
         let sensitive = isSensitiveInput()
         let excluded = isExcludedApp(appId)
         if sensitive || excluded {
             syncPrivacy(sensitive: sensitive, excluded: excluded)
-            shared.modeToast.hide()
             if let store = shared.ctxStore {
+                if !activeAppId.isEmpty && activeAppId != appId {
+                    activeAppId.withCString { pPtr in
+                        otoha_ctx_store_focus_out(store, pPtr, activeAppId.utf8.count, wireId, 0)
+                    }
+                }
                 appId.withCString { aPtr in
                     otoha_ctx_store_clear_session(store, aPtr, appId.utf8.count, wireId)
                 }
             }
-            resetQuotes()
-            enTurn = OtohaEnTurnState(chars: 0, last_us: 0)
             pendingEarlySwitch = 0
-            recentAsciiTail.removeAll()
             activeAppId.removeAll()
-            if !raw.isEmpty {
-                clearSession(client: client, sendClear: true)
+            let hadRaw = otoha_fsm_clear_privacy_and_quotes(fsm)
+            if hadRaw || ctxFrozen {
+                clearSessionPanelOnly(client: client, sendClear: true)
             }
             return false
         }
@@ -40,680 +265,45 @@ extension OtohaInputController {
             applyAppInitialMode(client: client)
         }
 
-        let mods = event.modifierFlags.intersection([.command, .control, .option, .shift])
+        syncFsmModesFromShared()
+        syncMatrixConfig()
+
+        let sum = fsmSummary()
+        let hasCas = !event.modifierFlags.intersection([.control, .option, .command]).isEmpty
         let capsLock = event.modifierFlags.contains(.capsLock)
-        let keyCode = event.keyCode
-        let chars = event.characters ?? ""
-        let charsIgnoring = event.charactersIgnoringModifiers ?? ""
-        let hasShift = mods.contains(.shift)
 
-        if shared.asciiMode {
-            lastKeyWasDigit = false
-            recordDirectContextKey(appId: appId, keyCode: keyCode, mods: mods, chars: chars, charsIgnoring: charsIgnoring)
-            if mods.intersection([.command, .control, .option]).isEmpty {
-                let nowUs = UInt64(max(0.0, ProcessInfo.processInfo.systemUptime * 1_000_000.0))
-                if keyCode == 36 || keyCode == 76 { // Return / Numpad Enter
-                    flushEnTurnIfPending()
-                    recentAsciiTail.removeAll()
-                } else if keyCode == 53 { // Escape
-                    _ = otoha_en_turn_on_key(&enTurn, OTOHA_EN_KEY_ESCAPE, nowUs)
-                    recentAsciiTail.removeAll()
-                } else if keyCode == 49 { // Space
-                    _ = otoha_en_turn_on_key(&enTurn, OTOHA_EN_KEY_SPACE, nowUs)
-                    recentAsciiTail.removeAll()
-                } else if keyCode == 51 { // Backspace
-                    _ = otoha_en_turn_on_key(&enTurn, OTOHA_EN_KEY_BACKSPACE, nowUs)
-                    recentAsciiTail.removeAll()
-                } else if chars.count == 1, let ch = chars.first, ch.isASCII,
-                          let ascii = ch.asciiValue, ascii >= 0x21 && ascii < 0x7F
-                {
-                    let prevChars = enTurn.chars
-                    if otoha_en_turn_on_key(&enTurn, OTOHA_EN_KEY_PRINTABLE, nowUs) {
-                        let flushedChars = (enTurn.chars == 0) ? (prevChars + 1) : prevChars
-                        let strong = (pendingEarlySwitch == 1)
-                        if flushedChars >= 2 || (strong && flushedChars >= 1) {
-                            pendingEarlySwitch = 0
-                            appHadInput = true
-                            shared.reportAppModeEvent(
-                                appId: activeAppId,
-                                sensitive: isSensitiveInput() || lastSensitive,
-                                isEn: true,
-                                strong: strong
-                            )
-                        }
-                    }
-                }
-            }
-            return false
-        }
-
-        // 2. Control+. 快速切换中文/半角英文标点（对齐 Linux/Windows 端）
-        if mods == [.control] && (keyCode == 47 || charsIgnoring == ".") {
-            shared.asciiPunct.toggle()
-            lastKeyWasDigit = false
-            resetQuotes()
-            recentAsciiTail.removeAll()
-            let anchor = queryAnchorRect(client: client)
-            shared.modeToast.show(
-                label: shared.asciiPunct ? "." : "。",
-                isChinese: !shared.asciiPunct,
-                anchorRect: anchor
-            )
-            return true
-        }
-
-        let isBackspace = (keyCode == 51)
-        let isForwardDelete = (keyCode == 117)
-        let isWordBackspace = !raw.isEmpty && isBackspace && (mods == [.control] || mods == [.option])
-        // 原地遗忘自学习候选快捷键：Control+ForwardDelete、Shift+ForwardDelete、Control+Shift+ForwardDelete 或 Shift+Backspace
-        let isForwardDeleteForget = !raw.isEmpty && isForwardDelete
-            && (mods == [.control] || mods == [.shift] || mods == [.control, .shift])
-        let isShiftBackspaceForget = !raw.isEmpty && isBackspace && mods == [.shift]
-        let isForgetCandidateKey = isForwardDeleteForget || isShiftBackspaceForget
-        let isCtrlCursorMove = !raw.isEmpty && mods == [.control]
-            && (keyCode == 123 || keyCode == 124 || keyCode == 115 || keyCode == 119)
-
-        // 存在 Command / Control / Option 快捷键时（除组句期按音节退格、原地遗忘与 Ctrl 光标移动外）直接透传给宿主应用
-        if !mods.intersection([.command, .control, .option]).isEmpty
-            && !isWordBackspace && !isForgetCandidateKey && !isCtrlCursorMove
-        {
-            if raw.isEmpty {
-                recordDirectContextKey(appId: appId, keyCode: keyCode, mods: mods, chars: chars, charsIgnoring: charsIgnoring)
-            }
-            lastKeyWasDigit = false
-            recentAsciiTail.removeAll()
-            return false
-        }
-
-        // 3. 空输入态
-        if raw.isEmpty {
-            // 大写锁定激活时（长按 CapsLock 进入全大写模式），字母与标点统一直通并更新前文池，对齐 Linux 端。
-            if capsLock {
-                recordDirectContextKey(appId: appId, keyCode: keyCode, mods: mods, chars: chars, charsIgnoring: charsIgnoring)
-                lastKeyWasDigit = false
-                recentAsciiTail.removeAll()
-                return false
-            }
+        // 2. 空输入非修饰态按键前刷新最新后端配置并重检应用排除名单
+        if !sum.is_composing && !sum.ascii_mode && !hasCas && !capsLock {
             _ = shared.ensureSynced(forcePoll: true)
+            syncMatrixConfig()
             if isExcludedApp(appId) {
                 if let store = shared.ctxStore {
                     appId.withCString { aPtr in
                         otoha_ctx_store_clear_session(store, aPtr, appId.utf8.count, wireId)
                     }
                 }
-                resetQuotes()
                 activeAppId.removeAll()
-                lastKeyWasDigit = false
-                recentAsciiTail.removeAll()
+                _ = otoha_fsm_clear_privacy_and_quotes(fsm)
                 syncPrivacy(sensitive: false, excluded: true)
-                shared.modeToast.hide()
                 return false
             }
+        }
 
-            if !hasShift, chars.count == 1, let ch = chars.first, ch >= "0", ch <= "9" {
-                lastKeyWasDigit = true
-                OtohaText.recordRecentAsciiTail(&recentAsciiTail, committedAscii: chars)
-                recordDirectCommit(appId: appId, text: chars)
-                return false
-            }
-
-            if !shared.asciiPunct && shared.config.smartNumberPunct
-                && ((lastKeyWasDigit && (chars == "." || chars == ":"))
-                    || (chars == ":" && OtohaText.isProtocolColonPrefix(recentAsciiTail)))
-            {
-                lastKeyWasDigit = false
-                recentAsciiTail.removeAll()
-                recordDirectCommit(appId: appId, text: chars)
-                insertCommitted(chars, client: client)
-                return true
-            }
-            lastKeyWasDigit = false
-
-            if chars == "=" && !hasShift && shared.config.toolsCalculator {
-                recentAsciiTail.removeAll()
-                raw.append("=")
-                cursor = raw.utf8.count
-                composeAndRender(client: client, isCycleOrHint: false)
-                return true
-            }
-
-            if !hasShift, chars.count == 1, let ch = chars.first, ch >= "a", ch <= "z" {
-                recentAsciiTail.removeAll()
-                raw.append(ch)
-                cursor = raw.utf8.count
-                keystrokes += 1
-                composeAndRender(client: client, isCycleOrHint: false)
-                return true
-            }
-
-            if !shared.asciiPunct, chars.count == 1, let ch = chars.first, ch.isASCII {
-                if let mapped = OtohaText.mapPunctuation(
-                    ch,
-                    doubleQuoteOpen: &doubleQuoteOpen,
-                    singleQuoteOpen: &singleQuoteOpen,
-                    bracePunctMode: shared.config.bracePunctMode
-                ) {
-                    recentAsciiTail.removeAll()
-                    recordDirectCommit(appId: appId, text: mapped)
-                    insertCommitted(mapped, client: client)
-                    return true
-                }
-            }
-            recordDirectContextKey(appId: appId, keyCode: keyCode, mods: mods, chars: chars, charsIgnoring: charsIgnoring)
-            if chars.count == 1, let ch = chars.first, ch.isASCII,
-               let ascii = ch.asciiValue, ascii >= 0x20 && ascii < 0x7F
-            {
-                OtohaText.recordRecentAsciiTail(&recentAsciiTail, committedAscii: chars)
-            } else {
-                recentAsciiTail.removeAll()
-            }
+        // 3. 翻译键码并委托共享 SessionFsm 执行核心状态流转
+        let fsmEv = translateMacKey(event, isComposing: sum.is_composing)
+        // auto_punct 未启用或当前模型不支持时，组句态不吞掉宿主 Control+Return
+        let autoPunctActive = shared.config.autoPunctEnabled && shared.config.modelSupportsAutoPunct
+        if !autoPunctActive && sum.is_composing
+            && fsmEv.key == UInt8(OTOHA_FSM_KEY_RETURN.rawValue)
+            && (fsmEv.mods & UInt8(OTOHA_MAC_FSM_MOD_CTRL)) != 0
+            && (fsmEv.mods & (UInt8(OTOHA_MAC_FSM_MOD_ALT) | UInt8(OTOHA_MAC_FSM_MOD_SUPER) | UInt8(OTOHA_MAC_FSM_MOD_SHIFT))) == 0
+        {
             return false
         }
 
-        // 4. 组句中：Esc / Backspace / Forward Delete / Return
-        if keyCode == 53 { // Escape
-            reportAbortTelemetry(appId: appId)
-            clearSession(client: client, sendClear: true)
-            return true
-        }
-
-        if isForwardDeleteForget {
-            _ = forgetHighlightedCandidate(client: client)
-            return true
-        }
-        if isShiftBackspaceForget {
-            // 仅当当前高亮候选为自学习词条时原地遗忘，否则平滑退化为普通退格
-            if !readonlyNotice, highlightedIndex >= 0, highlightedIndex < candidates.count,
-               let pyKey = candidates[highlightedIndex].learnedPinyinKey, !pyKey.isEmpty,
-               let word = candidates[highlightedIndex].learnedWord, !word.isEmpty
-            {
-                _ = forgetHighlightedCandidate(client: client)
-                return true
-            }
-            handleBackspace(wordDelete: false, client: client)
-            return true
-        }
-
-        if isBackspace {
-            handleBackspace(wordDelete: isWordBackspace, client: client)
-            return true
-        }
-
-        if isForwardDelete { // Forward Delete
-            handleForwardDelete(client: client)
-            return true
-        }
-
-        if keyCode == 36 || keyCode == 76 { // Return / Numpad Enter
-            let pureRawAscii = confirmed.isEmpty
-            let tail = rawSuffix(from: segStart)
-            let commitText = pureRawAscii ? raw : (confirmed + tail)
-            let canonicalCommit = pureRawAscii ? raw : (confirmedCanonicalPrefix() + tail)
-            let hasHanzi = OtohaText.hasAnyHanzi(commitText)
-            if !pureRawAscii && hasHanzi {
-                let strongZh = (pendingEarlySwitch == -1)
-                pendingEarlySwitch = 0
-                appHadInput = true
-                shared.reportAppModeEvent(
-                    appId: activeAppId,
-                    sensitive: isSensitiveInput(),
-                    isEn: false,
-                    strong: strongZh
-                )
-            }
-            if let store = shared.ctxStore, isContextAllowed(appId: appId), !commitText.isEmpty {
-                let ctxCommit = canonicalCommit.isEmpty ? commitText : canonicalCommit
-                appId.withCString { aPtr in
-                    ctxCommit.withCString { tPtr in
-                        otoha_ctx_store_on_commit(
-                            store, aPtr, appId.utf8.count, wireId,
-                            tPtr, ctxCommit.utf8.count, false, hasHanzi, 0
-                        )
-                    }
-                }
-            }
-            sendTraceCommit(
-                appId: appId,
-                commitKind: "raw_ascii",
-                committedText: commitText,
-                canonicalText: (canonicalCommit != commitText) ? canonicalCommit : nil,
-                candidateIndex: nil,
-                wasTop1: false,
-                picked: nil
-            )
-            clearSession(client: client, sendClear: true, clearMarked: commitText.isEmpty, exitReason: OTOHA_UI_EXIT_COMMIT)
-            if pureRawAscii {
-                OtohaText.recordRecentAsciiTail(&recentAsciiTail, committedAscii: commitText)
-            }
-            insertCommitted(commitText, client: client)
-            return true
-        }
-
-        // 4.5 预编辑光标移动（对齐 Linux fcitx5-otoha）：
-        // - 竖排模式下 Left/Right/Home/End 直接移动光标；
-        // - 横排模式下 Home/End 与 Control+Left/Control+Right 移动光标（普通 Left/Right 仍选候选）。
-        let horiz = shared.config.candidateNavMode != "vertical"
-        do {
-            let clampedSegStart = min(segStart, raw.utf8.count)
-            var minCursor = clampedSegStart
-            if clampedSegStart == 0 && raw.hasPrefix("=") {
-                minCursor = 1
-            } else if clampedSegStart == 0 && (raw.hasPrefix("u+") || raw.hasPrefix("U+")) {
-                minCursor = 2
-            }
-            let cur = min(max(cursor, minCursor), raw.utf8.count)
-            let allowLrCursor = !horiz || mods == [.control]
-            if allowLrCursor && keyCode == 123 { // Left
-                if cur > minCursor {
-                    cursor = cur - 1
-                    renderPanel(client: client)
-                }
-                return true
-            }
-            if allowLrCursor && keyCode == 124 { // Right
-                if cur < raw.utf8.count {
-                    cursor = cur + 1
-                    renderPanel(client: client)
-                }
-                return true
-            }
-            if keyCode == 115 { // Home
-                if cur != minCursor {
-                    cursor = minCursor
-                    renderPanel(client: client)
-                }
-                return true
-            }
-            if keyCode == 119 { // End
-                if cur != raw.utf8.count {
-                    cursor = raw.utf8.count
-                    renderPanel(client: client)
-                }
-                return true
-            }
-        }
-
-        // 5. 计算器与 Unicode `u+` 编码续写（按当前光标位置插入）
-        let inCalcMode = (raw.first == "=" && shared.config.toolsCalculator)
-        let inUnicodeMode = (shared.config.toolsUnicode && raw.count >= 2 && (raw.hasPrefix("u+") || raw.hasPrefix("U+")))
-        let inToolMode = inCalcMode || inUnicodeMode
-        let inSymPanel = inCalcMode && OtohaText.isEqSymbolPanel(raw)
-        let isPanelSelectOrPage = inSymPanel && !hasShift && chars.count == 1 && (
-            (chars >= "1" && chars <= "9") || chars == "-" || chars == "="
-        )
-        if inCalcMode && !isPanelSelectOrPage, chars.count == 1, let ch = chars.first,
-           OtohaText.isCalcChar(ch)
-        {
-            insertAsciiAtCursor(ch)
-            composeAndRender(client: client, isCycleOrHint: false)
-            return true
-        }
-        if shared.config.toolsUnicode {
-            if (raw == "u" || raw == "U") && cursor == raw.utf8.count && chars == "+" {
-                insertAsciiAtCursor("+")
-                composeAndRender(client: client, isCycleOrHint: false)
-                return true
-            }
-            if inUnicodeMode,
-               chars.count == 1, let ch = chars.first, OtohaText.isHexChar(ch)
-            {
-                if let lower = String(ch).lowercased().first {
-                    insertAsciiAtCursor(lower)
-                }
-                composeAndRender(client: client, isCycleOrHint: false)
-                return true
-            }
-        }
-
-        // 6. 双拼分号键与常规编码字母（按当前光标位置插入；工具模式下屏蔽 `;` 与 `'`）
-        if !inToolMode && chars == ";" && !hasShift && shared.config.schemeUsesSemicolon {
-            insertAsciiAtCursor(";")
-            keystrokes += 1
-            composeAndRender(client: client, isCycleOrHint: false)
-            return true
-        }
-        if !hasShift, chars.count == 1, let ch = chars.first,
-           (ch >= "a" && ch <= "z") || (!inToolMode && ch == "'")
-        {
-            insertAsciiAtCursor(ch)
-            keystrokes += 1
-            composeAndRender(client: client, isCycleOrHint: false)
-            return true
-        }
-
-        // 7. 离线 / 无模型只读提示态下拦截空格和数字，避免提示文案误上屏
-        if readonlyNotice {
-            return true
-        }
-
-        // 8. 候选选词、翻页、方向键导航、以词定字与 Tab 整句轮换
-        if !candidates.isEmpty {
-            let pageSize = max(3, min(shared.config.candidatePageSize, 9))
-
-            // 空格选择当前高亮候选
-            if keyCode == 49 {
-                selectCandidate(at: highlightedIndex, client: client)
-                return true
-            }
-
-            // 数字键 1..=9（含小键盘）选当前页候选（仅匹配纯 ASCII 数字避免组合字符强制解包崩溃）
-            if !hasShift,
-               charsIgnoring.count == 1,
-               let ch = charsIgnoring.first,
-               ch.isASCII,
-               let ascii = ch.asciiValue,
-               ascii >= 0x31 && ascii <= 0x39
-            {
-                let idxInPage = Int(ascii - 0x31)
-                if idxInPage < pageSize {
-                    let globalIdx = pageStart + idxInPage
-                    if globalIdx < candidates.count {
-                        selectCandidate(at: globalIdx, client: client)
-                    }
-                }
-                return true
-            }
-
-            // 翻页：PageUp/PageDown、-/=、可选 ,/.
-            let isPagePrev = keyCode == 116 || (!hasShift && chars == "-")
-                || (shared.config.commaPeriodPaging && !hasShift && chars == ",")
-            let isPageNext = keyCode == 121 || (!hasShift && chars == "=")
-                || (shared.config.commaPeriodPaging && !hasShift && chars == ".")
-            if isPagePrev {
-                if pageStart > 0 {
-                    pageStart = max(0, pageStart - pageSize)
-                    highlightedIndex = pageStart
-                    renderPanel(client: client)
-                }
-                return true
-            }
-            if isPageNext {
-                if pageStart + pageSize < candidates.count {
-                    pageStart += pageSize
-                    highlightedIndex = pageStart
-                    renderPanel(client: client)
-                }
-                return true
-            }
-
-            // 方向键导航（Left=123, Right=124, Down=125, Up=126）
-            let movePrev = (horiz && (keyCode == 123 || keyCode == 126)) || (!horiz && keyCode == 126)
-            let moveNext = (horiz && (keyCode == 124 || keyCode == 125)) || (!horiz && keyCode == 125)
-            if movePrev {
-                if highlightedIndex > 0 {
-                    highlightedIndex -= 1
-                    pageStart = (highlightedIndex / pageSize) * pageSize
-                    renderPanel(client: client)
-                }
-                return true
-            }
-            if moveNext {
-                if highlightedIndex + 1 < candidates.count {
-                    highlightedIndex += 1
-                    pageStart = (highlightedIndex / pageSize) * pageSize
-                    renderPanel(client: client)
-                }
-                return true
-            }
-
-            // `[` / `]` 以词定字
-            if shared.config.selectCharBrackets && !hasShift && (chars == "[" || chars == "]") {
-                if highlightedIndex >= 0 && highlightedIndex < candidates.count {
-                    let pickedCand = candidates[highlightedIndex]
-                    let word = pickedCand.text
-                    let picked = (chars == "[") ? OtohaText.firstChar(word) : OtohaText.lastChar(word)
-                    if !picked.isEmpty {
-                        let canonicalPicked: String
-                        if let ct = pickedCand.canonicalText, !ct.isEmpty {
-                            let cp = (chars == "[") ? OtohaText.firstChar(ct) : OtohaText.lastChar(ct)
-                            canonicalPicked = cp.isEmpty ? picked : cp
-                        } else {
-                            canonicalPicked = picked
-                        }
-                        let finalText = confirmed + picked
-                        let canonicalCommit = confirmedCanonicalPrefix() + canonicalPicked
-                        let hasHanzi = OtohaText.hasAnyHanzi(finalText)
-                        if hasHanzi {
-                            let strongZh = (pendingEarlySwitch == -1)
-                            pendingEarlySwitch = 0
-                            appHadInput = true
-                            shared.reportAppModeEvent(
-                                appId: activeAppId,
-                                sensitive: isSensitiveInput(),
-                                isEn: false,
-                                strong: strongZh
-                            )
-                        }
-                        if let store = shared.ctxStore, isContextAllowed(appId: appId), !finalText.isEmpty {
-                            let ctxCommit = canonicalCommit.isEmpty ? finalText : canonicalCommit
-                            appId.withCString { aPtr in
-                                ctxCommit.withCString { tPtr in
-                                    otoha_ctx_store_on_commit(
-                                        store, aPtr, appId.utf8.count, wireId,
-                                        tPtr, ctxCommit.utf8.count, false, hasHanzi, 0
-                                    )
-                                }
-                            }
-                        }
-                        sendTraceCommit(
-                            appId: appId,
-                            commitKind: "candidate",
-                            committedText: finalText,
-                            canonicalText: (canonicalCommit != finalText) ? canonicalCommit : nil,
-                            candidateIndex: highlightedIndex,
-                            wasTop1: false,
-                            picked: pickedCand
-                        )
-                        clearSession(client: client, sendClear: true, clearMarked: finalText.isEmpty, exitReason: OTOHA_UI_EXIT_COMMIT)
-                        insertCommitted(finalText, client: client)
-                        return true
-                    }
-                }
-            }
-
-            // Tab / 反引号整句原地轮换
-            let cycleDir = matchCycleKey(keyCode: keyCode, chars: chars, hasShift: hasShift)
-            if cycleDir != 0 {
-                if sentenceCount >= 2 {
-                    cycleIndex = (cycleDir > 0)
-                        ? ((cycleIndex + 1) % sentenceCount)
-                        : ((cycleIndex + sentenceCount - 1) % sentenceCount)
-                    tabCycles += 1
-                    composeAndRender(client: client, isCycleOrHint: true)
-                }
-                return true
-            }
-
-            // 标点一键顶屏与半角符号/大写字母自动顶屏（半角标点态下直接原样输出 ASCII 标点）
-            if chars.count == 1, let ch = chars.first, ch.isASCII, let ascii = ch.asciiValue, ascii >= 0x20 && ascii < 0x7F {
-                if !shared.asciiPunct, let punct = OtohaText.mapPunctuation(
-                    ch,
-                    doubleQuoteOpen: &doubleQuoteOpen,
-                    singleQuoteOpen: &singleQuoteOpen,
-                    bracePunctMode: shared.config.bracePunctMode
-                ) {
-                    let keyStr = String(ch)
-                    if OtohaText.autoCommitCandidateKeys.contains(keyStr) {
-                        if !shared.config.punctAutoCommit || !shared.config.punctAutoCommitKeys.contains(keyStr) {
-                            return true
-                        }
-                        selectCandidate(at: highlightedIndex, client: client, trailingPunct: punct, punctAutoCommit: true)
-                        return true
-                    }
-                    selectCandidate(at: highlightedIndex, client: client, trailingPunct: punct, punctAutoCommit: false)
-                    return true
-                }
-                selectCandidate(at: highlightedIndex, client: client, trailingPunct: String(ch), punctAutoCommit: false)
-                lastKeyWasDigit = (ch >= "0" && ch <= "9")
-                OtohaText.recordRecentAsciiTail(&recentAsciiTail, committedAscii: String(ch))
-                return true
-            }
-        }
-
-        // 组句期间吞掉未映射字符，避免漏字打断编码
-        return true
-    }
-
-    private func matchCycleKey(keyCode: UInt16, chars: String, hasShift: Bool) -> Int {
-        switch shared.config.sentenceCycleKey {
-        case "off":
-            return 0
-        case "tab":
-            if keyCode == 48 { // Tab (Shift+Tab 在 macOS keyCode 仍为 48)
-                return hasShift ? -1 : 1
-            }
-            return 0
-        case "grave":
-            if chars == "~" { return -1 }
-            if chars == "`" { return hasShift ? -1 : 1 }
-            return 0
-        default:
-            return 0
-        }
-    }
-
-    private func insertAsciiAtCursor(_ ch: Character) {
-        let clampedSegStart = min(segStart, raw.utf8.count)
-        let cur = min(max(cursor, clampedSegStart), raw.utf8.count)
-        let utf8 = raw.utf8
-        let idx = utf8.index(utf8.startIndex, offsetBy: cur)
-        raw.insert(ch, at: idx)
-        cursor = cur + String(ch).utf8.count
-    }
-
-    private func handleBackspace(wordDelete: Bool, client: (any IMKTextInput)?) {
-        backspaces += 1
-        let clampedSegStart = min(segStart, raw.utf8.count)
-        let cur = min(max(cursor, clampedSegStart), raw.utf8.count)
-        if cur > clampedSegStart {
-            if wordDelete && cur == raw.utf8.count, let cut = prevSyllableCut {
-                let tailLen = raw.utf8.count - clampedSegStart
-                let nextTail = (cut < tailLen) ? cut : max(0, tailLen - 1)
-                raw = truncateUtf8(raw, toByteCount: clampedSegStart + nextTail)
-                cursor = raw.utf8.count
-            } else {
-                let utf8 = raw.utf8
-                let removeIdx = utf8.index(utf8.startIndex, offsetBy: cur - 1)
-                raw.remove(at: removeIdx)
-                cursor = cur - 1
-            }
-            if segStart == raw.utf8.count, let last = confirmedPieces.popLast() {
-                dropConfirmedSuffix(last.text)
-                segStart = last.codeStart
-                cursor = raw.utf8.count
-            }
-        } else if let last = confirmedPieces.popLast() {
-            dropConfirmedSuffix(last.text)
-            segStart = last.codeStart
-            cursor = min(last.codeEnd, raw.utf8.count)
-        }
-
-        if raw.isEmpty {
-            clearSession(client: client, sendClear: true)
-        } else {
-            composeAndRender(client: client, isCycleOrHint: false)
-        }
-    }
-
-    private func handleForwardDelete(client: (any IMKTextInput)?) {
-        let clampedSegStart = min(segStart, raw.utf8.count)
-        let cur = min(max(cursor, clampedSegStart), raw.utf8.count)
-        guard cur < raw.utf8.count else { return }
-        backspaces += 1
-        let utf8 = raw.utf8
-        let removeIdx = utf8.index(utf8.startIndex, offsetBy: cur)
-        raw.remove(at: removeIdx)
-        cursor = min(cur, raw.utf8.count)
-        if segStart == raw.utf8.count, let last = confirmedPieces.popLast() {
-            dropConfirmedSuffix(last.text)
-            segStart = last.codeStart
-            cursor = raw.utf8.count
-        }
-        if raw.isEmpty {
-            clearSession(client: client, sendClear: true)
-        } else {
-            composeAndRender(client: client, isCycleOrHint: false)
-        }
-    }
-
-    func recordDirectCommit(appId: String, text: String) {
-        guard let store = shared.ctxStore, isContextAllowed(appId: appId), !text.isEmpty else {
-            return
-        }
-        appId.withCString { aPtr in
-            text.withCString { tPtr in
-                otoha_ctx_store_on_commit(store, aPtr, appId.utf8.count, wireId, tPtr, text.utf8.count, true, false, 0)
-            }
-        }
-    }
-
-    func recordDirectContextKey(
-        appId: String,
-        keyCode: UInt16,
-        mods: NSEvent.ModifierFlags,
-        chars: String,
-        charsIgnoring: String
-    ) {
-        guard let store = shared.ctxStore, isContextAllowed(appId: appId) else { return }
-        let lower = charsIgnoring.lowercased()
-        // Command+A 武装全选删除检测
-        if mods == [.command] && lower == "a" {
-            sawSelectAll = true
-            return
-        }
-        let wasSelectAll = sawSelectAll
-        sawSelectAll = false
-
-        // Return / Numpad Enter（含 Command/Control/Shift+Enter）触发轮次归档
-        if keyCode == 36 || keyCode == 76 {
-            appId.withCString { aPtr in
-                otoha_ctx_store_on_enter(store, aPtr, appId.utf8.count, wireId, 0)
-            }
-            return
-        }
-
-        // Backspace：无修饰键时仅弹出末尾 1 字；Option/Command/Control+Backspace 或全选删视作清空草稿
-        if keyCode == 51 {
-            if !mods.intersection([.command, .control, .option]).isEmpty || wasSelectAll {
-                appId.withCString { aPtr in
-                    otoha_ctx_store_on_cursor_break(store, aPtr, appId.utf8.count, wireId, wasSelectAll, 0)
-                }
-            } else {
-                appId.withCString { aPtr in
-                    otoha_ctx_store_on_bare_backspace(store, aPtr, appId.utf8.count, wireId, 0)
-                }
-            }
-            return
-        }
-
-        // ForwardDelete、方向键、Home/End/PageUp/PageDown 与粘贴/撤销/剪切清空 current_draft 保留历史
-        if keyCode == 117
-            || keyCode == 123 || keyCode == 124 || keyCode == 125 || keyCode == 126
-            || keyCode == 115 || keyCode == 119 || keyCode == 116 || keyCode == 121
-        {
-            appId.withCString { aPtr in
-                otoha_ctx_store_on_cursor_break(store, aPtr, appId.utf8.count, wireId, keyCode == 117 && wasSelectAll, 0)
-            }
-            return
-        }
-        let isCmdEdit = mods == [.command] && (lower == "v" || lower == "z" || lower == "x" || lower == "y")
-        let isCmdRedo = mods == [.command, .shift] && lower == "z"
-        let isCocoaEmacsNav = mods == [.control]
-            && (lower == "a" || lower == "e" || lower == "k" || lower == "u" || lower == "w"
-                || lower == "d" || lower == "h" || lower == "b" || lower == "f" || lower == "p" || lower == "n")
-        if isCmdEdit || isCmdRedo || isCocoaEmacsNav {
-            appId.withCString { aPtr in
-                otoha_ctx_store_on_cursor_break(store, aPtr, appId.utf8.count, wireId, false, 0)
-            }
-            return
-        }
-
-        // 直出空格与可见 ASCII
-        if mods.intersection([.command, .control, .option]).isEmpty,
-           chars.count == 1, let ch = chars.first, ch.isASCII,
-           let ascii = ch.asciiValue, ascii >= 0x20 && ascii < 0x7F
-        {
-            recordDirectCommit(appId: appId, text: chars)
-        }
+        var fcfg = shared.config.buildFsmConfig()
+        let out = otoha_fsm_on_key(fsm, fsmEv, &fcfg)
+        handleFsmOutcome(out, client: client, appId: appId)
+        return out.consumed
     }
 }
