@@ -1053,6 +1053,11 @@ void OtohaEngine::composeAndRender(fcitx::InputContext* ic, OtohaState* st,
     clearSession(ic, st, true);
     return;
   }
+  if (sens && !st->privacy_synced_) {
+    // 隐私消息发送失败后 IPC 可能自动重连，新连接必须先同步敏感态。
+    showNotice(ic, st, otoha::kBusyLabel, otoha::kBusyComment);
+    return;
+  }
 
   syncMatrixConfig(st);
   OtohaFsmStateSummary sum{};

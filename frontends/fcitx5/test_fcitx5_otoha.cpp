@@ -26,12 +26,15 @@
 #include <fcitx/inputpanel.h>
 #include <fcitx/instance.h>
 #include <fcitx/userinterfacemanager.h>
+#include <dlfcn.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
 
 #include <atomic>
 #include <cassert>
+#include <cerrno>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -39,6 +42,7 @@
 #include <iostream>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <type_traits>
 #include <unordered_map>
@@ -54,6 +58,36 @@ namespace fs = std::filesystem;
       std::exit(1);                                                                    \
     }                                                                                  \
   } while (0)
+
+namespace {
+
+thread_local int privacy_writes_to_timeout = 0;
+thread_local bool privacy_poll_pending = false;
+
+}  // namespace
+
+// 测试进程模拟敏感态 IPC 写阻塞，复用生产插件的超时、断开和重连路径。
+extern "C" ssize_t send(int fd, const void* data, size_t size, int flags) {
+  if (privacy_writes_to_timeout > 0 &&
+      std::string_view(static_cast<const char*>(data), size).find("\"allow_compose\":true") !=
+          std::string_view::npos) {
+    --privacy_writes_to_timeout;
+    privacy_poll_pending = true;
+    errno = EAGAIN;
+    return -1;
+  }
+  static const auto real_send = reinterpret_cast<decltype(&send)>(::dlsym(RTLD_NEXT, "send"));
+  return real_send(fd, data, size, flags);
+}
+
+extern "C" int poll(pollfd* fds, nfds_t count, int timeout) {
+  if (privacy_poll_pending) {
+    privacy_poll_pending = false;
+    return 0;
+  }
+  static const auto real_poll = reinterpret_cast<decltype(&poll)>(::dlsym(RTLD_NEXT, "poll"));
+  return real_poll(fds, count, timeout);
+}
 
 namespace {
 
@@ -121,6 +155,7 @@ class MockRuntimeServer {
   int commitStatsCount() const { return commit_stats_count_.load(); }
   int commitLearnCount() const { return commit_learn_count_.load(); }
   int forgetLearnedCount() const { return forget_learned_count_.load(); }
+  int composeCount() const { return compose_count_.load(); }
   int composeTraceCount() const { return compose_trace_count_.load(); }
   int traceCommitCount() const { return trace_commit_count_.load(); }
   int sessionClearCount() const { return session_clear_count_.load(); }
@@ -225,6 +260,7 @@ class MockRuntimeServer {
           };
           sendLine(fd, rep.dump());
         } else if (type == "compose") {
+          compose_count_.fetch_add(1);
           if (req.contains("trace_context") && req["trace_context"].is_object()) {
             compose_trace_count_.fetch_add(1);
             std::lock_guard<std::mutex> lk(mu_);
@@ -439,6 +475,7 @@ class MockRuntimeServer {
   std::atomic<int> commit_stats_count_{0};
   std::atomic<int> commit_learn_count_{0};
   std::atomic<int> forget_learned_count_{0};
+  std::atomic<int> compose_count_{0};
   std::atomic<int> compose_trace_count_{0};
   std::atomic<int> trace_commit_count_{0};
   std::atomic<int> session_clear_count_{0};
@@ -543,6 +580,26 @@ int main(int argc, char** cli_argv) {
     OTOHA_CHECK(ic != nullptr);
     ic->focusIn();
     OTOHA_CHECK(instance.inputMethod(ic) == "otoha");
+
+    if (argc >= 2 && std::string_view(cli_argv[1]) == "--privacy-timeout") {
+      // 分别阻断能力变化和首次组词前的隐私同步，随后验证重试前先恢复敏感态。
+      privacy_writes_to_timeout = 2;
+      ic->setCapabilityFlags(fcitx::CapabilityFlag::Sensitive);
+      auto key = [&](fcitx::KeySym sym) {
+        return testfrontend->call<fcitx::ITestFrontend::sendKeyEvent>(uuid, fcitx::Key(sym), false);
+      };
+      OTOHA_CHECK(key(FcitxKey_w));
+      OTOHA_CHECK(privacy_writes_to_timeout == 0 && !privacy_poll_pending);
+      OTOHA_CHECK(server.composeCount() == 0);
+      OTOHA_CHECK(key(FcitxKey_o));
+      OTOHA_CHECK(server.composeCount() == 1);
+      const auto events = server.privacyEvents();
+      OTOHA_CHECK(!events.empty() && events.back().sensitive && events.back().allow_compose);
+      testfrontend->call<fcitx::ITestFrontend::destroyInputContext>(uuid);
+      all_passed = true;
+      instance.exit();
+      return;
+    }
 
     // 1. 即使应用声明支持 Preedit，默认关闭行内预编辑以固定候选框位置；全拼显示 `'` 分隔原串不补全，保留神经下划线
     ic->setCapabilityFlags(fcitx::CapabilityFlag::Preedit);
