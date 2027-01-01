@@ -291,7 +291,7 @@ final class OtohaInputController: IMKInputController {
                 picked: nil
             )
             // 非空上屏不先调用 setMarkedText("")，直接由 insertText 原子替换当前预编辑文本，避免宿主状态竞态。
-            clearSession(client: client, sendClear: true, clearMarked: text.isEmpty)
+            clearSession(client: client, sendClear: true, clearMarked: text.isEmpty, exitReason: OTOHA_UI_EXIT_COMMIT)
             insertCommitted(text, client: client)
         } else {
             clearCompositionState()
@@ -455,7 +455,8 @@ final class OtohaInputController: IMKInputController {
         client: (any IMKTextInput)?,
         sendClear: Bool,
         clearMarked: Bool = true,
-        immediateHide: Bool = false
+        immediateHide: Bool = false,
+        exitReason: OtohaUiExitReason = OTOHA_UI_EXIT_CANCEL
     ) {
         // 退格或前向删除清空 raw 后，ctxFrozen/candidates/confirmed 仍残留上一轮状态，需一并判定以通知后端清理会话缓存。
         let hadActiveSession = !raw.isEmpty || ctxFrozen || !candidates.isEmpty || !confirmed.isEmpty
@@ -471,7 +472,7 @@ final class OtohaInputController: IMKInputController {
             clearMarkedText(client: client)
         }
         if shared.activeController === self || shared.activeController == nil {
-            shared.panel.hide(immediate: immediateHide)
+            shared.panel.hide(immediate: immediateHide, exitReason: exitReason)
         }
     }
 

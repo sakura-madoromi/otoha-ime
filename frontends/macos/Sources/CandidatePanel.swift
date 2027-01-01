@@ -19,6 +19,37 @@ struct CandidatePanelSnapshot {
     let vertical: Bool
     let showUnderline: Bool
     let readonlyNotice: Bool
+    let ghostPunct: String
+
+    init(
+        preeditConfirmed: String,
+        preeditTail: String,
+        preeditCursorUtf8: Int,
+        showPreeditBar: Bool,
+        candidates: [ComposedCandidate],
+        pageStart: Int,
+        pageSize: Int,
+        highlightedIndex: Int,
+        totalCount: Int,
+        vertical: Bool,
+        showUnderline: Bool,
+        readonlyNotice: Bool,
+        ghostPunct: String = ""
+    ) {
+        self.preeditConfirmed = preeditConfirmed
+        self.preeditTail = preeditTail
+        self.preeditCursorUtf8 = preeditCursorUtf8
+        self.showPreeditBar = showPreeditBar
+        self.candidates = candidates
+        self.pageStart = pageStart
+        self.pageSize = pageSize
+        self.highlightedIndex = highlightedIndex
+        self.totalCount = totalCount
+        self.vertical = vertical
+        self.showUnderline = showUnderline
+        self.readonlyNotice = readonlyNotice
+        self.ghostPunct = ghostPunct
+    }
 }
 
 /// 从 `~/.config/otoha/studio_ui.json` 读取的 Fluent 2 候选框偏好（与 Otoha Studio 热同步）。
@@ -428,7 +459,7 @@ final class CandidatePanelController {
         panel.orderFrontRegardless()
     }
 
-    func hide(immediate: Bool = false) {
+    func hide(immediate: Bool = false, exitReason: OtohaUiExitReason = OTOHA_UI_EXIT_CANCEL) {
         if usingFluentView, let renderer = fluentRenderer {
             if immediate || !panel.isVisible || prefsWatcher.settings.reducedMotion {
                 stopFrameTimer()
@@ -444,12 +475,13 @@ final class CandidatePanelController {
             }
             fadingOut = true
             let nowMs = Self.monotonicNowMs()
+            otoha_ui_set_next_exit_reason(renderer, UInt8(exitReason.rawValue))
             var empty = OtohaUiSnapshotInput()
             empty.preedit_cursor = -1
             empty.cursor_index = -1
             empty.page_index = -1
             empty.visible = 0
-            _ = otoha_ui_set_hover(renderer, -1)
+            _ = otoha_ui_set_hover_at(renderer, -1, nowMs)
             otoha_ui_update_snapshot(renderer, &empty, nowMs)
             renderFluentFrame(renderer: renderer, nowMs: nowMs, freezePosition: true)
             return
@@ -500,6 +532,7 @@ final class CandidatePanelController {
             : -1
         let auxUpSpan = appendUtf8("")
         let auxDownSpan = appendUtf8("")
+        let ghostPunctSpan = appendUtf8(snapshot.ghostPunct)
 
         let end = min(snapshot.candidates.count, snapshot.pageStart + snapshot.pageSize)
         let slice = snapshot.pageStart < end ? Array(snapshot.candidates[snapshot.pageStart..<end]) : []
@@ -574,6 +607,11 @@ final class CandidatePanelController {
                     has_prev_page: hasPrev,
                     has_next_page: hasNext,
                     visible: hasContent ? 1 : 0
+                )
+                otoha_ui_set_ghost_punct(
+                    renderer,
+                    ghostPunctSpan.1 > 0 ? charBase.advanced(by: ghostPunctSpan.0) : nil,
+                    ghostPunctSpan.1
                 )
                 otoha_ui_update_snapshot(renderer, &snap, nowMs)
             }
@@ -709,15 +747,17 @@ final class CandidatePanelController {
         guard usingFluentView, !fadingOut, !lastReadonlyNotice, let renderer = fluentRenderer else { return }
         let invScale = Float(1.0 / Self.macOpticalScale)
         let hit = otoha_ui_hit_test(renderer, logicalX * invScale, logicalY * invScale)
-        if otoha_ui_set_hover(renderer, hit) {
-            renderFluentFrame(renderer: renderer, nowMs: Self.monotonicNowMs(), freezePosition: true)
+        let nowMs = Self.monotonicNowMs()
+        if otoha_ui_set_hover_at(renderer, hit, nowMs) {
+            renderFluentFrame(renderer: renderer, nowMs: nowMs, freezePosition: true)
         }
     }
 
     private func handleFluentHoverClear() {
         guard usingFluentView, !fadingOut, let renderer = fluentRenderer else { return }
-        if otoha_ui_set_hover(renderer, -1) {
-            renderFluentFrame(renderer: renderer, nowMs: Self.monotonicNowMs(), freezePosition: true)
+        let nowMs = Self.monotonicNowMs()
+        if otoha_ui_set_hover_at(renderer, -1, nowMs) {
+            renderFluentFrame(renderer: renderer, nowMs: nowMs, freezePosition: true)
         }
     }
 

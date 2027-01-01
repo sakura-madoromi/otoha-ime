@@ -429,7 +429,12 @@ extension OtohaInputController {
             )
         }
 
-        clearSession(client: client, sendClear: !notifiedBackend, clearMarked: finalCommit.isEmpty)
+        clearSession(
+            client: client,
+            sendClear: !notifiedBackend,
+            clearMarked: finalCommit.isEmpty,
+            exitReason: OTOHA_UI_EXIT_COMMIT
+        )
         insertCommitted(finalCommit, client: client)
     }
 
