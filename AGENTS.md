@@ -46,6 +46,17 @@
 
 本仓库为 `jj` + `git` 共置公开产品仓（远端 `origin`：`https://github.com/sakura-madoromi/otoha-ime.git`）。为保证运行时、控制面、前端与文档的每次迭代均可随时精确回退到稳定检查点，统一遵守以下约束：
 
-- **硬约束（及时形成可回退节点）**：每完成一个相对独立的功能、修复、重构或文档/官网阶段性更新，并在对应构建或测试（如 `cargo test`、`pnpm build`）通过后，**必须及时收口为独立提交**（`jj commit -m "<type>(<scope>): <中文摘要>"` 或按模块 `jj split`），避免将跨越多个子系统（`crates/`、`frontends/`、`apps/studio/`、`website/`、`packaging/`）的改动长期混积在未提交工作区中。
-- **高风险改动前先封存基线**：在涉及协议变更、IPC 重构或大规模 UI 改版前，先将当前可用状态提交为带清晰描述的基线节点，确保随时可回退。
-- **公开仓推送红线**：保持 `main` 书签与提交描述清晰、不含未说明的草稿提交；推送至公开远端前，确认工作区未夹带本地构建产物、私钥/证书、大体积模型包或真实 `services/update-server/wrangler.toml`，并待用户确认同步/发版时机后再推送或打 Tag。
+- **高频小步提交（硬约束）**：坚持「完成一个自洽单元即封存一笔 `jj commit`」，**禁止**把多日、多阶段或多个子系统的改动长期堆在同一个未描述的 `@` 中等待“全部完工后再统一提交”。
+  - **触发门槛**：每完成以下任一节点并在对应单测或构建通过后，**必须立即执行 `jj commit -m "<type>(<scope>): <中文摘要>"`**：
+    1. 单个独立功能子阶段（例如先完成 Schema/协议定义，再完成推理引擎，再完成 CLI、Fcitx5 前端或 Studio 界面）；
+    2. 单个 Bug 修复、体检项、重构步骤或测试补齐；
+    3. 官网/文档或配置更新；
+    4. 当前工作区 `@` 累计改动已跨越 2 个以上顶级子系统（`crates/`、`frontends/`、`apps/studio/`、`website/`、`schema/`、`tools/`、`packaging/`），或未提交变更超过约 15 个文件 / 1,000 行时，应立即停下来收口或 `jj split`，不再继续往上叠加无关新功能。
+- **严禁在当前 `@` 顺手混改无关模块**：开发核心特性期间，若发现其他模块的独立问题或需要补充文档（如排障 FAQ、体检项），**不得**直接混写进当前工作区；应先将当前可用进度 `jj commit`（或 `jj describe` + `jj new`），或改完后立即用 `jj split <paths>` 抽离为独立提交。
+- **尽早命名，善用 `jj` 演进历史**：开始一项改动后尽早用 `jj describe` 标明意图；过程中优先多打小提交留足安全回退点，待整段工作验证通过后再按需 `jj squash` / `jj split` 整理提交树，避免出现无描述大杂烩节点。自动化或非交互终端调用一律使用 `jj --no-pager` 与 `-m` 参数防止阻塞。
+- **高风险改动前先封存基线**：在涉及协议变更（`otoha-protocol`）、C ABI 变更（`otoha-session` / `otoha-ui-renderer`）、IPC 重构或大规模 UI 改版前，先将当前可用状态提交为带清晰描述的基线节点，确保随时可回退。
+- **保持对外提交可编译与分层有序**：对外保留在 `main` 血统上的提交应按「规范/独立叶 crate → 协议与核心后端 → CLI/前端/Studio → 文档」有序排列；变更 `otoha-protocol` 公共结构体字段时，同步提交下游最小适配或将受影响 crate 归入同一编译完备提交，避免制造无法编译的中间节点。
+- **公开仓推送红线与推送前自检**：
+  - 推送前先用 `jj --no-pager log -r 'main..@'` 复核所有待推提交，确保无无描述草稿、无空提交、无误暂存的本地构建产物、私钥/证书、大体积模型包或真实 `services/update-server/wrangler.toml`；
+  - 确认依次通过 `./tools/check-release-consistency.sh --check-zero-net`、Rust 测试与 `clippy -- -D warnings`、`ts-rs` 类型零漂移校验、受影响的前端/Studio 构建以及 `node website/scripts/sync-docs.mjs` 同步校验；
+  - 待用户确认同步/发版时机后，通过 `jj bookmark set main -r <rev> && jj git push --bookmark main` 推送，不随意打 Tag。

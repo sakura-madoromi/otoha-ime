@@ -4,7 +4,7 @@
 
 pub use crate::paths::{default_config_path, default_data_dir};
 pub use otoha_protocol::types::{
-    ConfigPatch, RuntimeConfig, ToolsConfig, UpdaterConfig, UpdaterConfigPatch,
+    ChunkRepredictMode, ConfigPatch, RuntimeConfig, ToolsConfig, UpdaterConfig, UpdaterConfigPatch,
     normalize_input_scheme,
 };
 
@@ -81,6 +81,15 @@ impl ConfigStore {
         let mut g = self.inner.lock().unwrap();
         if g.config.scheme_uses_semicolon != uses {
             g.config.scheme_uses_semicolon = uses;
+            g.version += 1;
+        }
+    }
+
+    /// 刷新由当前活跃模型包清单派生的 `model_supports_auto_punct` 只读标志。
+    pub fn set_model_supports_auto_punct(&self, supports: bool) {
+        let mut g = self.inner.lock().unwrap();
+        if g.config.model_supports_auto_punct != supports {
+            g.config.model_supports_auto_punct = supports;
             g.version += 1;
         }
     }

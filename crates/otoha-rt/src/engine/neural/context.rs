@@ -491,7 +491,7 @@ pub(super) struct ContextRuntime {
     backend: Box<dyn ContextEncoderBackend>,
     arch: Arch,
     spec: ContextSpec,
-    tokenizer: ContextTokenizer,
+    tokenizer: Arc<ContextTokenizer>,
     base_hidden: usize,
     base_heads: usize,
     base_hd: usize,
@@ -576,7 +576,7 @@ impl ContextRuntime {
             backend,
             arch,
             spec,
-            tokenizer,
+            tokenizer: Arc::new(tokenizer),
             base_hidden,
             base_heads,
             base_hd,
@@ -592,6 +592,44 @@ impl ContextRuntime {
             target_ids_buf: Vec::with_capacity(max_ctx_len),
             emb_buf: Vec::with_capacity(max_ctx_len * base_hidden),
             kv_scratch: Vec::with_capacity((1 + max_ctx_len) * base_hidden),
+            last_lcp_reused: 0,
+            last_delta_encoded: 0,
+            last_hysteresis_reset: false,
+            last_ctx_slots: 1,
+        })
+    }
+
+    /// 共享只读前文编码器权重与分词表，派生独立会话与工作缓冲副本。
+    pub(super) fn fork_shared(&self) -> Option<Self> {
+        let backend = self.backend.fork_shared()?;
+        let n_enc = self.spec.enc_ctx_layers.len();
+        let n_dec = self.spec.dec_ctx_layers.len();
+        let max_ctx_len = self.spec.max_ctx_len;
+        let new_kv_cap = max_ctx_len * self.base_hidden;
+        Some(Self {
+            backend,
+            arch: self.arch,
+            spec: self.spec.clone(),
+            tokenizer: Arc::clone(&self.tokenizer),
+            base_hidden: self.base_hidden,
+            base_heads: self.base_heads,
+            base_hd: self.base_hd,
+            ctx_hd: self.ctx_hd,
+            zero_enc_kv: self.zero_enc_kv.clone(),
+            zero_dec_kv: self.zero_dec_kv.clone(),
+            new_enc_kvs: (0..2 * n_enc)
+                .map(|_| Vec::with_capacity(new_kv_cap))
+                .collect(),
+            new_dec_kvs: (0..2 * n_dec)
+                .map(|_| Vec::with_capacity(new_kv_cap))
+                .collect(),
+            slots: Vec::with_capacity(MAX_CACHED_SESSIONS),
+            tick: 0,
+            tok_cache: RefCell::new(TokenizeCache::new()),
+            full_ids_buf: Vec::with_capacity(256),
+            target_ids_buf: Vec::with_capacity(max_ctx_len),
+            emb_buf: Vec::with_capacity(max_ctx_len * self.base_hidden),
+            kv_scratch: Vec::with_capacity((1 + max_ctx_len) * self.base_hidden),
             last_lcp_reused: 0,
             last_delta_encoded: 0,
             last_hysteresis_reset: false,

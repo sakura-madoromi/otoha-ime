@@ -36,6 +36,7 @@ pub struct ActiveModelMeta {
     pub format_version: u32,
     pub step: u64,
     pub inference_backend: String,
+    pub supports_dag: bool,
 }
 use anyhow::{Context, Result, anyhow, ensure};
 use chrono::Utc;
@@ -1186,6 +1187,8 @@ mod tests {
                 bs_streak: 0,
                 miss_streak: 0,
             })),
+            want_matrix: false,
+            pinned_spans: Vec::new(),
         }
     }
 
@@ -1202,6 +1205,7 @@ mod tests {
                 canonical_text: None,
                 learned_pinyin_key: None,
                 learned_word: None,
+                punctuated_text: None,
             }],
             display_preedit: Some("kai'hui".into()),
             prev_syllable_cut: Some(3),
@@ -1232,6 +1236,9 @@ mod tests {
                 score: -0.5,
                 path_index: 0,
             }]),
+            dag_tier: None,
+            dag_nodes: 0,
+            matrix: None,
         }
     }
 

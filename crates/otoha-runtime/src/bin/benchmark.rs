@@ -206,6 +206,38 @@ fn main() -> Result<()> {
             });
         }
 
+        let mut dag_bench = Value::Null;
+        if m.is_v21_dag() {
+            let dag_cases = [
+                ("seg_ambig", "xianfanganjintiantianqi", 0u16),
+                ("tail_abbr", "jintiantianqizhenbucuox", 0u16),
+                ("typo_1edit", "zhonngguoxianfangan", 1u16 << 11),
+            ];
+            let mut dag_rows = Vec::new();
+            for (label, raw_in, bm) in dag_cases {
+                let _ = m.predict_dag_raw(10, None, raw_in, bm, None, None, || false)?;
+                let mut wall = Vec::new();
+                let mut nodes = 0usize;
+                let mut tier = "";
+                for _ in 0..18 {
+                    let t0 = Instant::now();
+                    let res = m.predict_dag_raw(10, None, raw_in, bm, None, None, || false)?;
+                    wall.push(t0.elapsed().as_secs_f64() * 1000.0);
+                    nodes = res.dag_nodes;
+                    tier = res.dag_tier.as_str();
+                }
+                dag_rows.push(json!({
+                    "case": label,
+                    "raw": raw_in,
+                    "dag_tier": tier,
+                    "dag_nodes": nodes,
+                    "p50_ms": quantile(&wall, 0.5),
+                    "p95_ms": quantile(&wall, 0.95),
+                }));
+            }
+            dag_bench = Value::Array(dag_rows);
+        }
+
         #[cfg(unix)]
         let (max_rss, memory): (i64, Vec<String>) = {
             let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
@@ -225,12 +257,14 @@ fn main() -> Result<()> {
         report.push(json!({
             "model": dir,
             "supports_context": m.supports_context(),
+            "supports_dag": m.is_v21_dag(),
             "beam_width": m.beam_width(),
             "load_ms": load_ms,
             "rusage_maxrss_kib_inherited_possible": max_rss,
             "memory": memory,
             "groups": groups,
             "context_bench": ctx_bench,
+            "dag_bench": dag_bench,
         }));
     }
     println!("{}", serde_json::to_string_pretty(&report)?);

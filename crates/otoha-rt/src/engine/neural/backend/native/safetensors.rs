@@ -23,6 +23,7 @@ const MAX_SAFETENSORS_HEADER_BYTES: usize = 16 * 1024 * 1024;
 pub(super) enum StDtype {
     F32,
     F16,
+    I32,
     I8,
     U8,
 }
@@ -32,6 +33,7 @@ impl StDtype {
         match s {
             "F32" => Ok(Self::F32),
             "F16" => Ok(Self::F16),
+            "I32" => Ok(Self::I32),
             "I8" => Ok(Self::I8),
             "U8" => Ok(Self::U8),
             other => bail!("OMP v2.0 SafeTensors 暂不支持的数据类型：{other}"),
@@ -40,7 +42,7 @@ impl StDtype {
 
     const fn elem_bytes(self) -> usize {
         match self {
-            Self::F32 => 4,
+            Self::F32 | Self::I32 => 4,
             Self::F16 => 2,
             Self::I8 | Self::U8 => 1,
         }
@@ -223,6 +225,30 @@ impl<'a> SafeTensorsFile<'a> {
             return Ok(None);
         }
         Ok(Some(self.get_f32(name, expected_shape)?))
+    }
+
+    /// 读取必需的 `I32` 张量并校验精确形状。
+    pub(super) fn get_i32(&self, name: &str, expected_shape: &[usize]) -> Result<Vec<i32>> {
+        let t = self
+            .get(name)
+            .with_context(|| format!("SafeTensors 缺少 I32 张量：{name}"))?;
+        ensure!(
+            t.dtype == StDtype::I32,
+            "SafeTensors 张量类型不匹配：{name} 预期 I32，实际 {:?}",
+            t.dtype
+        );
+        ensure!(
+            t.shape == expected_shape,
+            "SafeTensors 张量形状不匹配：{name} 预期 {:?}，实际 {:?}",
+            expected_shape,
+            t.shape
+        );
+        Ok(t.data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| i32::from_le_bytes(c))
+            .collect())
     }
 
     /// 读取 `F16` 原始 `u16` 位模式向量。

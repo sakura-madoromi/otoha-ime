@@ -171,6 +171,10 @@ const activeModelInfo = computed<ModelInfo | null>(
     props.models.find((m) => m.active || m.id === props.activeModelId) ?? null,
 );
 
+const activeModelSupportsDag = computed<boolean>(() =>
+  Boolean(activeModelInfo.value?.required_capabilities?.includes("dag_v2_1")),
+);
+
 const activeOnlineEntry = computed<ModelReleaseEntry | null>(() => {
   const id = activeModelInfo.value?.id || props.activeModelId;
   return id ? (onlineModelById.value.get(id) ?? null) : null;
@@ -502,6 +506,9 @@ const isRefreshing = computed(
                     <span class="text-[14px] font-semibold text-text">
                       {{ m.display_name || m.id }}
                     </span>
+                    <StatusBadge v-if="m.required_capabilities?.includes('dag_v2_1')" tone="info">
+                      V2.1 DAG
+                    </StatusBadge>
                     <StatusBadge v-if="m.source === 'bundled' || m.read_only" tone="neutral">
                       内置
                     </StatusBadge>
@@ -746,10 +753,22 @@ const isRefreshing = computed(
               </div>
             </div>
 
-            <div class="flex flex-wrap items-center justify-between gap-4 px-5 py-3">
+            <div
+              class="flex flex-wrap items-center justify-between gap-4 px-5 py-3"
+              :class="activeModelSupportsDag ? 'opacity-65' : ''"
+            >
               <div class="min-w-0">
-                <div class="text-[13px] font-medium text-text">多路径切分上限</div>
-                <div class="mt-0.5 text-xs text-text-muted">遇到切分歧义（如 xian / xi'an）时并行评估的路径数</div>
+                <div class="flex items-center gap-2 text-[13px] font-medium text-text">
+                  <span>多路径切分上限</span>
+                  <StatusBadge v-if="activeModelSupportsDag" tone="neutral">仅 V2 生效</StatusBadge>
+                </div>
+                <div class="mt-0.5 text-xs text-text-muted">
+                  {{
+                    activeModelSupportsDag
+                      ? "当前为 V2.1 DAG 模型，单次联合推理自动消歧（此项仅对 V2 模型生效）"
+                      : "遇到切分歧义（如 xian / xi'an）时并行评估的路径数"
+                  }}
+                </div>
               </div>
               <div class="flex w-52 items-center gap-3">
                 <input
@@ -758,7 +777,7 @@ const isRefreshing = computed(
                   min="1"
                   max="4"
                   step="1"
-                  :disabled="!online || saving"
+                  :disabled="!online || saving || activeModelSupportsDag"
                   class="otoha-range flex-1"
                   @change="emit('patch-config', { max_segmentation_paths: maxSegPaths })"
                 />

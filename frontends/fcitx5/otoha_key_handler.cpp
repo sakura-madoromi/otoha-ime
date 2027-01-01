@@ -41,7 +41,7 @@ OtohaFsmKeyEvent translateFcitxKey(const fcitx::KeyEvent& event) {
     ev.key = OTOHA_FSM_KEY_RETURN;
   } else if (sym == FcitxKey_Escape) {
     ev.key = OTOHA_FSM_KEY_ESCAPE;
-  } else if (sym == FcitxKey_space) {
+  } else if (sym == FcitxKey_space || sym == FcitxKey_KP_Space) {
     ev.key = OTOHA_FSM_KEY_SPACE;
   } else if (sym == FcitxKey_Tab) {
     ev.key = OTOHA_FSM_KEY_TAB;
@@ -303,8 +303,9 @@ void OtohaEngine::keyEvent(const fcitx::InputMethodEntry&, fcitx::KeyEvent& even
     }
   }
 
-  // 若宿主面板游标被外部操作修改过，先同步到状态机
-  if (sum.is_composing && !sum.readonly_notice) {
+  // 若宿主面板游标被外部操作修改过，先同步到状态机（二维矩阵激活态下 ClassicUI 列表为展平备选，不回写单行选中索引）
+  const bool matrix_active = otoha_session_is_matrix_active(st->fsm_);
+  if (sum.is_composing && !sum.readonly_notice && !matrix_active) {
     auto clist_base = ic->inputPanel().candidateList();
     if (auto* clist = dynamic_cast<fcitx::CommonCandidateList*>(clist_base.get())) {
       const int cur = clist->globalCursorIndex();
@@ -314,8 +315,17 @@ void OtohaEngine::keyEvent(const fcitx::InputMethodEntry&, fcitx::KeyEvent& even
     }
   }
 
-  // 4. 委托核心交互状态机并执行返回的宿主动作
+  // 4. 同步二维矩阵与自动标点热键配置，委托核心交互状态机并执行返回的宿主动作
+  syncMatrixConfig(st);
   const OtohaFsmKeyEvent fsm_ev = translateFcitxKey(event);
+  // TODO(auto-punct-v1): auto_punct_enabled 关闭或模型不支持时，组句态严禁吞掉宿主 Ctrl+Enter；
+  // 空输入态继续交由 FSM 分类以保留 Ctrl+Enter 发送聊天消息的 submitted_history 归档（consumed 仍为 false）。
+  const bool auto_punct_active = cfg_.auto_punct_enabled && cfg_.model_supports_auto_punct;
+  if (!auto_punct_active && sum.is_composing && fsm_ev.key == OTOHA_FSM_KEY_RETURN &&
+      (fsm_ev.mods & OTOHA_FSM_MOD_CTRL) != 0 &&
+      (fsm_ev.mods & (OTOHA_FSM_MOD_ALT | OTOHA_FSM_MOD_SUPER | OTOHA_FSM_MOD_SHIFT)) == 0) {
+    return;
+  }
   const OtohaFsmConfig fsm_cfg = buildFsmConfig();
   const OtohaFsmOutcome out = otoha_fsm_on_key(st->fsm_, fsm_ev, &fsm_cfg);
   handleFsmOutcome(ic, st, out);

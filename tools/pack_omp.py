@@ -64,11 +64,14 @@ ALLOWED_CAPABILITIES_V2 = {
     "decoder_engram_dual_modal",
     "encoder_engram",
     "context_v2",
+    "context_en2k",
+    "dag_v2_1",
     "gqa",
     "rmsnorm",
     "olex_v1",
     "lexicon_rules_v1",
 }
+ALLOWED_FAMILIES_V2 = {"otoha_seq2seq_v2", "otoha_seq2seq_v2_1_dag"}
 
 
 def sha256_file(path: Path) -> tuple[str, int]:
@@ -316,8 +319,14 @@ def derive_v2_capabilities(
     if enc_engram_layer >= 0 or encoder_engram is not None:
         caps.append("encoder_engram")
 
+    if arch.get("family") == "otoha_seq2seq_v2_1_dag":
+        caps.append("dag_v2_1")
+
     if context_spec is not None:
         caps.append("context_v2")
+        extra_tokens = context_spec.get("extra_tokens")
+        if isinstance(extra_tokens, list) and len(extra_tokens) > 32:
+            caps.append("context_en2k")
 
     enc_heads = int(enc.get("heads", 0))
     enc_kv = int(enc.get("kv_heads", enc_heads))
@@ -407,8 +416,22 @@ def validate_omp_v2_manifest(manifest: dict[str, Any], schema_path: Path | None 
             raise ValueError(f"OMP v2.0 components 严禁包含历史 ONNX 字段：{forbidden}")
 
     arch = manifest["arch"]
-    if not isinstance(arch, dict) or arch.get("family") != "otoha_seq2seq_v2":
-        raise ValueError("arch.family 必须为 otoha_seq2seq_v2")
+    if not isinstance(arch, dict) or arch.get("family") not in ALLOWED_FAMILIES_V2:
+        raise ValueError(f"arch.family 必须属于 {sorted(ALLOWED_FAMILIES_V2)}，实际：{arch.get('family') if isinstance(arch, dict) else None}")
+    is_v21 = arch.get("family") == "otoha_seq2seq_v2_1_dag"
+    has_dag_cap = "dag_v2_1" in caps
+    if is_v21 != has_dag_cap:
+        raise ValueError("arch.family == otoha_seq2seq_v2_1_dag 与 required_capabilities 中的 dag_v2_1 必须同时声明")
+    if is_v21:
+        base_n = int(arch.get("base_syllable_vocab_size") or 0)
+        if base_n < 3 or base_n + 29 != int(arch["syllable_vocab_size"]):
+            raise ValueError(
+                f"V2.1 DAG 清单要求 base_syllable_vocab_size + 29 == syllable_vocab_size（实际 {base_n} vs {arch['syllable_vocab_size']}）"
+            )
+        if int(arch.get("fuzzy_bitmap_bits", 0)) != 12:
+            raise ValueError(f"V2.1 DAG 清单要求 fuzzy_bitmap_bits == 12（实际 {arch.get('fuzzy_bitmap_bits')}）")
+        if str(arch.get("decoder", {}).get("route_mode", "")) != "late_fusion":
+            raise ValueError(f"V2.1 DAG 清单要求 decoder.route_mode == 'late_fusion'")
     if len(manifest["tokens"]) != int(arch["vocab_size"]):
         raise ValueError("arch.vocab_size 与 tokens 列表长度不一致")
     if len(manifest["syllables"]) != int(arch["syllable_vocab_size"]):

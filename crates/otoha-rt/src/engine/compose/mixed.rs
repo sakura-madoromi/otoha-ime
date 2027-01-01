@@ -27,7 +27,7 @@ use crate::{
 };
 use std::{
     collections::HashSet,
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 /// 句中自动直通的高频英文词表（小写键 -> 规范展示大小写）。
@@ -535,6 +535,7 @@ pub(super) fn try_compose_mixed_zh_en(
                 canonical_text: None,
                 learned_pinyin_key: None,
                 learned_word: None,
+                punctuated_text: None,
             });
         }
     };
@@ -556,6 +557,7 @@ pub(super) fn try_compose_mixed_zh_en(
                 canonical_text: None,
                 learned_pinyin_key: None,
                 learned_word: None,
+                punctuated_text: None,
             });
         }
     }
@@ -574,6 +576,7 @@ pub(super) fn try_compose_mixed_zh_en(
             canonical_text: None,
             learned_pinyin_key: None,
             learned_word: None,
+            punctuated_text: None,
         });
     }
 
@@ -648,7 +651,7 @@ fn decode_zh_segment(
         0,
         syls,
         None,
-        Duration::from_millis(80),
+        super::decode::aux_decode_budget(),
         no_cache,
         model,
         learning,

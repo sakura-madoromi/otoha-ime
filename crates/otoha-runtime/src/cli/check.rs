@@ -32,10 +32,26 @@ pub(super) fn run(model_arg: &Path) -> Result<()> {
         );
     }
     let pack = LoadedPack::load(staged.path())?;
+    let family = pack
+        .model
+        .manifest
+        .arch
+        .as_ref()
+        .map(|a| a.family.as_str())
+        .unwrap_or("otoha_seq2seq_v2");
+    let supports_en2k = pack
+        .model
+        .manifest
+        .context
+        .as_ref()
+        .is_some_and(|c| c.extra_tokens.len() > 32);
     let report = json!({
         "ok": true,
         "runtime_version": BUILD_VERSION,
         "spec_version": pack.model.manifest.spec_version,
+        "family": family,
+        "supports_dag": pack.model.is_v21_dag(),
+        "supports_en2k": supports_en2k,
         "compatibility": compat,
         "metadata": pack.model.manifest.metadata,
         "lexicon": pack.lexicon.info(),

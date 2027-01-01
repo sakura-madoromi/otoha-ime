@@ -165,6 +165,7 @@ pub(super) fn build_status_value(shared: &RuntimeState) -> Value {
         "vocabulary_version": meta.vocabulary_version,
         "format_version": meta.format_version,
         "step": meta.step,
+        "supports_dag": meta.supports_dag,
         "active_sae_patch_id": active_sae_patch_id,
         "enabled": cfg.enabled,
         "input_scheme": cfg.input_scheme,

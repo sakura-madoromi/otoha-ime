@@ -8,6 +8,7 @@ export {
   TRACE_CONSENT_MANIFEST_VERSION,
   type AppModeEntry,
   type BracePunctMode,
+  type ChunkRepredictMode,
   type ConfigPatch,
   type DoublePinyinDef,
   type InstalledSaePatch,
@@ -57,6 +58,7 @@ export interface StatusPayload {
   vocabulary_version: string;
   format_version: number;
   step: number;
+  supports_dag?: boolean;
   enabled: boolean;
   input_scheme: string;
   scheme_uses_semicolon: boolean;

@@ -536,6 +536,166 @@ bool otoha_fsm_last_commit(const OtohaSessionFsm *fsm, OtohaFsmCommitView *out);
 bool otoha_fsm_last_commit_piece_at(const OtohaSessionFsm *fsm, size_t idx, OtohaFsmPieceView *out);
 bool otoha_fsm_last_commit_picked(const OtohaSessionFsm *fsm, OtohaFsmCandidateView *out);
 
+/* ============================================================================
+ * 8. 二维多粒度词组修订矩阵与自动标点热键 C99 ABI（增量追加，零堆分配返回）
+ * ============================================================================ */
+
+#define OTOHA_MATRIX_VISIBLE_CHAR_ROWS 4
+
+typedef enum OtohaMatrixZone {
+  OTOHA_MATRIX_ZONE_HEADER_ROW0 = 0,
+  OTOHA_MATRIX_ZONE_WORD_ROWS = 1,
+  OTOHA_MATRIX_ZONE_CHAR_ROWS = 2,
+} OtohaMatrixZone;
+
+typedef enum OtohaMatrixTriggerKey {
+  OTOHA_MATRIX_TRIGGER_CTRL_DOWN = 0,
+  OTOHA_MATRIX_TRIGGER_TAB = 1,
+  OTOHA_MATRIX_TRIGGER_DOWN = 2,
+  OTOHA_MATRIX_TRIGGER_SHIFT_TAB = 3,
+  OTOHA_MATRIX_TRIGGER_OFF = 255,
+} OtohaMatrixTriggerKey;
+
+typedef enum OtohaMatrixRepredictMode {
+  OTOHA_MATRIX_REPREDICT_LOCK_LEFT_AUTO = 0,
+  OTOHA_MATRIX_REPREDICT_EXPLICIT = 1,
+} OtohaMatrixRepredictMode;
+
+typedef enum OtohaAutoPunctCommitKey {
+  OTOHA_AUTO_PUNCT_KEY_CTRL_ENTER = 0,
+  OTOHA_AUTO_PUNCT_KEY_SHIFT_SPACE = 1,
+  OTOHA_AUTO_PUNCT_KEY_OFF = 255,
+} OtohaAutoPunctCommitKey;
+
+typedef struct OtohaMatrixConfig {
+  bool chunk_grid_enabled;
+  uint8_t chunk_grid_trigger_key;
+  uint8_t chunk_repredict_mode;
+  bool auto_punct_enabled;
+  uint8_t auto_punct_commit_key;
+} OtohaMatrixConfig;
+
+typedef struct OtohaMatrixInfo {
+  bool active;
+  bool want_matrix;
+  bool used_in_session;
+  uint8_t zone;
+  size_t col_idx;
+  size_t row_in_zone;
+  size_t word_row_count;
+  size_t chunk_count;
+  size_t col_count;
+  size_t pinned_count;
+} OtohaMatrixInfo;
+
+typedef struct OtohaMatrixPinnedSpanView {
+  size_t rel_start;
+  size_t rel_end;
+  OtohaStrView text;
+  bool explicit_pin;
+} OtohaMatrixPinnedSpanView;
+
+typedef struct OtohaMatrixChunkInput {
+  size_t col_start;
+  size_t col_end;
+  size_t rel_start;
+  size_t rel_end;
+  const char *current_text;
+  size_t current_text_len;
+  float min_margin;
+  bool pinned;
+  bool explicit_pin;
+  const OtohaStrView *alt_words;
+  size_t alt_words_len;
+} OtohaMatrixChunkInput;
+
+typedef struct OtohaMatrixChunkView {
+  size_t col_start;
+  size_t col_end;
+  size_t rel_start;
+  size_t rel_end;
+  OtohaStrView current_text;
+  float min_margin;
+  bool pinned;
+  bool explicit_pin;
+  size_t alt_words_len;
+} OtohaMatrixChunkView;
+
+typedef struct OtohaMatrixColInput {
+  size_t col_idx;
+  size_t rel_start;
+  size_t rel_end;
+  const char *current_char;
+  size_t current_char_len;
+  float margin;
+  bool pinned;
+  const OtohaStrView *alt_chars;
+  size_t alt_chars_len;
+} OtohaMatrixColInput;
+
+typedef struct OtohaMatrixColView {
+  size_t col_idx;
+  size_t rel_start;
+  size_t rel_end;
+  OtohaStrView current_char;
+  float margin;
+  bool pinned;
+  size_t scroll_offset;
+  size_t alt_chars_len;
+} OtohaMatrixColView;
+
+typedef struct OtohaFsmCommitFlags {
+  bool chunk_grid_used;
+  bool auto_punct_commit;
+} OtohaFsmCommitFlags;
+
+/** 设置/读取二维矩阵与自动标点预留热键配置。 */
+void otoha_session_set_matrix_config(OtohaSessionFsm *fsm, const OtohaMatrixConfig *cfg);
+bool otoha_session_get_matrix_config(const OtohaSessionFsm *fsm, OtohaMatrixConfig *out);
+
+/** 查询二维矩阵展开状态与下一次 compose 请求是否应携带 want_matrix = true。 */
+bool otoha_session_is_matrix_active(const OtohaSessionFsm *fsm);
+bool otoha_session_want_matrix(const OtohaSessionFsm *fsm);
+bool otoha_session_matrix_info(const OtohaSessionFsm *fsm, OtohaMatrixInfo *out);
+
+/** 收起二维矩阵视图回到单行候选条（保留 raw 与 pinned_spans）。 */
+void otoha_session_matrix_collapse(OtohaSessionFsm *fsm);
+
+/** 灌入后端返回的二维矩阵载荷，重置全部单字列滚动并吸附游标至 initial_focus。 */
+bool otoha_session_matrix_apply_payload(OtohaSessionFsm *fsm,
+                                        size_t word_row_count,
+                                        const OtohaMatrixChunkInput *chunks, size_t chunks_len,
+                                        const OtohaMatrixColInput *cols, size_t cols_len,
+                                        uint8_t initial_zone,
+                                        size_t initial_col_idx,
+                                        size_t initial_row_in_zone);
+
+/** 零堆分配读取词块、词块替换备选词、单字列、单字列备选单字与 pinned_spans。 */
+bool otoha_session_matrix_chunk_at(const OtohaSessionFsm *fsm, size_t chunk_idx,
+                                   OtohaMatrixChunkView *out);
+OtohaStrView otoha_session_matrix_chunk_alt_at(const OtohaSessionFsm *fsm, size_t chunk_idx,
+                                               size_t alt_idx);
+bool otoha_session_matrix_col_at(const OtohaSessionFsm *fsm, size_t col_idx,
+                                 OtohaMatrixColView *out);
+OtohaStrView otoha_session_matrix_col_alt_at(const OtohaSessionFsm *fsm, size_t col_idx,
+                                             size_t alt_idx);
+size_t otoha_session_matrix_pinned_count(const OtohaSessionFsm *fsm);
+bool otoha_session_matrix_pinned_at(const OtohaSessionFsm *fsm, size_t idx,
+                                    OtohaMatrixPinnedSpanView *out);
+
+/** 鼠标点击单元格与单列独立滚动（仅影响 col_idx）。 */
+OtohaFsmOutcome otoha_session_matrix_click_cell(OtohaSessionFsm *fsm,
+                                                uint8_t zone,
+                                                size_t col_idx,
+                                                size_t row_in_zone,
+                                                bool shift_held);
+bool otoha_session_matrix_scroll_col(OtohaSessionFsm *fsm, size_t col_idx, int32_t delta);
+
+/** 预留（TODO(auto-punct-v1)）：为候选写入自动标点文本，以及读取最近上屏的矩阵/自动标点统计标志。 */
+bool otoha_session_set_candidate_punctuated_text(OtohaSessionFsm *fsm, size_t idx,
+                                                 const char *text, size_t text_len);
+bool otoha_session_last_commit_flags(const OtohaSessionFsm *fsm, OtohaFsmCommitFlags *out);
+
 #ifdef __cplusplus
 }
 #endif

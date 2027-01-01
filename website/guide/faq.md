@@ -30,6 +30,28 @@ otohactl doctor
 otohactl model import path/to/model.omp --switch
 ```
 
+## 为什么在 KDE Wayland 下的微信等 Qt 软件里变成简陋白框、没有神经下划线
+
+现象通常是：在 Chrome、终端等软件里能正常看到圆角 Fluent 2 候选框与神经预测下划线，但在微信（Linux 原生 Qt6 版）等软件里却变成白底直角简陋弹窗，且没有神经下划线、上下文联想也和其它软件不一致。
+
+**原因**：系统环境变量（常见于 `/etc/environment`）里残留了旧式 `QT_IM_MODULE=fcitx`。即使你已经配了 `QT_IM_MODULES=wayland;fcitx`，单数的 `QT_IM_MODULE` 优先级更高，会把微信强行切进 Fcitx5 的 D-Bus 旧通道；在 Wayland 下该通道会启用客户端自绘弹窗（`ClientSideInputPanel`），直接绕过 Otoha 的 Fluent 2 候选框、丢弃候选词下划线格式，并且拿不到输入框的 `SurroundingText` 前文。运行 `otohactl doctor` 若看到 `linux_wayland_im_env` 告警即可确认。
+
+**快速验证**（先彻底退出微信，再在终端启动测试）：
+
+```bash
+env -u QT_IM_MODULE /opt/wechat/wechat &
+```
+
+验证正常后，按需二选一做永久修复：
+
+- **方案 1（全局推荐，符合 KDE Plasma 6 Wayland 与 Fcitx5 官方配置）**：编辑 `/etc/environment`，**删掉 `QT_IM_MODULE=fcitx` 这一行**，保留 `QT_IM_MODULES=wayland;fcitx` 与 `XMODIFIERS=@im=fcitx`，注销重登生效。若本机有极少数老旧 Qt5 软件因此无法输入中文，仅对那些软件单独设置 `QT_IM_MODULE=fcitx` 即可。
+- **方案 2（最小范围，仅改微信启动器）**：不动全局环境变量，只覆写当前用户的微信桌面入口并重启微信：
+
+```bash
+cp /usr/share/applications/wechat.desktop ~/.local/share/applications/wechat.desktop
+sed -i 's|^Exec=/opt/wechat/wechat|Exec=env -u QT_IM_MODULE /opt/wechat/wechat|' ~/.local/share/applications/wechat.desktop
+```
+
 ## 为什么在 QQ 或部分 Electron 软件里上下文偶尔不准
 
 部分软件（尤其是一些 Electron 应用和自绘输入框）不会把光标前面已有的文字提供给输入法框架。在这些窗口里，Otoha 只能靠记住你刚才打过的句子来判断语境。

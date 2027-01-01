@@ -5,6 +5,7 @@
 
 #include "client_core.h"
 #include "ipc_client.h"
+#include "otoha_matrix_bridge.h"
 #include "otoha_session.h"
 #include "preedit_utils.h"
 
@@ -113,8 +114,28 @@ class OtohaEngine final : public fcitx::InputMethodEngineV2 {
   void toggleAsciiModeFromUi(fcitx::InputContext* ic);
   void toggleAsciiPunct(fcitx::InputContext* ic, OtohaState* st);
 
+  /// 供同进程 `otohaui` `dlsym` 零拷贝桥接与 ClassicUI 降级候选条调用的二维矩阵接口。
+  bool bridgeMatrixIsActive(fcitx::InputContext* ic) const;
+  bool bridgeMatrixInfo(fcitx::InputContext* ic, OtohaBridgeMatrixInfo* out) const;
+  bool bridgeMatrixChunkAt(fcitx::InputContext* ic, size_t chunk_idx,
+                           OtohaBridgeMatrixChunk* out) const;
+  OtohaBridgeStrView bridgeMatrixChunkAltAt(fcitx::InputContext* ic, size_t chunk_idx,
+                                            size_t alt_idx) const;
+  bool bridgeMatrixColAt(fcitx::InputContext* ic, size_t col_idx,
+                         OtohaBridgeMatrixCol* out) const;
+  OtohaBridgeStrView bridgeMatrixColAltAt(fcitx::InputContext* ic, size_t col_idx,
+                                          size_t alt_idx) const;
+  bool bridgeMatrixClickCell(fcitx::InputContext* ic, uint8_t zone, size_t col_idx,
+                             size_t row_in_zone, bool shift_held);
+  bool bridgeMatrixScrollCol(fcitx::InputContext* ic, size_t col_idx, int32_t delta);
+  bool bridgeMatrixMoveCol(fcitx::InputContext* ic, int32_t delta);
+  /// TODO(auto-punct-v1): 返回当前首选候选句末幽灵标点 UTF-8 视图（无则返回空）。
+  OtohaBridgeStrView bridgeGhostPunct(fcitx::InputContext* ic) const;
+
  private:
   OtohaFsmConfig buildFsmConfig() const;
+  void syncMatrixConfig(OtohaState* st) const;
+  void syncAllMatrixConfigs();
   void handleFsmOutcome(fcitx::InputContext* ic, OtohaState* st, const OtohaFsmOutcome& out);
   void applyDirectContextAction(fcitx::InputContext* ic, OtohaState* st, uint8_t action,
                                 uint8_t ascii_ch);

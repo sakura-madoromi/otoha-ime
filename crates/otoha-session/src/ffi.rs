@@ -11,6 +11,10 @@ use crate::{
     clock::sleep_aware_now_ms,
     context_store::SessionContextStore,
     en_turn::{OtohaEnTurnKeyKind, OtohaEnTurnState, flush_en_turn, on_en_turn_key},
+    matrix_state::{
+        AutoPunctCommitKey, ComposeMatrixPayload, MatrixCharColumn, MatrixConfig,
+        MatrixRepredictMode, MatrixTriggerKey, MatrixWordChunk, MatrixZone,
+    },
     policy::{
         DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_DISCONNECT_COOLDOWN_US, compose_timeout_ms,
         config_timeout_ms, write_timeout_ms,
@@ -1123,6 +1127,7 @@ pub unsafe extern "C" fn otoha_fsm_apply_compose_response(
                     bytes_from_raw(item.learned_word, item.learned_word_len)
                 })
                 .into_owned(),
+                punctuated_text: String::new(),
             });
         }
     }
@@ -1252,7 +1257,6 @@ pub unsafe extern "C" fn otoha_fsm_candidate_at(
     }
     true
 }
-
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn otoha_fsm_confirmed_piece_at(
     fsm: *const OtohaSessionFsm,
@@ -1351,6 +1355,534 @@ pub unsafe extern "C" fn otoha_fsm_last_commit_picked(
     };
     unsafe {
         *out = fill_cand_view(c);
+    }
+    true
+}
+
+/* ============================================================================
+ * 8. 二维多粒度词组修订矩阵与自动标点热键 C99 ABI（增量追加，零堆分配返回）
+ * ============================================================================ */
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct OtohaMatrixConfig {
+    pub chunk_grid_enabled: bool,
+    pub chunk_grid_trigger_key: u8,
+    pub chunk_repredict_mode: u8,
+    pub auto_punct_enabled: bool,
+    pub auto_punct_commit_key: u8,
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct OtohaMatrixInfo {
+    pub active: bool,
+    pub want_matrix: bool,
+    pub used_in_session: bool,
+    pub zone: u8,
+    pub col_idx: usize,
+    pub row_in_zone: usize,
+    pub word_row_count: usize,
+    pub chunk_count: usize,
+    pub col_count: usize,
+    pub pinned_count: usize,
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct OtohaMatrixPinnedSpanView {
+    pub rel_start: usize,
+    pub rel_end: usize,
+    pub text: OtohaStrView,
+    pub explicit_pin: bool,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct OtohaMatrixChunkInput {
+    pub col_start: usize,
+    pub col_end: usize,
+    pub rel_start: usize,
+    pub rel_end: usize,
+    pub current_text: *const c_char,
+    pub current_text_len: usize,
+    pub min_margin: f32,
+    pub pinned: bool,
+    pub explicit_pin: bool,
+    pub alt_words: *const OtohaStrView,
+    pub alt_words_len: usize,
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct OtohaMatrixChunkView {
+    pub col_start: usize,
+    pub col_end: usize,
+    pub rel_start: usize,
+    pub rel_end: usize,
+    pub current_text: OtohaStrView,
+    pub min_margin: f32,
+    pub pinned: bool,
+    pub explicit_pin: bool,
+    pub alt_words_len: usize,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct OtohaMatrixColInput {
+    pub col_idx: usize,
+    pub rel_start: usize,
+    pub rel_end: usize,
+    pub current_char: *const c_char,
+    pub current_char_len: usize,
+    pub margin: f32,
+    pub pinned: bool,
+    pub alt_chars: *const OtohaStrView,
+    pub alt_chars_len: usize,
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct OtohaMatrixColView {
+    pub col_idx: usize,
+    pub rel_start: usize,
+    pub rel_end: usize,
+    pub current_char: OtohaStrView,
+    pub margin: f32,
+    pub pinned: bool,
+    pub scroll_offset: usize,
+    pub alt_chars_len: usize,
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct OtohaFsmCommitFlags {
+    pub chunk_grid_used: bool,
+    pub auto_punct_commit: bool,
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn otoha_session_set_matrix_config(
+    fsm: *mut OtohaSessionFsm,
+    cfg: *const OtohaMatrixConfig,
+) {
+    if fsm.is_null() || cfg.is_null() {
+        return;
+    }
+    let c = unsafe { &*cfg };
+    unsafe {
+        (*fsm).inner.set_matrix_config(MatrixConfig {
+            chunk_grid_enabled: c.chunk_grid_enabled,
+            chunk_grid_trigger_key: MatrixTriggerKey::from_u8(c.chunk_grid_trigger_key),
+            chunk_repredict_mode: MatrixRepredictMode::from_u8(c.chunk_repredict_mode),
+            auto_punct_enabled: c.auto_punct_enabled,
+            auto_punct_commit_key: AutoPunctCommitKey::from_u8(c.auto_punct_commit_key),
+        });
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn otoha_session_get_matrix_config(
+    fsm: *const OtohaSessionFsm,
+    out: *mut OtohaMatrixConfig,
+) -> bool {
+    if fsm.is_null() || out.is_null() {
+        return false;
+    }
+    let c = unsafe { (*fsm).inner.matrix_config() };
+    unsafe {
+        *out = OtohaMatrixConfig {
+            chunk_grid_enabled: c.chunk_grid_enabled,
+            chunk_grid_trigger_key: c.chunk_grid_trigger_key as u8,
+            chunk_repredict_mode: c.chunk_repredict_mode as u8,
+            auto_punct_enabled: c.auto_punct_enabled,
+            auto_punct_commit_key: c.auto_punct_commit_key as u8,
+        };
+    }
+    true
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn otoha_session_is_matrix_active(fsm: *const OtohaSessionFsm) -> bool {
+    if fsm.is_null() {
+        return false;
+    }
+    unsafe { (*fsm).inner.is_matrix_active() }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn otoha_session_want_matrix(fsm: *const OtohaSessionFsm) -> bool {
+    if fsm.is_null() {
+        return false;
+    }
+    unsafe { (*fsm).inner.want_matrix() }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn otoha_session_matrix_info(
+    fsm: *const OtohaSessionFsm,
+    out: *mut OtohaMatrixInfo,
+) -> bool {
+    if fsm.is_null() || out.is_null() {
+        return false;
+    }
+    let m = unsafe { (*fsm).inner.matrix_state() };
+    unsafe {
+        *out = OtohaMatrixInfo {
+            active: m.active,
+            want_matrix: m.want_matrix,
+            used_in_session: m.used_in_session,
+            zone: m.zone as u8,
+            col_idx: m.col_idx,
+            row_in_zone: m.row_in_zone,
+            word_row_count: m.word_row_count(),
+            chunk_count: m.chunk_count(),
+            col_count: m.col_count(),
+            pinned_count: m.pinned_spans.len(),
+        };
+    }
+    true
+}
+
+const MAX_MATRIX_CHUNKS: usize = 128;
+const MAX_MATRIX_COLS: usize = 128;
+const MAX_MATRIX_ALT_WORDS: usize = 16;
+const MAX_MATRIX_ALT_CHARS: usize = 256;
+const MAX_MATRIX_WORD_ROWS: usize = 3;
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn otoha_session_matrix_collapse(fsm: *mut OtohaSessionFsm) {
+    if fsm.is_null() {
+        return;
+    }
+    unsafe {
+        (*fsm).inner.matrix_collapse();
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn otoha_session_matrix_apply_payload(
+    fsm: *mut OtohaSessionFsm,
+    word_row_count: usize,
+    chunks: *const OtohaMatrixChunkInput,
+    chunks_len: usize,
+    cols: *const OtohaMatrixColInput,
+    cols_len: usize,
+    initial_zone: u8,
+    initial_col_idx: usize,
+    initial_row_in_zone: usize,
+) -> bool {
+    if fsm.is_null() {
+        return false;
+    }
+    if (chunks.is_null() && chunks_len > 0) || (cols.is_null() && cols_len > 0) {
+        return false;
+    }
+    if chunks_len > MAX_MATRIX_CHUNKS || cols_len > MAX_MATRIX_COLS {
+        return false;
+    }
+
+    let mut char_columns = Vec::with_capacity(cols_len);
+    if cols_len > 0 {
+        let items = unsafe { slice::from_raw_parts(cols, cols_len) };
+        for (i, item) in items.iter().enumerate() {
+            if item.col_idx != i || item.rel_start >= item.rel_end {
+                return false;
+            }
+            if (item.current_char.is_null() && item.current_char_len > 0)
+                || (item.alt_chars.is_null() && item.alt_chars_len > 0)
+                || item.alt_chars_len > MAX_MATRIX_ALT_CHARS
+            {
+                return false;
+            }
+            let current_char = String::from_utf8_lossy(unsafe {
+                bytes_from_raw(item.current_char, item.current_char_len)
+            })
+            .into_owned();
+            let mut alt_chars = Vec::with_capacity(item.alt_chars_len);
+            if item.alt_chars_len > 0 {
+                let aitems = unsafe { slice::from_raw_parts(item.alt_chars, item.alt_chars_len) };
+                for av in aitems {
+                    if av.ptr.is_null() && av.len > 0 {
+                        return false;
+                    }
+                    let s = String::from_utf8_lossy(unsafe { bytes_from_raw(av.ptr, av.len) })
+                        .into_owned();
+                    alt_chars.push(s);
+                }
+            }
+            let margin = if item.margin.is_finite() {
+                item.margin
+            } else {
+                0.0
+            };
+            char_columns.push(MatrixCharColumn {
+                col_idx: item.col_idx,
+                rel_start: item.rel_start,
+                rel_end: item.rel_end,
+                current_char,
+                margin,
+                pinned: item.pinned,
+                alt_chars,
+            });
+        }
+    }
+
+    let mut word_chunks = Vec::with_capacity(chunks_len);
+    if chunks_len > 0 {
+        let items = unsafe { slice::from_raw_parts(chunks, chunks_len) };
+        for item in items {
+            if !(item.col_start < item.col_end && item.col_end <= char_columns.len())
+                || item.rel_start >= item.rel_end
+            {
+                return false;
+            }
+            if (item.current_text.is_null() && item.current_text_len > 0)
+                || (item.alt_words.is_null() && item.alt_words_len > 0)
+                || item.alt_words_len > MAX_MATRIX_ALT_WORDS
+            {
+                return false;
+            }
+            let current_text = String::from_utf8_lossy(unsafe {
+                bytes_from_raw(item.current_text, item.current_text_len)
+            })
+            .into_owned();
+            let mut alt_words = Vec::with_capacity(item.alt_words_len);
+            if item.alt_words_len > 0 {
+                let aitems = unsafe { slice::from_raw_parts(item.alt_words, item.alt_words_len) };
+                for av in aitems {
+                    if av.ptr.is_null() && av.len > 0 {
+                        return false;
+                    }
+                    let s = String::from_utf8_lossy(unsafe { bytes_from_raw(av.ptr, av.len) })
+                        .into_owned();
+                    alt_words.push(s);
+                }
+            }
+            let min_margin = if item.min_margin.is_finite() {
+                item.min_margin
+            } else {
+                0.0
+            };
+            word_chunks.push(MatrixWordChunk {
+                col_start: item.col_start,
+                col_end: item.col_end,
+                rel_start: item.rel_start,
+                rel_end: item.rel_end,
+                current_text,
+                min_margin,
+                pinned: item.pinned,
+                explicit_pin: item.explicit_pin,
+                alt_words,
+            });
+        }
+    }
+
+    unsafe {
+        (*fsm).inner.apply_matrix_payload(ComposeMatrixPayload {
+            word_row_count: word_row_count.min(MAX_MATRIX_WORD_ROWS),
+            word_chunks,
+            char_columns,
+            initial_focus: (initial_zone, initial_col_idx, initial_row_in_zone),
+        });
+    }
+    true
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn otoha_session_matrix_chunk_at(
+    fsm: *const OtohaSessionFsm,
+    chunk_idx: usize,
+    out: *mut OtohaMatrixChunkView,
+) -> bool {
+    if fsm.is_null() || out.is_null() {
+        return false;
+    }
+    let Some(m) = (unsafe { (*fsm).inner.matrix_state().matrix.as_ref() }) else {
+        return false;
+    };
+    let Some(c) = m.word_chunks.get(chunk_idx) else {
+        return false;
+    };
+    unsafe {
+        *out = OtohaMatrixChunkView {
+            col_start: c.col_start,
+            col_end: c.col_end,
+            rel_start: c.rel_start,
+            rel_end: c.rel_end,
+            current_text: str_to_view(&c.current_text),
+            min_margin: c.min_margin,
+            pinned: c.pinned,
+            explicit_pin: c.explicit_pin,
+            alt_words_len: c.alt_words.len(),
+        };
+    }
+    true
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn otoha_session_matrix_chunk_alt_at(
+    fsm: *const OtohaSessionFsm,
+    chunk_idx: usize,
+    alt_idx: usize,
+) -> OtohaStrView {
+    if fsm.is_null() {
+        return OtohaStrView::default();
+    }
+    let Some(m) = (unsafe { (*fsm).inner.matrix_state().matrix.as_ref() }) else {
+        return OtohaStrView::default();
+    };
+    let Some(w) = m.word_chunks.get(chunk_idx).and_then(|c| c.alt_words.get(alt_idx)) else {
+        return OtohaStrView::default();
+    };
+    str_to_view(w)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn otoha_session_matrix_col_at(
+    fsm: *const OtohaSessionFsm,
+    col_idx: usize,
+    out: *mut OtohaMatrixColView,
+) -> bool {
+    if fsm.is_null() || out.is_null() {
+        return false;
+    }
+    let ms = unsafe { (*fsm).inner.matrix_state() };
+    let Some(m) = ms.matrix.as_ref() else {
+        return false;
+    };
+    let Some(c) = m.char_columns.get(col_idx) else {
+        return false;
+    };
+    unsafe {
+        *out = OtohaMatrixColView {
+            col_idx: c.col_idx,
+            rel_start: c.rel_start,
+            rel_end: c.rel_end,
+            current_char: str_to_view(&c.current_char),
+            margin: c.margin,
+            pinned: c.pinned,
+            scroll_offset: ms.col_scroll(col_idx),
+            alt_chars_len: c.alt_chars.len(),
+        };
+    }
+    true
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn otoha_session_matrix_col_alt_at(
+    fsm: *const OtohaSessionFsm,
+    col_idx: usize,
+    alt_idx: usize,
+) -> OtohaStrView {
+    if fsm.is_null() {
+        return OtohaStrView::default();
+    }
+    let Some(m) = (unsafe { (*fsm).inner.matrix_state().matrix.as_ref() }) else {
+        return OtohaStrView::default();
+    };
+    let Some(ch) = m
+        .char_columns
+        .get(col_idx)
+        .and_then(|c| c.alt_chars.get(alt_idx))
+    else {
+        return OtohaStrView::default();
+    };
+    str_to_view(ch)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn otoha_session_matrix_pinned_count(fsm: *const OtohaSessionFsm) -> usize {
+    if fsm.is_null() {
+        return 0;
+    }
+    unsafe { (*fsm).inner.pinned_spans().len() }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn otoha_session_matrix_pinned_at(
+    fsm: *const OtohaSessionFsm,
+    idx: usize,
+    out: *mut OtohaMatrixPinnedSpanView,
+) -> bool {
+    if fsm.is_null() || out.is_null() {
+        return false;
+    }
+    let Some(p) = (unsafe { (*fsm).inner.pinned_spans().get(idx) }) else {
+        return false;
+    };
+    unsafe {
+        *out = OtohaMatrixPinnedSpanView {
+            rel_start: p.rel_start,
+            rel_end: p.rel_end,
+            text: str_to_view(&p.text),
+            explicit_pin: p.explicit_pin,
+        };
+    }
+    true
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn otoha_session_matrix_click_cell(
+    fsm: *mut OtohaSessionFsm,
+    zone: u8,
+    col_idx: usize,
+    row_in_zone: usize,
+    shift_held: bool,
+) -> FsmOutcome {
+    if fsm.is_null() {
+        return FsmOutcome::default();
+    }
+    let Some(z) = MatrixZone::from_u8(zone) else {
+        return FsmOutcome::default();
+    };
+    unsafe {
+        (*fsm)
+            .inner
+            .matrix_click_cell(z, col_idx, row_in_zone, shift_held)
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn otoha_session_matrix_scroll_col(
+    fsm: *mut OtohaSessionFsm,
+    col_idx: usize,
+    delta: i32,
+) -> bool {
+    if fsm.is_null() {
+        return false;
+    }
+    unsafe { (*fsm).inner.matrix_scroll_col(col_idx, delta) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn otoha_session_set_candidate_punctuated_text(
+    fsm: *mut OtohaSessionFsm,
+    idx: usize,
+    text: *const c_char,
+    text_len: usize,
+) -> bool {
+    if fsm.is_null() {
+        return false;
+    }
+    let s = String::from_utf8_lossy(unsafe { bytes_from_raw(text, text_len) }).into_owned();
+    unsafe { (*fsm).inner.set_candidate_punctuated_text(idx, s) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn otoha_session_last_commit_flags(
+    fsm: *const OtohaSessionFsm,
+    out: *mut OtohaFsmCommitFlags,
+) -> bool {
+    if fsm.is_null() || out.is_null() {
+        return false;
+    }
+    let rec = unsafe { (*fsm).inner.last_commit() };
+    unsafe {
+        *out = OtohaFsmCommitFlags {
+            chunk_grid_used: rec.chunk_grid_used,
+            auto_punct_commit: rec.auto_punct_commit,
+        };
     }
     true
 }
@@ -1589,6 +2121,356 @@ mod tests {
                 "含非法 UTF-8 字节的非空宿主文本不应误判为空框清空草稿，实际={snap:?}"
             );
             otoha_ctx_store_free(store);
+        }
+    }
+
+    #[test]
+    fn matrix_ffi_roundtrip_and_null_guards() {
+        unsafe {
+            assert!(!otoha_session_is_matrix_active(ptr::null()));
+            assert!(!otoha_session_want_matrix(ptr::null()));
+            assert!(!otoha_session_matrix_info(ptr::null(), ptr::null_mut()));
+            assert_eq!(otoha_session_matrix_pinned_count(ptr::null()), 0);
+            assert!(!otoha_session_matrix_scroll_col(ptr::null_mut(), 0, 1));
+            assert!(!otoha_session_last_commit_flags(ptr::null(), ptr::null_mut()));
+            assert!(!otoha_session_set_candidate_punctuated_text(
+                ptr::null_mut(),
+                0,
+                ptr::null(),
+                0
+            ));
+
+            let fsm = otoha_fsm_new();
+            assert!(!fsm.is_null());
+            let cfg = FsmConfig::default();
+            let mut mcfg = OtohaMatrixConfig {
+                chunk_grid_enabled: true,
+                chunk_grid_trigger_key: MatrixTriggerKey::CtrlDown as u8,
+                chunk_repredict_mode: MatrixRepredictMode::LockLeftAuto as u8,
+                auto_punct_enabled: true,
+                auto_punct_commit_key: AutoPunctCommitKey::CtrlEnter as u8,
+            };
+            otoha_session_set_matrix_config(fsm, &mcfg);
+            let mut mcfg_out = OtohaMatrixConfig::default();
+            assert!(otoha_session_get_matrix_config(fsm, &mut mcfg_out));
+            assert_eq!(mcfg_out, mcfg);
+
+            for &b in b"woqu" {
+                otoha_fsm_on_key(fsm, FsmKeyEvent::ascii(b, 0), &cfg);
+            }
+            let cand_text = "我去";
+            let src = "otoha";
+            let disp = "wo'qu";
+            let ci = OtohaFsmCandidateInput {
+                text: cand_text.as_ptr().cast(),
+                text_len: cand_text.len(),
+                canonical_text: ptr::null(),
+                canonical_text_len: 0,
+                comment: ptr::null(),
+                comment_len: 0,
+                preedit: disp.as_ptr().cast(),
+                preedit_len: disp.len(),
+                source: src.as_ptr().cast(),
+                source_len: src.len(),
+                start: 0,
+                end: 4,
+                underline_bytes: cand_text.len(),
+                learned_pinyin_key: ptr::null(),
+                learned_pinyin_key_len: 0,
+                learned_word: ptr::null(),
+                learned_word_len: 0,
+            };
+            otoha_fsm_apply_compose_response(
+                fsm,
+                true,
+                disp.as_ptr().cast(),
+                disp.len(),
+                false,
+                0,
+                &ci,
+                1,
+                1,
+                false,
+                400,
+                false,
+                &cfg,
+            );
+
+            // Ctrl+Down enters matrix and sets want_matrix
+            let trig = otoha_fsm_on_key(
+                fsm,
+                FsmKeyEvent::new(crate::session_fsm::FsmKeyCode::Down, 0, crate::session_fsm::FSM_MOD_CTRL, 0),
+                &cfg,
+            );
+            assert!(trig.consumed && trig.need_compose);
+            assert!(otoha_session_is_matrix_active(fsm));
+            assert!(otoha_session_want_matrix(fsm));
+
+            // Apply matrix payload via C99 ABI
+            let alt_w = OtohaStrView {
+                ptr: "握拳".as_ptr().cast(),
+                len: "握拳".len(),
+            };
+            let chunk_in = OtohaMatrixChunkInput {
+                col_start: 0,
+                col_end: 2,
+                rel_start: 0,
+                rel_end: 4,
+                current_text: "我去".as_ptr().cast(),
+                current_text_len: "我去".len(),
+                min_margin: 0.2,
+                pinned: false,
+                explicit_pin: false,
+                alt_words: &alt_w,
+                alt_words_len: 1,
+            };
+            let alt_chars0 = [
+                OtohaStrView { ptr: "握".as_ptr().cast(), len: "握".len() },
+                OtohaStrView { ptr: "卧".as_ptr().cast(), len: "卧".len() },
+                OtohaStrView { ptr: "沃".as_ptr().cast(), len: "沃".len() },
+                OtohaStrView { ptr: "斡".as_ptr().cast(), len: "斡".len() },
+                OtohaStrView { ptr: "涡".as_ptr().cast(), len: "涡".len() },
+            ];
+            let alt_chars1 = [
+                OtohaStrView { ptr: "取".as_ptr().cast(), len: "取".len() },
+            ];
+            let cols_in = [
+                OtohaMatrixColInput {
+                    col_idx: 0,
+                    rel_start: 0,
+                    rel_end: 2,
+                    current_char: "我".as_ptr().cast(),
+                    current_char_len: "我".len(),
+                    margin: 0.2,
+                    pinned: false,
+                    alt_chars: alt_chars0.as_ptr(),
+                    alt_chars_len: alt_chars0.len(),
+                },
+                OtohaMatrixColInput {
+                    col_idx: 1,
+                    rel_start: 2,
+                    rel_end: 4,
+                    current_char: "去".as_ptr().cast(),
+                    current_char_len: "去".len(),
+                    margin: 0.8,
+                    pinned: false,
+                    alt_chars: alt_chars1.as_ptr(),
+                    alt_chars_len: alt_chars1.len(),
+                },
+            ];
+            assert!(otoha_session_matrix_apply_payload(
+                fsm,
+                1,
+                &chunk_in,
+                1,
+                cols_in.as_ptr(),
+                cols_in.len(),
+                MatrixZone::WordRows as u8,
+                0,
+                0,
+            ));
+            assert!(!otoha_session_want_matrix(fsm));
+
+            let mut info = OtohaMatrixInfo::default();
+            assert!(otoha_session_matrix_info(fsm, &mut info));
+            assert!(info.active && info.used_in_session);
+            assert_eq!((info.zone, info.col_idx, info.row_in_zone), (1, 0, 0));
+            assert_eq!((info.word_row_count, info.chunk_count, info.col_count), (1, 1, 2));
+
+            let mut cv = OtohaMatrixChunkView::default();
+            assert!(otoha_session_matrix_chunk_at(fsm, 0, &mut cv));
+            assert_eq!(slice::from_raw_parts(cv.current_text.ptr.cast::<u8>(), cv.current_text.len), "我去".as_bytes());
+            let av = otoha_session_matrix_chunk_alt_at(fsm, 0, 0);
+            assert_eq!(slice::from_raw_parts(av.ptr.cast::<u8>(), av.len), "握拳".as_bytes());
+
+            // Independent column scroll
+            assert!(otoha_session_matrix_scroll_col(fsm, 0, 1));
+            let mut col0 = OtohaMatrixColView::default();
+            let mut col1 = OtohaMatrixColView::default();
+            assert!(otoha_session_matrix_col_at(fsm, 0, &mut col0));
+            assert!(otoha_session_matrix_col_at(fsm, 1, &mut col1));
+            assert_eq!(col0.scroll_offset, 1);
+            assert_eq!(col1.scroll_offset, 0);
+            let ca = otoha_session_matrix_col_alt_at(fsm, 0, 4);
+            assert_eq!(slice::from_raw_parts(ca.ptr.cast::<u8>(), ca.len), "涡".as_bytes());
+
+            // Click cell (WordRows, 0, 0) with LockLeftAuto -> need_compose & pinned
+            let clk = otoha_session_matrix_click_cell(fsm, MatrixZone::WordRows as u8, 0, 0, false);
+            assert!(clk.consumed && clk.need_compose && otoha_session_want_matrix(fsm));
+            assert_eq!(otoha_session_matrix_pinned_count(fsm), 1);
+            let mut pv = OtohaMatrixPinnedSpanView::default();
+            assert!(otoha_session_matrix_pinned_at(fsm, 0, &mut pv));
+            assert_eq!(slice::from_raw_parts(pv.text.ptr.cast::<u8>(), pv.text.len), "握拳".as_bytes());
+            assert!(pv.explicit_pin);
+
+            // Click with Shift -> local swap back, no repredict
+            let clk_s = otoha_session_matrix_click_cell(fsm, MatrixZone::WordRows as u8, 0, 0, true);
+            assert!(clk_s.consumed && !clk_s.need_compose && !otoha_session_want_matrix(fsm));
+
+            // Set punctuated text & commit with Ctrl+Enter
+            let pt = "我去。";
+            assert!(otoha_session_set_candidate_punctuated_text(fsm, 0, pt.as_ptr().cast(), pt.len()));
+            let ap = otoha_fsm_on_key(
+                fsm,
+                FsmKeyEvent::new(crate::session_fsm::FsmKeyCode::Return, 0, crate::session_fsm::FSM_MOD_CTRL, 0),
+                &cfg,
+            );
+            assert!(ap.consumed && ap.commit_kind == FsmCommitKind::Candidate);
+            let mut flags = OtohaFsmCommitFlags::default();
+            assert!(otoha_session_last_commit_flags(fsm, &mut flags));
+            assert!(flags.chunk_grid_used && flags.auto_punct_commit);
+
+            mcfg.auto_punct_enabled = false;
+            otoha_session_set_matrix_config(fsm, &mcfg);
+            otoha_fsm_free(fsm);
+        }
+    }
+
+    #[test]
+    fn ffi_matrix_collapse_and_payload_validation() {
+        unsafe {
+            // Null collapse must be safe no-op
+            otoha_session_matrix_collapse(ptr::null_mut());
+
+            let fsm = otoha_fsm_new();
+            let cfg = FsmConfig::default();
+            for &b in b"woqu" {
+                otoha_fsm_on_key(fsm, FsmKeyEvent::ascii(b, 0), &cfg);
+            }
+            let cand_text = "我去";
+            let src = "otoha";
+            let disp = "wo'qu";
+            let ci = OtohaFsmCandidateInput {
+                text: cand_text.as_ptr().cast(),
+                text_len: cand_text.len(),
+                canonical_text: ptr::null(),
+                canonical_text_len: 0,
+                comment: ptr::null(),
+                comment_len: 0,
+                preedit: disp.as_ptr().cast(),
+                preedit_len: disp.len(),
+                source: src.as_ptr().cast(),
+                source_len: src.len(),
+                start: 0,
+                end: 4,
+                underline_bytes: cand_text.len(),
+                learned_pinyin_key: ptr::null(),
+                learned_pinyin_key_len: 0,
+                learned_word: ptr::null(),
+                learned_word_len: 0,
+            };
+            otoha_fsm_apply_compose_response(
+                fsm,
+                true,
+                disp.as_ptr().cast(),
+                disp.len(),
+                false,
+                0,
+                &ci,
+                1,
+                1,
+                false,
+                400,
+                false,
+                &cfg,
+            );
+            otoha_fsm_on_key(
+                fsm,
+                FsmKeyEvent::new(
+                    crate::session_fsm::FsmKeyCode::Down,
+                    0,
+                    crate::session_fsm::FSM_MOD_CTRL,
+                    0,
+                ),
+                &cfg,
+            );
+            assert!(otoha_session_is_matrix_active(fsm));
+            assert!(otoha_session_want_matrix(fsm));
+
+            // #336-2: collapse clears active & want_matrix
+            otoha_session_matrix_collapse(fsm);
+            assert!(!otoha_session_is_matrix_active(fsm));
+            assert!(!otoha_session_want_matrix(fsm));
+
+            // #338-9: reject null-with-nonzero-len and oversized counts
+            assert!(!otoha_session_matrix_apply_payload(
+                fsm, 1, ptr::null(), 1, ptr::null(), 0, 0, 0, 0
+            ));
+            assert!(!otoha_session_matrix_apply_payload(
+                fsm, 1, ptr::null(), 0, ptr::null(), 1, 0, 0, 0
+            ));
+            let dummy_col = OtohaMatrixColInput {
+                col_idx: 0,
+                rel_start: 0,
+                rel_end: 2,
+                current_char: "我".as_ptr().cast(),
+                current_char_len: "我".len(),
+                margin: f32::NAN,
+                pinned: false,
+                alt_chars: ptr::null(),
+                alt_chars_len: 0,
+            };
+            let dummy_chunk = OtohaMatrixChunkInput {
+                col_start: 0,
+                col_end: 1,
+                rel_start: 0,
+                rel_end: 2,
+                current_text: "我".as_ptr().cast(),
+                current_text_len: "我".len(),
+                min_margin: f32::INFINITY,
+                pinned: false,
+                explicit_pin: false,
+                alt_words: ptr::null(),
+                alt_words_len: 0,
+            };
+            assert!(!otoha_session_matrix_apply_payload(
+                fsm, 1, &dummy_chunk, 129, &dummy_col, 1, 0, 0, 0
+            ));
+            assert!(!otoha_session_matrix_apply_payload(
+                fsm, 1, &dummy_chunk, 1, &dummy_col, 129, 0, 0, 0
+            ));
+
+            // Reject non-dense col_idx
+            let bad_col_idx = OtohaMatrixColInput {
+                col_idx: 1,
+                ..dummy_col
+            };
+            assert!(!otoha_session_matrix_apply_payload(
+                fsm, 1, ptr::null(), 0, &bad_col_idx, 1, 0, 0, 0
+            ));
+
+            // Reject col_end > cols_len and rel_start >= rel_end
+            let bad_col_end = OtohaMatrixChunkInput {
+                col_end: 2,
+                ..dummy_chunk
+            };
+            assert!(!otoha_session_matrix_apply_payload(
+                fsm, 1, &bad_col_end, 1, &dummy_col, 1, 0, 0, 0
+            ));
+            let bad_rel = OtohaMatrixChunkInput {
+                rel_start: 2,
+                rel_end: 2,
+                ..dummy_chunk
+            };
+            assert!(!otoha_session_matrix_apply_payload(
+                fsm, 1, &bad_rel, 1, &dummy_col, 1, 0, 0, 0
+            ));
+
+            // Accept valid payload with oversized word_row_count (clamped to 3) and non-finite margins (sanitized to 0.0)
+            assert!(otoha_session_matrix_apply_payload(
+                fsm, 99, &dummy_chunk, 1, &dummy_col, 1, 0, 0, 0
+            ));
+            let mut info = OtohaMatrixInfo::default();
+            assert!(otoha_session_matrix_info(fsm, &mut info));
+            assert_eq!(info.word_row_count, 3);
+            let mut cv = OtohaMatrixChunkView::default();
+            assert!(otoha_session_matrix_chunk_at(fsm, 0, &mut cv));
+            assert_eq!(cv.min_margin, 0.0);
+            let mut colv = OtohaMatrixColView::default();
+            assert!(otoha_session_matrix_col_at(fsm, 0, &mut colv));
+            assert_eq!(colv.margin, 0.0);
+
+            otoha_fsm_free(fsm);
         }
     }
 }

@@ -8,10 +8,12 @@ mod assemble;
 mod cache;
 mod decode;
 pub mod extensions;
+pub mod matrix;
 mod mixed;
 mod partial;
 mod preedit;
 mod ranker;
+mod v21_dag;
 
 pub use cache::{ComposeLruCache, SessionComposeState};
 
@@ -79,6 +81,12 @@ pub struct ComposeOutcome {
     pub context_trace: Option<ContextEncoderTrace>,
     /// 加密诊断语料采集激活时附带的原始神经候选分数列表（默认 `None`）。
     pub neural_hypotheses: Option<Vec<Hypothesis>>,
+    /// V2.1 DAG 构图档位（`"full" | "tail_abbr" | "full_abbr" | "double_pinyin"`；非 V2.1 模型为 `None`）。
+    pub dag_tier: Option<&'static str>,
+    /// V2.1 DAG 节点数（非 V2.1 模型为 `0`）。
+    pub dag_nodes: usize,
+    /// 按需组装的二维多粒度修订矩阵载荷（仅在 `req.want_matrix == true` 时为 `Some`）。
+    pub matrix: Option<otoha_protocol::messages::ComposeMatrixPayload>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -138,6 +146,89 @@ pub fn run_compose_with_extensions(
     received_at: Instant,
     is_cancelled: &impl Fn() -> bool,
 ) -> ComposeOutcome {
+    run_compose_inner(
+        req,
+        cfg,
+        private,
+        model,
+        lex,
+        pinyin,
+        rules,
+        policy,
+        user_phrases,
+        learning,
+        lexicon_stack,
+        rule_stack,
+        lru,
+        sessions,
+        received_at,
+        is_cancelled,
+        false,
+    )
+}
+
+/// 离线端到端评测回放入口：与线上 `run_compose_with_extensions` 共享 100% 组句路径，
+/// 额外返回原始神经候选列表 `neural_hypotheses` 以供计算词库/规则覆写净收益（无需开启 OpenPGP 追踪）。
+#[allow(clippy::too_many_arguments)]
+pub fn run_compose_for_eval(
+    req: &ComposeRequest,
+    cfg: &RuntimeConfig,
+    private: bool,
+    model: &mut Model,
+    lex: &Lexicon,
+    pinyin: &PinyinEngine,
+    rules: &LexiconRulesOverlay,
+    policy: &LexiconPolicy,
+    user_phrases: &dyn UserPhraseLookup,
+    learning: Option<&LearningIndex>,
+    lexicon_stack: Option<&Arc<LexiconStack>>,
+    rule_stack: Option<&OrpRuleStack>,
+    lru: &mut ComposeLruCache,
+    sessions: &mut HashMap<u64, SessionComposeState>,
+    received_at: Instant,
+    is_cancelled: &impl Fn() -> bool,
+) -> ComposeOutcome {
+    run_compose_inner(
+        req,
+        cfg,
+        private,
+        model,
+        lex,
+        pinyin,
+        rules,
+        policy,
+        user_phrases,
+        learning,
+        lexicon_stack,
+        rule_stack,
+        lru,
+        sessions,
+        received_at,
+        is_cancelled,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_compose_inner(
+    req: &ComposeRequest,
+    cfg: &RuntimeConfig,
+    private: bool,
+    model: &mut Model,
+    lex: &Lexicon,
+    pinyin: &PinyinEngine,
+    rules: &LexiconRulesOverlay,
+    policy: &LexiconPolicy,
+    user_phrases: &dyn UserPhraseLookup,
+    learning: Option<&LearningIndex>,
+    lexicon_stack: Option<&Arc<LexiconStack>>,
+    rule_stack: Option<&OrpRuleStack>,
+    lru: &mut ComposeLruCache,
+    sessions: &mut HashMap<u64, SessionComposeState>,
+    received_at: Instant,
+    is_cancelled: &impl Fn() -> bool,
+    capture_eval_telemetry: bool,
+) -> ComposeOutcome {
     let start = Instant::now();
     // 严格门控：隐私模式、密码框或停用学习时彻底屏蔽习惯索引
     let learning = if private || !cfg.learning_active() {
@@ -171,6 +262,9 @@ pub fn run_compose_with_extensions(
         beam_steps_pruned: 0,
         context_trace: None,
         neural_hypotheses: None,
+        dag_tier: None,
+        dag_nodes: 0,
+        matrix: None,
     };
 
     if req.raw.is_empty() || req.raw.len() > 512 {
@@ -178,7 +272,7 @@ pub fn run_compose_with_extensions(
     }
 
     // 1. 优先检查非拼音前缀工具（`=` 计算器 / `u+` Unicode）
-    let tool_cands = if req.seg_start == 0 {
+    let mut tool_cands = if req.seg_start == 0 {
         evaluate_tools(&req.raw, &cfg.tools_enabled)
     } else {
         Vec::new()
@@ -198,6 +292,7 @@ pub fn run_compose_with_extensions(
                 canonical_text: None,
                 learned_pinyin_key: None,
                 learned_word: None,
+                punctuated_text: None,
             });
         }
         out.display_preedit = Some(req.raw.clone());
@@ -220,12 +315,45 @@ pub fn run_compose_with_extensions(
                 canonical_text: None,
                 learned_pinyin_key: None,
                 learned_word: None,
+                punctuated_text: None,
             });
         }
     }
 
-    // 3. 统一词库查询引擎（透明管理单层 OLEX v1 与多层 OLP 词库栈）+ 拼音/双拼切分
+    // 3. 统一词库查询引擎（透明管理单层 OLEX v1 与多层 OLP 词库栈）
     let lex_query = LexiconQueryEngine::new(lex, lexicon_stack.map(Arc::as_ref));
+
+    // 3.1 V2.1 原生 Syllable-Lattice DAG 组句路径（全拼/双拼单次联合推理，非 V2.1 模型零开销跳过）
+    if model.is_v21_dag() {
+        let session = sessions.entry(req.session).or_default();
+        if v21_dag::try_run_v21_dag_compose(
+            req,
+            cfg,
+            &active_scheme,
+            private,
+            model,
+            lex_query,
+            pinyin,
+            rules,
+            policy,
+            learning,
+            lexicon_stack,
+            rule_stack,
+            &mut user_head,
+            &mut tool_cands,
+            session,
+            lru,
+            received_at,
+            is_cancelled,
+            start,
+            capture_eval_telemetry,
+            &mut out,
+        ) {
+            return out;
+        }
+    }
+
+    // 3.2 V2 链式拼音/双拼切分
     let parsed = pinyin.parse_with_tail_with_query(
         &active_scheme,
         &req.raw,
@@ -289,13 +417,16 @@ pub fn run_compose_with_extensions(
             canonical_text: None,
             learned_pinyin_key: None,
             learned_word: None,
+            punctuated_text: None,
         })
         .collect();
 
     let expand_double_pinyin = is_double_pinyin && cfg.double_pinyin_preedit_mode != "compact";
 
-    // 3.5 句中中英混输：全拼支持自动词表 + 显式引号，双拼仅支持显式单引号 `'...'`（零误抢合法双拼）
-    let try_mixed = if is_double_pinyin {
+    // 3.5 句中中英混输：仅对 V2 模型启用（V2.1 原生 DAG 路径不做中英混输，单引号 `'` 仅作拼音隔音符）
+    let try_mixed = if model.is_v21_dag() {
+        false
+    } else if is_double_pinyin {
         req.raw.contains('\'')
     } else {
         parsed.paths.is_empty() || parsed.partial || parsed.restored
@@ -371,6 +502,7 @@ pub fn run_compose_with_extensions(
             received_at,
             is_cancelled,
             start,
+            capture_eval_telemetry,
             &mut out,
         );
         if lex_query.has_external_olp() {
@@ -500,7 +632,7 @@ pub fn run_compose_with_extensions(
         apply_orp_decode_bias_to_hypotheses(&mut decode.hypotheses, &bias_plan);
     }
     let second_sentence_margin = model.resolve_second_sentence_margin(cfg);
-    if cfg.trace_capture_active() && !private {
+    if (cfg.trace_capture_active() && !private) || capture_eval_telemetry {
         out.neural_hypotheses = Some(decode.hypotheses.clone());
     }
     finalize_composed_outcome(
@@ -556,6 +688,27 @@ pub fn run_compose_with_extensions(
             req.seg_start,
             decode.final_end,
         );
+    }
+    if req.want_matrix && !decode.hypotheses.is_empty() && !decode.final_paths.is_empty() {
+        // 旧版 V2（非 DAG）路径既不按假说缓存逐字 margin，也不在解码阶段施加 `pinned_spans` 约束；
+        // 为防止串句 margin 污染初始焦点或伪造锁定覆盖层，此处显式传入空切片。
+        out.matrix = Some(matrix::build_compose_matrix(
+            &matrix::MatrixBuildInput {
+                hypotheses: &decode.hypotheses,
+                paths: &decode.final_paths,
+                char_margins: &[],
+                seg_start: req.seg_start,
+                pinned_spans: &[],
+                user_bitmap: cfg.fuzzy_pinyin_mask & crate::engine::pinyin::FUZZY_MASK_11,
+                phonetic: None,
+                manifest_syllables: &model.manifest.syllables,
+                shuangpin_slot_syls: None,
+            },
+            lex_query,
+            learning,
+            rules,
+            cfg,
+        ));
     }
     out.compute_ms = start.elapsed().as_secs_f64() * 1000.0;
     out

@@ -31,6 +31,8 @@ pub struct CandidateInput {
     pub comment: String,
     pub underline_start: usize,
     pub underline_end: usize,
+    /// TODO(auto-punct-v1): 可选句末幽灵标点 UTF-8（半透明窄体预览）。
+    pub ghost_punct: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -204,6 +206,10 @@ pub struct CandidateLayout {
     pub comment: Option<ShapedText>,
     pub comment_x: f32,
     pub comment_y: f32,
+    /// TODO(auto-punct-v1): 可选句末幽灵标点（半透明窄体预览）。
+    pub ghost_punct: Option<ShapedText>,
+    pub ghost_punct_x: f32,
+    pub ghost_punct_y: f32,
     /// 相对 text_x 的神经下划线区间 (x0, x1)
     pub underline_x: Option<(f32, f32)>,
     pub text_raw: String,
@@ -497,6 +503,23 @@ pub fn build_layout(
             } else {
                 None
             };
+            let ghost_fs = (base_fs * 0.86).round().max(11.0);
+            let ghost_lh = (ghost_fs * 1.32).round();
+            // TODO(auto-punct-v1): 自动标点模型就绪后直接由 candidates[i].ghost_punct 传入预测标点。
+            let ghost_punct = c
+                .ghost_punct
+                .as_deref()
+                .filter(|g| !g.is_empty())
+                .map(|g| {
+                    shape_single_line(
+                        font_system,
+                        g,
+                        ghost_fs,
+                        ghost_lh,
+                        Weight::LIGHT,
+                        fonts.cjk_family(),
+                    )
+                });
             let comment = if !c.comment.is_empty() {
                 Some(shape_single_line(
                     font_system,
@@ -519,6 +542,15 @@ pub fn build_layout(
             let text_x = inner_x;
             let text_y = cur_y + (item_h - base_lh) * 0.5;
             inner_x += text.width;
+
+            let (ghost_punct_x, ghost_punct_y) = if let Some(gp) = &ghost_punct {
+                inner_x += 1.0;
+                let gx = inner_x;
+                inner_x += gp.width;
+                (gx, cur_y + (item_h - ghost_lh) * 0.5)
+            } else {
+                (0.0, 0.0)
+            };
 
             let (comment_x, comment_y) = if let Some(cm) = &comment {
                 inner_x += TEXT_COMMENT_GAP;
@@ -547,6 +579,9 @@ pub fn build_layout(
                 comment,
                 comment_x,
                 comment_y,
+                ghost_punct,
+                ghost_punct_x,
+                ghost_punct_y,
                 underline_x,
                 text_raw: c.text.clone(),
             });

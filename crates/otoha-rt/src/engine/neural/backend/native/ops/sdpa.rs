@@ -432,7 +432,374 @@ fn sdpa_4q_shared_kv_simd<S: Simd>(
     }
 }
 
-/// 单派发多头批处理共享 KV 注意力（用于编码器自注意力及编码器/解码器前文注入）。
+/// 2 查询共享 KV 的逐查询偏置 SDPA 微内核（服务 `width == 2` 与 `width == 6` 尾块，K/V 读流量减半）。
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn sdpa_2q_shared_kv_per_q_bias_simd<S: Simd>(
+    simd: S,
+    qs: [&[f32]; 2],
+    k_mat: &[f32],
+    v_mat: &[f32],
+    key_len: usize,
+    hd: usize,
+    scale: f32,
+    biases: Option<[&[f32]; 2]>,
+    scores2: &mut [f32],
+    outs: [&mut [f32]; 2],
+) {
+    let (s0, s1) = scores2[..2 * key_len].split_at_mut(key_len);
+    let (q0v, q0t) = S::as_simd_f32s(qs[0]);
+    let (q1v, q1t) = S::as_simd_f32s(qs[1]);
+    let mut m0 = f32::NEG_INFINITY;
+    let mut m1 = f32::NEG_INFINITY;
+    let zero = simd.splat_f32s(0.0);
+    for t in 0..key_len {
+        let (kv, kt) = S::as_simd_f32s(&k_mat[t * hd..(t + 1) * hd]);
+        let mut a0 = zero;
+        let mut a1 = zero;
+        for i in 0..kv.len() {
+            let k_lane = kv[i];
+            a0 = simd.mul_add_e_f32s(q0v[i], k_lane, a0);
+            a1 = simd.mul_add_e_f32s(q1v[i], k_lane, a1);
+        }
+        let mut d0 = simd.reduce_sum_f32s(a0);
+        let mut d1 = simd.reduce_sum_f32s(a1);
+        for i in 0..kt.len() {
+            let k_lane = kt[i];
+            d0 += q0t[i] * k_lane;
+            d1 += q1t[i] * k_lane;
+        }
+        let (b0, b1) = match biases {
+            Some([bb0, bb1]) => (bb0[t], bb1[t]),
+            None => (0.0, 0.0),
+        };
+        let v0 = d0 * scale + b0;
+        let v1 = d1 * scale + b1;
+        m0 = m0.max(v0);
+        m1 = m1.max(v1);
+        s0[t] = v0;
+        s1[t] = v1;
+    }
+    let inv0 = softmax_scores_simd(simd, s0, m0);
+    let inv1 = softmax_scores_simd(simd, s1, m1);
+
+    if hd <= 64 {
+        let mut o0 = [0.0f32; 64];
+        let mut o1 = [0.0f32; 64];
+        let (o0v, o0t) = S::as_mut_simd_f32s(&mut o0[..hd]);
+        let (o1v, o1t) = S::as_mut_simd_f32s(&mut o1[..hd]);
+        for t in 0..key_len {
+            let w0 = s0[t] * inv0;
+            let w1 = s1[t] * inv1;
+            let w0v = simd.splat_f32s(w0);
+            let w1v = simd.splat_f32s(w1);
+            let (vv, vt) = S::as_simd_f32s(&v_mat[t * hd..(t + 1) * hd]);
+            for i in 0..vv.len() {
+                let vl = vv[i];
+                o0v[i] = simd.mul_add_e_f32s(w0v, vl, o0v[i]);
+                o1v[i] = simd.mul_add_e_f32s(w1v, vl, o1v[i]);
+            }
+            for i in 0..vt.len() {
+                let vl = vt[i];
+                o0t[i] += w0 * vl;
+                o1t[i] += w1 * vl;
+            }
+        }
+        outs[0].copy_from_slice(&o0[..hd]);
+        outs[1].copy_from_slice(&o1[..hd]);
+    } else {
+        let [out0, out1] = outs;
+        out0.fill(0.0);
+        out1.fill(0.0);
+        let (o0v, o0t) = S::as_mut_simd_f32s(out0);
+        let (o1v, o1t) = S::as_mut_simd_f32s(out1);
+        for t in 0..key_len {
+            let w0 = s0[t] * inv0;
+            let w1 = s1[t] * inv1;
+            let w0v = simd.splat_f32s(w0);
+            let w1v = simd.splat_f32s(w1);
+            let (vv, vt) = S::as_simd_f32s(&v_mat[t * hd..(t + 1) * hd]);
+            for i in 0..vv.len() {
+                let vl = vv[i];
+                o0v[i] = simd.mul_add_e_f32s(w0v, vl, o0v[i]);
+                o1v[i] = simd.mul_add_e_f32s(w1v, vl, o1v[i]);
+            }
+            for i in 0..vt.len() {
+                let vl = vt[i];
+                o0t[i] += w0 * vl;
+                o1t[i] += w1 * vl;
+            }
+        }
+    }
+}
+
+/// 3 查询共享 KV 的逐查询偏置 SDPA 微内核（用于 DAG 编码器尾块与多游标解码器跨注意力，K/V 读流量降为 1/3）。
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn sdpa_3q_shared_kv_per_q_bias_simd<S: Simd>(
+    simd: S,
+    qs: [&[f32]; 3],
+    k_mat: &[f32],
+    v_mat: &[f32],
+    key_len: usize,
+    hd: usize,
+    scale: f32,
+    biases: [&[f32]; 3],
+    scores3: &mut [f32],
+    outs: [&mut [f32]; 3],
+) {
+    let (s0, rest) = scores3[..3 * key_len].split_at_mut(key_len);
+    let (s1, s2) = rest.split_at_mut(key_len);
+    let (q0v, q0t) = S::as_simd_f32s(qs[0]);
+    let (q1v, q1t) = S::as_simd_f32s(qs[1]);
+    let (q2v, q2t) = S::as_simd_f32s(qs[2]);
+    let [b0_s, b1_s, b2_s] = biases;
+    let mut m0 = f32::NEG_INFINITY;
+    let mut m1 = f32::NEG_INFINITY;
+    let mut m2 = f32::NEG_INFINITY;
+    let zero = simd.splat_f32s(0.0);
+    for t in 0..key_len {
+        let (kv, kt) = S::as_simd_f32s(&k_mat[t * hd..(t + 1) * hd]);
+        let mut a0 = zero;
+        let mut a1 = zero;
+        let mut a2 = zero;
+        for i in 0..kv.len() {
+            let k_lane = kv[i];
+            a0 = simd.mul_add_e_f32s(q0v[i], k_lane, a0);
+            a1 = simd.mul_add_e_f32s(q1v[i], k_lane, a1);
+            a2 = simd.mul_add_e_f32s(q2v[i], k_lane, a2);
+        }
+        let mut d0 = simd.reduce_sum_f32s(a0);
+        let mut d1 = simd.reduce_sum_f32s(a1);
+        let mut d2 = simd.reduce_sum_f32s(a2);
+        for i in 0..kt.len() {
+            let k_lane = kt[i];
+            d0 += q0t[i] * k_lane;
+            d1 += q1t[i] * k_lane;
+            d2 += q2t[i] * k_lane;
+        }
+        let v0 = d0 * scale + b0_s[t];
+        let v1 = d1 * scale + b1_s[t];
+        let v2 = d2 * scale + b2_s[t];
+        m0 = m0.max(v0);
+        m1 = m1.max(v1);
+        m2 = m2.max(v2);
+        s0[t] = v0;
+        s1[t] = v1;
+        s2[t] = v2;
+    }
+    let inv0 = softmax_scores_simd(simd, s0, m0);
+    let inv1 = softmax_scores_simd(simd, s1, m1);
+    let inv2 = softmax_scores_simd(simd, s2, m2);
+
+    if hd <= 64 {
+        let mut o0 = [0.0f32; 64];
+        let mut o1 = [0.0f32; 64];
+        let mut o2 = [0.0f32; 64];
+        let (o0v, o0t) = S::as_mut_simd_f32s(&mut o0[..hd]);
+        let (o1v, o1t) = S::as_mut_simd_f32s(&mut o1[..hd]);
+        let (o2v, o2t) = S::as_mut_simd_f32s(&mut o2[..hd]);
+        for t in 0..key_len {
+            let w0 = s0[t] * inv0;
+            let w1 = s1[t] * inv1;
+            let w2 = s2[t] * inv2;
+            let w0v = simd.splat_f32s(w0);
+            let w1v = simd.splat_f32s(w1);
+            let w2v = simd.splat_f32s(w2);
+            let (vv, vt) = S::as_simd_f32s(&v_mat[t * hd..(t + 1) * hd]);
+            for i in 0..vv.len() {
+                let vl = vv[i];
+                o0v[i] = simd.mul_add_e_f32s(w0v, vl, o0v[i]);
+                o1v[i] = simd.mul_add_e_f32s(w1v, vl, o1v[i]);
+                o2v[i] = simd.mul_add_e_f32s(w2v, vl, o2v[i]);
+            }
+            for i in 0..vt.len() {
+                let vl = vt[i];
+                o0t[i] += w0 * vl;
+                o1t[i] += w1 * vl;
+                o2t[i] += w2 * vl;
+            }
+        }
+        outs[0].copy_from_slice(&o0[..hd]);
+        outs[1].copy_from_slice(&o1[..hd]);
+        outs[2].copy_from_slice(&o2[..hd]);
+    } else {
+        let [out0, out1, out2] = outs;
+        out0.fill(0.0);
+        out1.fill(0.0);
+        out2.fill(0.0);
+        let (o0v, o0t) = S::as_mut_simd_f32s(out0);
+        let (o1v, o1t) = S::as_mut_simd_f32s(out1);
+        let (o2v, o2t) = S::as_mut_simd_f32s(out2);
+        for t in 0..key_len {
+            let w0 = s0[t] * inv0;
+            let w1 = s1[t] * inv1;
+            let w2 = s2[t] * inv2;
+            let w0v = simd.splat_f32s(w0);
+            let w1v = simd.splat_f32s(w1);
+            let w2v = simd.splat_f32s(w2);
+            let (vv, vt) = S::as_simd_f32s(&v_mat[t * hd..(t + 1) * hd]);
+            for i in 0..vv.len() {
+                let vl = vv[i];
+                o0v[i] = simd.mul_add_e_f32s(w0v, vl, o0v[i]);
+                o1v[i] = simd.mul_add_e_f32s(w1v, vl, o1v[i]);
+                o2v[i] = simd.mul_add_e_f32s(w2v, vl, o2v[i]);
+            }
+            for i in 0..vt.len() {
+                let vl = vt[i];
+                o0t[i] += w0 * vl;
+                o1t[i] += w1 * vl;
+                o2t[i] += w2 * vl;
+            }
+        }
+    }
+}
+
+/// 4 查询共享 KV 的逐查询偏置 SDPA 微内核（专为 V2.1 DAG 编码器自注意力与多游标跨注意力设计，K/V 读流量降为 1/4）。
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn sdpa_4q_shared_kv_per_q_bias_simd<S: Simd>(
+    simd: S,
+    qs: [&[f32]; 4],
+    k_mat: &[f32],
+    v_mat: &[f32],
+    key_len: usize,
+    hd: usize,
+    scale: f32,
+    biases: [&[f32]; 4],
+    scores4: &mut [f32],
+    outs: [&mut [f32]; 4],
+) {
+    let (s0, r1) = scores4[..4 * key_len].split_at_mut(key_len);
+    let (s1, r2) = r1.split_at_mut(key_len);
+    let (s2, s3) = r2.split_at_mut(key_len);
+    let (q0v, q0t) = S::as_simd_f32s(qs[0]);
+    let (q1v, q1t) = S::as_simd_f32s(qs[1]);
+    let (q2v, q2t) = S::as_simd_f32s(qs[2]);
+    let (q3v, q3t) = S::as_simd_f32s(qs[3]);
+    let [b0_s, b1_s, b2_s, b3_s] = biases;
+    let mut m0 = f32::NEG_INFINITY;
+    let mut m1 = f32::NEG_INFINITY;
+    let mut m2 = f32::NEG_INFINITY;
+    let mut m3 = f32::NEG_INFINITY;
+    let zero = simd.splat_f32s(0.0);
+    for t in 0..key_len {
+        let (kv, kt) = S::as_simd_f32s(&k_mat[t * hd..(t + 1) * hd]);
+        let mut a0 = zero;
+        let mut a1 = zero;
+        let mut a2 = zero;
+        let mut a3 = zero;
+        for i in 0..kv.len() {
+            let k_lane = kv[i];
+            a0 = simd.mul_add_e_f32s(q0v[i], k_lane, a0);
+            a1 = simd.mul_add_e_f32s(q1v[i], k_lane, a1);
+            a2 = simd.mul_add_e_f32s(q2v[i], k_lane, a2);
+            a3 = simd.mul_add_e_f32s(q3v[i], k_lane, a3);
+        }
+        let mut d0 = simd.reduce_sum_f32s(a0);
+        let mut d1 = simd.reduce_sum_f32s(a1);
+        let mut d2 = simd.reduce_sum_f32s(a2);
+        let mut d3 = simd.reduce_sum_f32s(a3);
+        for i in 0..kt.len() {
+            let k_lane = kt[i];
+            d0 += q0t[i] * k_lane;
+            d1 += q1t[i] * k_lane;
+            d2 += q2t[i] * k_lane;
+            d3 += q3t[i] * k_lane;
+        }
+        let v0 = d0 * scale + b0_s[t];
+        let v1 = d1 * scale + b1_s[t];
+        let v2 = d2 * scale + b2_s[t];
+        let v3 = d3 * scale + b3_s[t];
+        m0 = m0.max(v0);
+        m1 = m1.max(v1);
+        m2 = m2.max(v2);
+        m3 = m3.max(v3);
+        s0[t] = v0;
+        s1[t] = v1;
+        s2[t] = v2;
+        s3[t] = v3;
+    }
+    let inv0 = softmax_scores_simd(simd, s0, m0);
+    let inv1 = softmax_scores_simd(simd, s1, m1);
+    let inv2 = softmax_scores_simd(simd, s2, m2);
+    let inv3 = softmax_scores_simd(simd, s3, m3);
+
+    if hd <= 64 {
+        let mut o0 = [0.0f32; 64];
+        let mut o1 = [0.0f32; 64];
+        let mut o2 = [0.0f32; 64];
+        let mut o3 = [0.0f32; 64];
+        let (o0v, o0t) = S::as_mut_simd_f32s(&mut o0[..hd]);
+        let (o1v, o1t) = S::as_mut_simd_f32s(&mut o1[..hd]);
+        let (o2v, o2t) = S::as_mut_simd_f32s(&mut o2[..hd]);
+        let (o3v, o3t) = S::as_mut_simd_f32s(&mut o3[..hd]);
+        for t in 0..key_len {
+            let w0 = s0[t] * inv0;
+            let w1 = s1[t] * inv1;
+            let w2 = s2[t] * inv2;
+            let w3 = s3[t] * inv3;
+            let w0v = simd.splat_f32s(w0);
+            let w1v = simd.splat_f32s(w1);
+            let w2v = simd.splat_f32s(w2);
+            let w3v = simd.splat_f32s(w3);
+            let (vv, vt) = S::as_simd_f32s(&v_mat[t * hd..(t + 1) * hd]);
+            for i in 0..vv.len() {
+                let vl = vv[i];
+                o0v[i] = simd.mul_add_e_f32s(w0v, vl, o0v[i]);
+                o1v[i] = simd.mul_add_e_f32s(w1v, vl, o1v[i]);
+                o2v[i] = simd.mul_add_e_f32s(w2v, vl, o2v[i]);
+                o3v[i] = simd.mul_add_e_f32s(w3v, vl, o3v[i]);
+            }
+            for i in 0..vt.len() {
+                let vl = vt[i];
+                o0t[i] += w0 * vl;
+                o1t[i] += w1 * vl;
+                o2t[i] += w2 * vl;
+                o3t[i] += w3 * vl;
+            }
+        }
+        outs[0].copy_from_slice(&o0[..hd]);
+        outs[1].copy_from_slice(&o1[..hd]);
+        outs[2].copy_from_slice(&o2[..hd]);
+        outs[3].copy_from_slice(&o3[..hd]);
+    } else {
+        let [out0, out1, out2, out3] = outs;
+        out0.fill(0.0);
+        out1.fill(0.0);
+        out2.fill(0.0);
+        out3.fill(0.0);
+        let (o0v, o0t) = S::as_mut_simd_f32s(out0);
+        let (o1v, o1t) = S::as_mut_simd_f32s(out1);
+        let (o2v, o2t) = S::as_mut_simd_f32s(out2);
+        let (o3v, o3t) = S::as_mut_simd_f32s(out3);
+        for t in 0..key_len {
+            let w0 = s0[t] * inv0;
+            let w1 = s1[t] * inv1;
+            let w2 = s2[t] * inv2;
+            let w3 = s3[t] * inv3;
+            let w0v = simd.splat_f32s(w0);
+            let w1v = simd.splat_f32s(w1);
+            let w2v = simd.splat_f32s(w2);
+            let w3v = simd.splat_f32s(w3);
+            let (vv, vt) = S::as_simd_f32s(&v_mat[t * hd..(t + 1) * hd]);
+            for i in 0..vv.len() {
+                let vl = vv[i];
+                o0v[i] = simd.mul_add_e_f32s(w0v, vl, o0v[i]);
+                o1v[i] = simd.mul_add_e_f32s(w1v, vl, o1v[i]);
+                o2v[i] = simd.mul_add_e_f32s(w2v, vl, o2v[i]);
+                o3v[i] = simd.mul_add_e_f32s(w3v, vl, o3v[i]);
+            }
+            for i in 0..vt.len() {
+                let vl = vt[i];
+                o0t[i] += w0 * vl;
+                o1t[i] += w1 * vl;
+                o2t[i] += w2 * vl;
+                o3t[i] += w3 * vl;
+            }
+        }
+    }
+}
 ///
 /// 通过 `q_head_stride` 与 `q_row_stride` 统一支持 `[heads, n_q, hd]` 与 `[n_q, heads * hd]` 两种查询布局。
 #[allow(clippy::too_many_arguments)]
@@ -995,6 +1362,108 @@ pub(in crate::engine::neural::backend::native) fn sdpa_decoder_self_all_heads(
                 }
                 return;
             }
+            // 阶段 2b：针对 V2.1 DAG 分叉常见的 width == 2..=6 && hd <= 64 提供紧凑栈共享前缀热路径
+            // （单遍扫描 k0_mat/v0_mat 服务全部活跃束，避免 4..6 束退化为逐束重复读前缀 KV）。
+            if shared_len > 0
+                && (2..=6).contains(&self.width)
+                && self.width != 3
+                && hd <= 64
+                && self.scores_buf.len() >= self.width * self_kv_len
+            {
+                let w = self.width;
+                let mut q_tiles = [[0.0f32; 64]; 6];
+                let mut o_tiles = [[0.0f32; 64]; 6];
+                let zero = simd.splat_f32s(0.0);
+                for head in 0..self.heads {
+                    for (b, q_tile) in q_tiles.iter_mut().enumerate().take(w) {
+                        let row = &self.qkv_buf[b * self.sa_stride..(b + 1) * self.sa_stride];
+                        let qs = &mut q_tile[..hd];
+                        qs.copy_from_slice(&row[head * hd..(head + 1) * hd]);
+                        if self.qk_norm {
+                            unit_rms_norm_simd(simd, qs, self.rms_eps);
+                        }
+                        apply_rope_vec(qs, self.cos_r, self.sin_r);
+                    }
+                    let b0_base = head * self.max_len * hd;
+                    let k0_mat = &self.k_layer[b0_base..b0_base + shared_len * hd];
+                    let v0_mat = &self.v_layer[b0_base..b0_base + shared_len * hd];
+                    let mut max_s = [f32::NEG_INFINITY; 6];
+
+                    for t in 0..shared_len {
+                        let (kv, kt) = S::as_simd_f32s(&k0_mat[t * hd..(t + 1) * hd]);
+                        for b in 0..w {
+                            let (qv, qt) = S::as_simd_f32s(&q_tiles[b][..hd]);
+                            let mut acc = zero;
+                            for i in 0..kv.len() {
+                                acc = simd.mul_add_e_f32s(qv[i], kv[i], acc);
+                            }
+                            let mut d = simd.reduce_sum_f32s(acc);
+                            for i in 0..kt.len() {
+                                d += qt[i] * kt[i];
+                            }
+                            let v = d * self.scale;
+                            self.scores_buf[b * self_kv_len + t] = v;
+                            if v > max_s[b] {
+                                max_s[b] = v;
+                            }
+                        }
+                    }
+
+                    let mut inv_sums = [0.0f32; 6];
+                    for b in 0..w {
+                        let base_off = (b * self.heads + head) * self.max_len * hd;
+                        let kh = &self.k_layer[base_off..base_off + self_kv_len * hd];
+                        let sb = &mut self.scores_buf[b * self_kv_len..(b + 1) * self_kv_len];
+                        let q_slice = &q_tiles[b][..hd];
+                        for t in shared_len..self_kv_len {
+                            let v = dot_f32_simd(simd, q_slice, &kh[t * hd..(t + 1) * hd]) * self.scale;
+                            sb[t] = v;
+                            if v > max_s[b] {
+                                max_s[b] = v;
+                            }
+                        }
+                        inv_sums[b] = softmax_scores_simd(simd, sb, max_s[b]);
+                        o_tiles[b][..hd].fill(0.0);
+                    }
+
+                    // 共享前缀 V 加权：每步 t 仅读一次 v0_mat[t]，一次性累加全部活跃束
+                    for t in 0..shared_len {
+                        let (vv, vt) = S::as_simd_f32s(&v0_mat[t * hd..(t + 1) * hd]);
+                        for b in 0..w {
+                            let wt = self.scores_buf[b * self_kv_len + t] * inv_sums[b];
+                            let wv = simd.splat_f32s(wt);
+                            let (ov, ot) = S::as_mut_simd_f32s(&mut o_tiles[b][..hd]);
+                            for i in 0..vv.len() {
+                                ov[i] = simd.mul_add_e_f32s(wv, vv[i], ov[i]);
+                            }
+                            for i in 0..vt.len() {
+                                ot[i] += wt * vt[i];
+                            }
+                        }
+                    }
+
+                    for b in 0..w {
+                        let base_off = (b * self.heads + head) * self.max_len * hd;
+                        let vh = &self.v_layer[base_off..base_off + self_kv_len * hd];
+                        let sb = &self.scores_buf[b * self_kv_len..(b + 1) * self_kv_len];
+                        let (ov, ot) = S::as_mut_simd_f32s(&mut o_tiles[b][..hd]);
+                        for t in shared_len..self_kv_len {
+                            let wt = sb[t] * inv_sums[b];
+                            let wv = simd.splat_f32s(wt);
+                            let (vv, vt) = S::as_simd_f32s(&vh[t * hd..(t + 1) * hd]);
+                            for i in 0..vv.len() {
+                                ov[i] = simd.mul_add_e_f32s(wv, vv[i], ov[i]);
+                            }
+                            for i in 0..vt.len() {
+                                ot[i] += wt * vt[i];
+                            }
+                        }
+                        self.attn_out[b * h_dim + head * hd..b * h_dim + (head + 1) * hd]
+                            .copy_from_slice(&o_tiles[b][..hd]);
+                    }
+                }
+                return;
+            }
             if shared_len > 0 && self.width <= 16 && self.scores_buf.len() >= self.width * self_kv_len {
                 let mut q_tiles = [[0.0f32; 128]; 16];
                 let zero = simd.splat_f32s(0.0);
@@ -1300,4 +1769,714 @@ pub(in crate::engine::neural::backend::native) fn sdpa_causal_multihead(
         attn_out,
     });
 }
+
+/// 单派发 DAG 编码器多头自注意力：现场组装 `rel_bias[rel_ids[i,j], h] + key_edge_bias[et[j], h]` 并复用 4-Key SIMD SDPA。
+#[allow(clippy::too_many_arguments)]
+pub(in crate::engine::neural::backend::native) fn sdpa_dag_self_multihead(
+    arch: Arch,
+    q_heads: &[f32],
+    k_heads: &[f32],
+    v_heads: &[f32],
+    heads: usize,
+    m: usize,
+    hd: usize,
+    scale: f32,
+    rel_ids: &[u8],
+    rel_bias: &[f32],
+    edge_types: &[u8],
+    key_edge_bias: Option<&[f32]>,
+    bias_buf: &mut [f32],
+    scores_buf: &mut [f32],
+    attn_out: &mut [f32],
+) {
+    struct Kernel<'a> {
+        q_heads: &'a [f32],
+        k_heads: &'a [f32],
+        v_heads: &'a [f32],
+        heads: usize,
+        m: usize,
+        hd: usize,
+        scale: f32,
+        rel_ids: &'a [u8],
+        rel_bias: &'a [f32],
+        edge_types: &'a [u8],
+        key_edge_bias: Option<&'a [f32]>,
+        bias_buf: &'a mut [f32],
+        scores_buf: &'a mut [f32],
+        attn_out: &'a mut [f32],
+    }
+    impl WithSimd for Kernel<'_> {
+        type Output = ();
+        #[inline(always)]
+        fn with_simd<S: Simd>(self, simd: S) {
+            let h_dim = self.heads * self.hd;
+            let m = self.m;
+            let hd = self.hd;
+            let heads = self.heads;
+            let mut edge_bias_stack = [0.0f32; 256];
+            let can_batch4 = self.bias_buf.len() >= 4 * m && self.scores_buf.len() >= 4 * m;
+            let can_batch3 = self.bias_buf.len() >= 3 * m && self.scores_buf.len() >= 3 * m;
+            let can_batch2 = self.bias_buf.len() >= 2 * m && self.scores_buf.len() >= 2 * m;
+
+            for head in 0..heads {
+                let kh = &self.k_heads[head * m * hd..(head + 1) * m * hd];
+                let vh = &self.v_heads[head * m * hd..(head + 1) * m * hd];
+                let rb_h = [
+                    self.rel_bias[head],
+                    self.rel_bias[heads + head],
+                    self.rel_bias[2 * heads + head],
+                    self.rel_bias[3 * heads + head],
+                    self.rel_bias[4 * heads + head],
+                    self.rel_bias[5 * heads + head],
+                    self.rel_bias[6 * heads + head],
+                    self.rel_bias[7 * heads + head],
+                ];
+                let eb_h = self.key_edge_bias.map(|eb| {
+                    [
+                        eb[head],
+                        eb[heads + head],
+                        eb[2 * heads + head],
+                    ]
+                });
+                let use_eb_cache = eb_h.is_some() && m <= edge_bias_stack.len();
+                if let Some(eb) = eb_h
+                    && use_eb_cache
+                {
+                    for j in 0..m {
+                        edge_bias_stack[j] = eb[(self.edge_types[j] as usize).min(2)];
+                    }
+                }
+
+                let mut i = 0usize;
+                if can_batch4 {
+                    while i + 4 <= m {
+                        let (b0, r1) = self.bias_buf[..4 * m].split_at_mut(m);
+                        let (b1, r2) = r1.split_at_mut(m);
+                        let (b2, b3) = r2.split_at_mut(m);
+                        let rel0 = &self.rel_ids[i * m..(i + 1) * m];
+                        let rel1 = &self.rel_ids[(i + 1) * m..(i + 2) * m];
+                        let rel2 = &self.rel_ids[(i + 2) * m..(i + 3) * m];
+                        let rel3 = &self.rel_ids[(i + 3) * m..(i + 4) * m];
+                        if use_eb_cache {
+                            for j in 0..m {
+                                let ej = edge_bias_stack[j];
+                                b0[j] = rb_h[rel0[j] as usize] + ej;
+                                b1[j] = rb_h[rel1[j] as usize] + ej;
+                                b2[j] = rb_h[rel2[j] as usize] + ej;
+                                b3[j] = rb_h[rel3[j] as usize] + ej;
+                            }
+                        } else if let Some(eb) = eb_h {
+                            for j in 0..m {
+                                let ej = eb[(self.edge_types[j] as usize).min(2)];
+                                b0[j] = rb_h[rel0[j] as usize] + ej;
+                                b1[j] = rb_h[rel1[j] as usize] + ej;
+                                b2[j] = rb_h[rel2[j] as usize] + ej;
+                                b3[j] = rb_h[rel3[j] as usize] + ej;
+                            }
+                        } else {
+                            for j in 0..m {
+                                b0[j] = rb_h[rel0[j] as usize];
+                                b1[j] = rb_h[rel1[j] as usize];
+                                b2[j] = rb_h[rel2[j] as usize];
+                                b3[j] = rb_h[rel3[j] as usize];
+                            }
+                        }
+                        let q0 = &self.q_heads[(head * m + i) * hd..(head * m + i + 1) * hd];
+                        let q1 = &self.q_heads[(head * m + i + 1) * hd..(head * m + i + 2) * hd];
+                        let q2 = &self.q_heads[(head * m + i + 2) * hd..(head * m + i + 3) * hd];
+                        let q3 = &self.q_heads[(head * m + i + 3) * hd..(head * m + i + 4) * hd];
+                        let (r0, rest1) =
+                            self.attn_out[i * h_dim..(i + 4) * h_dim].split_at_mut(h_dim);
+                        let (r1, rest2) = rest1.split_at_mut(h_dim);
+                        let (r2, r3) = rest2.split_at_mut(h_dim);
+                        sdpa_4q_shared_kv_per_q_bias_simd(
+                            simd,
+                            [q0, q1, q2, q3],
+                            kh,
+                            vh,
+                            m,
+                            hd,
+                            self.scale,
+                            [b0, b1, b2, b3],
+                            self.scores_buf,
+                            [
+                                &mut r0[head * hd..(head + 1) * hd],
+                                &mut r1[head * hd..(head + 1) * hd],
+                                &mut r2[head * hd..(head + 1) * hd],
+                                &mut r3[head * hd..(head + 1) * hd],
+                            ],
+                        );
+                        i += 4;
+                    }
+                }
+                if m - i == 3 && can_batch3 {
+                    let (b0, r1) = self.bias_buf[..3 * m].split_at_mut(m);
+                    let (b1, b2) = r1.split_at_mut(m);
+                    let rel0 = &self.rel_ids[i * m..(i + 1) * m];
+                    let rel1 = &self.rel_ids[(i + 1) * m..(i + 2) * m];
+                    let rel2 = &self.rel_ids[(i + 2) * m..(i + 3) * m];
+                    if use_eb_cache {
+                        for j in 0..m {
+                            let ej = edge_bias_stack[j];
+                            b0[j] = rb_h[rel0[j] as usize] + ej;
+                            b1[j] = rb_h[rel1[j] as usize] + ej;
+                            b2[j] = rb_h[rel2[j] as usize] + ej;
+                        }
+                    } else if let Some(eb) = eb_h {
+                        for j in 0..m {
+                            let ej = eb[(self.edge_types[j] as usize).min(2)];
+                            b0[j] = rb_h[rel0[j] as usize] + ej;
+                            b1[j] = rb_h[rel1[j] as usize] + ej;
+                            b2[j] = rb_h[rel2[j] as usize] + ej;
+                        }
+                    } else {
+                        for j in 0..m {
+                            b0[j] = rb_h[rel0[j] as usize];
+                            b1[j] = rb_h[rel1[j] as usize];
+                            b2[j] = rb_h[rel2[j] as usize];
+                        }
+                    }
+                    let q0 = &self.q_heads[(head * m + i) * hd..(head * m + i + 1) * hd];
+                    let q1 = &self.q_heads[(head * m + i + 1) * hd..(head * m + i + 2) * hd];
+                    let q2 = &self.q_heads[(head * m + i + 2) * hd..(head * m + i + 3) * hd];
+                    let (r0, rest1) =
+                        self.attn_out[i * h_dim..(i + 3) * h_dim].split_at_mut(h_dim);
+                    let (r1, r2) = rest1.split_at_mut(h_dim);
+                    sdpa_3q_shared_kv_per_q_bias_simd(
+                        simd,
+                        [q0, q1, q2],
+                        kh,
+                        vh,
+                        m,
+                        hd,
+                        self.scale,
+                        [b0, b1, b2],
+                        self.scores_buf,
+                        [
+                            &mut r0[head * hd..(head + 1) * hd],
+                            &mut r1[head * hd..(head + 1) * hd],
+                            &mut r2[head * hd..(head + 1) * hd],
+                        ],
+                    );
+                } else if m - i == 2 && can_batch2 {
+                    let (b0, b1) = self.bias_buf[..2 * m].split_at_mut(m);
+                    let rel0 = &self.rel_ids[i * m..(i + 1) * m];
+                    let rel1 = &self.rel_ids[(i + 1) * m..(i + 2) * m];
+                    if use_eb_cache {
+                        for j in 0..m {
+                            let ej = edge_bias_stack[j];
+                            b0[j] = rb_h[rel0[j] as usize] + ej;
+                            b1[j] = rb_h[rel1[j] as usize] + ej;
+                        }
+                    } else if let Some(eb) = eb_h {
+                        for j in 0..m {
+                            let ej = eb[(self.edge_types[j] as usize).min(2)];
+                            b0[j] = rb_h[rel0[j] as usize] + ej;
+                            b1[j] = rb_h[rel1[j] as usize] + ej;
+                        }
+                    } else {
+                        for j in 0..m {
+                            b0[j] = rb_h[rel0[j] as usize];
+                            b1[j] = rb_h[rel1[j] as usize];
+                        }
+                    }
+                    let q0 = &self.q_heads[(head * m + i) * hd..(head * m + i + 1) * hd];
+                    let q1 = &self.q_heads[(head * m + i + 1) * hd..(head * m + i + 2) * hd];
+                    let (r0, r1) = self.attn_out[i * h_dim..(i + 2) * h_dim].split_at_mut(h_dim);
+                    sdpa_2q_shared_kv_per_q_bias_simd(
+                        simd,
+                        [q0, q1],
+                        kh,
+                        vh,
+                        m,
+                        hd,
+                        self.scale,
+                        Some([b0, b1]),
+                        self.scores_buf,
+                        [
+                            &mut r0[head * hd..(head + 1) * hd],
+                            &mut r1[head * hd..(head + 1) * hd],
+                        ],
+                    );
+                } else {
+                    while i < m {
+                        let rel_row = &self.rel_ids[i * m..(i + 1) * m];
+                        if use_eb_cache {
+                            for j in 0..m {
+                                self.bias_buf[j] = rb_h[rel_row[j] as usize] + edge_bias_stack[j];
+                            }
+                        } else if let Some(eb) = eb_h {
+                            for j in 0..m {
+                                self.bias_buf[j] = rb_h[rel_row[j] as usize]
+                                    + eb[(self.edge_types[j] as usize).min(2)];
+                            }
+                        } else {
+                            for j in 0..m {
+                                self.bias_buf[j] = rb_h[rel_row[j] as usize];
+                            }
+                        }
+                        let q_row = &self.q_heads[(head * m + i) * hd..(head * m + i + 1) * hd];
+                        let out_slice =
+                            &mut self.attn_out[i * h_dim + head * hd..i * h_dim + (head + 1) * hd];
+                        sdpa_1q_simd(
+                            simd,
+                            q_row,
+                            kh,
+                            vh,
+                            m,
+                            hd,
+                            self.scale,
+                            Some(&self.bias_buf[..m]),
+                            self.scores_buf,
+                            out_slice,
+                        );
+                        i += 1;
+                    }
+                }
+            }
+        }
+    }
+    arch.dispatch(Kernel {
+        q_heads,
+        k_heads,
+        v_heads,
+        heads,
+        m,
+        hd,
+        scale,
+        rel_ids,
+        rel_bias,
+        edge_types,
+        key_edge_bias,
+        bias_buf,
+        scores_buf,
+        attn_out,
+    });
+}
+
+/// 单派发 V2.1 DAG 解码器跨注意力：逐束支持独立 `q_positions`（拓扑深度 RoPE）与 4 桶 `cursor_rel_bias`。
+#[allow(clippy::too_many_arguments)]
+pub(in crate::engine::neural::backend::native) fn sdpa_dag_decoder_ca_all_heads(
+    arch: Arch,
+    ca_q_buf: &[f32],
+    ca_stride: usize,
+    width: usize,
+    mk: &[f32],
+    mv: &[f32],
+    heads: usize,
+    m: usize,
+    hd: usize,
+    scale: f32,
+    qk_norm: bool,
+    rms_eps: f32,
+    rope_cos: &[f32],
+    rope_sin: &[f32],
+    q_positions: &[usize],
+    cursor_positions: &[usize],
+    starts: &[u16],
+    ends: &[u16],
+    cursor_rel_bias: Option<&[f32]>,
+    bias_buf: &mut [f32],
+    scores_buf: &mut [f32],
+    attn_out: &mut [f32],
+) {
+    struct Kernel<'a> {
+        ca_q_buf: &'a [f32],
+        ca_stride: usize,
+        width: usize,
+        mk: &'a [f32],
+        mv: &'a [f32],
+        heads: usize,
+        m: usize,
+        hd: usize,
+        scale: f32,
+        qk_norm: bool,
+        rms_eps: f32,
+        rope_cos: &'a [f32],
+        rope_sin: &'a [f32],
+        q_positions: &'a [usize],
+        cursor_positions: &'a [usize],
+        starts: &'a [u16],
+        ends: &'a [u16],
+        cursor_rel_bias: Option<&'a [f32]>,
+        bias_buf: &'a mut [f32],
+        scores_buf: &'a mut [f32],
+        attn_out: &'a mut [f32],
+    }
+    impl WithSimd for Kernel<'_> {
+        type Output = ();
+        #[inline(always)]
+        fn with_simd<S: Simd>(self, simd: S) {
+            let h_dim = self.heads * self.hd;
+            let hd = self.hd;
+            let half = hd / 2;
+            let m = self.m;
+            let heads = self.heads;
+            let mut q_tiles = [[0.0f32; 128]; 4];
+            debug_assert!(hd <= 128);
+            let fill_cursor_bias = |cb: [f32; 4], cursor: usize, dst: &mut [f32]| {
+                let c = cursor as u16;
+                for (j, slot) in dst.iter_mut().enumerate().take(m) {
+                    let s = self.starts[j];
+                    let e = self.ends[j];
+                    // 与 Python compute_cursor_rel_ids 严格一致：
+                    // 0=PAST (e <= c), 1=FRONTIER (s == c), 2=FUTURE, 3=STRADDLE (s < c && e > c)
+                    let bucket = if s == c {
+                        1
+                    } else if s < c && e > c {
+                        3
+                    } else if e <= c {
+                        0
+                    } else {
+                        2
+                    };
+                    *slot = cb[bucket];
+                }
+            };
+            let can_batch4 = self.bias_buf.len() >= 4 * m && self.scores_buf.len() >= 4 * m;
+            let can_batch3 = self.bias_buf.len() >= 3 * m && self.scores_buf.len() >= 3 * m;
+            let can_batch2 = self.bias_buf.len() >= 2 * m && self.scores_buf.len() >= 2 * m;
+
+            for head in 0..heads {
+                let kh = &self.mk[head * m * hd..(head + 1) * m * hd];
+                let vh = &self.mv[head * m * hd..(head + 1) * m * hd];
+                let cb_h = self.cursor_rel_bias.map(|cb| {
+                    [
+                        cb[head],
+                        cb[heads + head],
+                        cb[2 * heads + head],
+                        cb[3 * heads + head],
+                    ]
+                });
+                let mut b = 0usize;
+                if can_batch4 {
+                    while b + 4 <= self.width {
+                        for (k, tile) in q_tiles.iter_mut().enumerate() {
+                            let row =
+                                &self.ca_q_buf[(b + k) * self.ca_stride..(b + k + 1) * self.ca_stride];
+                            let dst = &mut tile[..hd];
+                            dst.copy_from_slice(&row[head * hd..(head + 1) * hd]);
+                            if self.qk_norm {
+                                unit_rms_norm_simd(simd, dst, self.rms_eps);
+                            }
+                            let qpos = self.q_positions[b + k];
+                            apply_rope_vec(
+                                dst,
+                                &self.rope_cos[qpos * half..(qpos + 1) * half],
+                                &self.rope_sin[qpos * half..(qpos + 1) * half],
+                            );
+                        }
+                        let (r0, rest1) =
+                            self.attn_out[b * h_dim..(b + 4) * h_dim].split_at_mut(h_dim);
+                        let (r1, rest2) = rest1.split_at_mut(h_dim);
+                        let (r2, r3) = rest2.split_at_mut(h_dim);
+                        let c0 = self.cursor_positions[b];
+                        let same_cursor = self.cursor_positions[b + 1] == c0
+                            && self.cursor_positions[b + 2] == c0
+                            && self.cursor_positions[b + 3] == c0;
+                        if let Some(cb) = cb_h {
+                            if same_cursor {
+                                fill_cursor_bias(cb, c0, &mut self.bias_buf[..m]);
+                                sdpa_4q_shared_kv_simd(
+                                    simd,
+                                    [
+                                        &q_tiles[0][..hd],
+                                        &q_tiles[1][..hd],
+                                        &q_tiles[2][..hd],
+                                        &q_tiles[3][..hd],
+                                    ],
+                                    kh,
+                                    vh,
+                                    m,
+                                    hd,
+                                    self.scale,
+                                    Some(&self.bias_buf[..m]),
+                                    self.scores_buf,
+                                    [
+                                        &mut r0[head * hd..(head + 1) * hd],
+                                        &mut r1[head * hd..(head + 1) * hd],
+                                        &mut r2[head * hd..(head + 1) * hd],
+                                        &mut r3[head * hd..(head + 1) * hd],
+                                    ],
+                                );
+                            } else {
+                                let (bb0, br1) = self.bias_buf[..4 * m].split_at_mut(m);
+                                let (bb1, br2) = br1.split_at_mut(m);
+                                let (bb2, bb3) = br2.split_at_mut(m);
+                                fill_cursor_bias(cb, c0, bb0);
+                                fill_cursor_bias(cb, self.cursor_positions[b + 1], bb1);
+                                fill_cursor_bias(cb, self.cursor_positions[b + 2], bb2);
+                                fill_cursor_bias(cb, self.cursor_positions[b + 3], bb3);
+                                sdpa_4q_shared_kv_per_q_bias_simd(
+                                    simd,
+                                    [
+                                        &q_tiles[0][..hd],
+                                        &q_tiles[1][..hd],
+                                        &q_tiles[2][..hd],
+                                        &q_tiles[3][..hd],
+                                    ],
+                                    kh,
+                                    vh,
+                                    m,
+                                    hd,
+                                    self.scale,
+                                    [bb0, bb1, bb2, bb3],
+                                    self.scores_buf,
+                                    [
+                                        &mut r0[head * hd..(head + 1) * hd],
+                                        &mut r1[head * hd..(head + 1) * hd],
+                                        &mut r2[head * hd..(head + 1) * hd],
+                                        &mut r3[head * hd..(head + 1) * hd],
+                                    ],
+                                );
+                            }
+                        } else {
+                            sdpa_4q_shared_kv_simd(
+                                simd,
+                                [
+                                    &q_tiles[0][..hd],
+                                    &q_tiles[1][..hd],
+                                    &q_tiles[2][..hd],
+                                    &q_tiles[3][..hd],
+                                ],
+                                kh,
+                                vh,
+                                m,
+                                hd,
+                                self.scale,
+                                None,
+                                self.scores_buf,
+                                [
+                                    &mut r0[head * hd..(head + 1) * hd],
+                                    &mut r1[head * hd..(head + 1) * hd],
+                                    &mut r2[head * hd..(head + 1) * hd],
+                                    &mut r3[head * hd..(head + 1) * hd],
+                                ],
+                            );
+                        }
+                        b += 4;
+                    }
+                }
+                if self.width - b == 3 && can_batch3 {
+                    for (k, tile) in q_tiles.iter_mut().enumerate().take(3) {
+                        let row =
+                            &self.ca_q_buf[(b + k) * self.ca_stride..(b + k + 1) * self.ca_stride];
+                        let dst = &mut tile[..hd];
+                        dst.copy_from_slice(&row[head * hd..(head + 1) * hd]);
+                        if self.qk_norm {
+                            unit_rms_norm_simd(simd, dst, self.rms_eps);
+                        }
+                        let qpos = self.q_positions[b + k];
+                        apply_rope_vec(
+                            dst,
+                            &self.rope_cos[qpos * half..(qpos + 1) * half],
+                            &self.rope_sin[qpos * half..(qpos + 1) * half],
+                        );
+                    }
+                    let (r0, rest1) =
+                        self.attn_out[b * h_dim..(b + 3) * h_dim].split_at_mut(h_dim);
+                    let (r1, r2) = rest1.split_at_mut(h_dim);
+                    let c0 = self.cursor_positions[b];
+                    let same_cursor =
+                        self.cursor_positions[b + 1] == c0 && self.cursor_positions[b + 2] == c0;
+                    if let Some(cb) = cb_h {
+                        if same_cursor {
+                            fill_cursor_bias(cb, c0, &mut self.bias_buf[..m]);
+                            sdpa_3q_shared_kv_simd(
+                                simd,
+                                [&q_tiles[0][..hd], &q_tiles[1][..hd], &q_tiles[2][..hd]],
+                                kh,
+                                vh,
+                                m,
+                                hd,
+                                self.scale,
+                                Some(&self.bias_buf[..m]),
+                                self.scores_buf,
+                                [
+                                    &mut r0[head * hd..(head + 1) * hd],
+                                    &mut r1[head * hd..(head + 1) * hd],
+                                    &mut r2[head * hd..(head + 1) * hd],
+                                ],
+                            );
+                        } else {
+                            let (bb0, br1) = self.bias_buf[..3 * m].split_at_mut(m);
+                            let (bb1, bb2) = br1.split_at_mut(m);
+                            fill_cursor_bias(cb, c0, bb0);
+                            fill_cursor_bias(cb, self.cursor_positions[b + 1], bb1);
+                            fill_cursor_bias(cb, self.cursor_positions[b + 2], bb2);
+                            sdpa_3q_shared_kv_per_q_bias_simd(
+                                simd,
+                                [&q_tiles[0][..hd], &q_tiles[1][..hd], &q_tiles[2][..hd]],
+                                kh,
+                                vh,
+                                m,
+                                hd,
+                                self.scale,
+                                [bb0, bb1, bb2],
+                                self.scores_buf,
+                                [
+                                    &mut r0[head * hd..(head + 1) * hd],
+                                    &mut r1[head * hd..(head + 1) * hd],
+                                    &mut r2[head * hd..(head + 1) * hd],
+                                ],
+                            );
+                        }
+                    } else {
+                        sdpa_3q_shared_kv_simd(
+                            simd,
+                            [&q_tiles[0][..hd], &q_tiles[1][..hd], &q_tiles[2][..hd]],
+                            kh,
+                            vh,
+                            m,
+                            hd,
+                            self.scale,
+                            None,
+                            self.scores_buf,
+                            [
+                                &mut r0[head * hd..(head + 1) * hd],
+                                &mut r1[head * hd..(head + 1) * hd],
+                                &mut r2[head * hd..(head + 1) * hd],
+                            ],
+                        );
+                    }
+                } else if self.width - b == 2 && can_batch2 {
+                    for (k, tile) in q_tiles.iter_mut().enumerate().take(2) {
+                        let row =
+                            &self.ca_q_buf[(b + k) * self.ca_stride..(b + k + 1) * self.ca_stride];
+                        let dst = &mut tile[..hd];
+                        dst.copy_from_slice(&row[head * hd..(head + 1) * hd]);
+                        if self.qk_norm {
+                            unit_rms_norm_simd(simd, dst, self.rms_eps);
+                        }
+                        let qpos = self.q_positions[b + k];
+                        apply_rope_vec(
+                            dst,
+                            &self.rope_cos[qpos * half..(qpos + 1) * half],
+                            &self.rope_sin[qpos * half..(qpos + 1) * half],
+                        );
+                    }
+                    let (r0, r1) = self.attn_out[b * h_dim..(b + 2) * h_dim].split_at_mut(h_dim);
+                    if let Some(cb) = cb_h {
+                        let c0 = self.cursor_positions[b];
+                        let c1 = self.cursor_positions[b + 1];
+                        if c0 == c1 {
+                            fill_cursor_bias(cb, c0, &mut self.bias_buf[..m]);
+                            let b_slice = &self.bias_buf[..m];
+                            sdpa_2q_shared_kv_per_q_bias_simd(
+                                simd,
+                                [&q_tiles[0][..hd], &q_tiles[1][..hd]],
+                                kh,
+                                vh,
+                                m,
+                                hd,
+                                self.scale,
+                                Some([b_slice, b_slice]),
+                                self.scores_buf,
+                                [
+                                    &mut r0[head * hd..(head + 1) * hd],
+                                    &mut r1[head * hd..(head + 1) * hd],
+                                ],
+                            );
+                        } else {
+                            let (bb0, bb1) = self.bias_buf[..2 * m].split_at_mut(m);
+                            fill_cursor_bias(cb, c0, bb0);
+                            fill_cursor_bias(cb, c1, bb1);
+                            sdpa_2q_shared_kv_per_q_bias_simd(
+                                simd,
+                                [&q_tiles[0][..hd], &q_tiles[1][..hd]],
+                                kh,
+                                vh,
+                                m,
+                                hd,
+                                self.scale,
+                                Some([bb0, bb1]),
+                                self.scores_buf,
+                                [
+                                    &mut r0[head * hd..(head + 1) * hd],
+                                    &mut r1[head * hd..(head + 1) * hd],
+                                ],
+                            );
+                        }
+                    } else {
+                        sdpa_2q_shared_kv_per_q_bias_simd(
+                            simd,
+                            [&q_tiles[0][..hd], &q_tiles[1][..hd]],
+                            kh,
+                            vh,
+                            m,
+                            hd,
+                            self.scale,
+                            None,
+                            self.scores_buf,
+                            [
+                                &mut r0[head * hd..(head + 1) * hd],
+                                &mut r1[head * hd..(head + 1) * hd],
+                            ],
+                        );
+                    }
+                } else {
+                    let dst = &mut q_tiles[0][..hd];
+                    while b < self.width {
+                        let row = &self.ca_q_buf[b * self.ca_stride..(b + 1) * self.ca_stride];
+                        dst.copy_from_slice(&row[head * hd..(head + 1) * hd]);
+                        if self.qk_norm {
+                            unit_rms_norm_simd(simd, dst, self.rms_eps);
+                        }
+                        let qpos = self.q_positions[b];
+                        apply_rope_vec(
+                            dst,
+                            &self.rope_cos[qpos * half..(qpos + 1) * half],
+                            &self.rope_sin[qpos * half..(qpos + 1) * half],
+                        );
+                        let bias_slice = if let Some(cb) = cb_h {
+                            fill_cursor_bias(cb, self.cursor_positions[b], &mut self.bias_buf[..m]);
+                            Some(&self.bias_buf[..m])
+                        } else {
+                            None
+                        };
+                        let out_slice =
+                            &mut self.attn_out[b * h_dim + head * hd..b * h_dim + (head + 1) * hd];
+                        sdpa_1q_simd(
+                            simd,
+                            dst,
+                            kh,
+                            vh,
+                            m,
+                            hd,
+                            self.scale,
+                            bias_slice,
+                            self.scores_buf,
+                            out_slice,
+                        );
+                        b += 1;
+                    }
+                }
+            }
+        }
+    }
+    arch.dispatch(Kernel {
+        ca_q_buf,
+        ca_stride,
+        width,
+        mk,
+        mv,
+        heads,
+        m,
+        hd,
+        scale,
+        qk_norm,
+        rms_eps,
+        rope_cos,
+        rope_sin,
+        q_positions,
+        cursor_positions,
+        starts,
+        ends,
+        cursor_rel_bias,
+        bias_buf,
+        scores_buf,
+        attn_out,
+    });
+}
+
 

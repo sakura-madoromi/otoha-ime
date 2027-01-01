@@ -79,6 +79,7 @@ struct WaylandDisplayState {
   wp_fractional_scale_manager_v1* fractional_mgr = nullptr;
   wl_seat* seat = nullptr;
   wl_pointer* pointer = nullptr;
+  wl_keyboard* keyboard = nullptr;
 
   wl_surface* surface = nullptr;
   zwp_input_panel_surface_v1* panel_surface = nullptr;
@@ -94,8 +95,32 @@ struct WaylandDisplayState {
   bool mapped = false;
   bool pending_redraw = false;
   bool pointer_inside = false;
+  bool shift_held = false;
   double pointer_x = 0.0;
   double pointer_y = 0.0;
+
+  double axis_accum = 0.0;
+  int32_t axis_value120_accum = 0;
+  bool frame_has_axis = false;
+  bool frame_has_discrete = false;
+  bool frame_has_v120 = false;
+  double frame_axis = 0.0;
+  int32_t frame_discrete = 0;
+  int32_t frame_v120 = 0;
+
+  void resetAxisFrame() {
+    frame_has_axis = false;
+    frame_has_discrete = false;
+    frame_has_v120 = false;
+    frame_axis = 0.0;
+    frame_discrete = 0;
+    frame_v120 = 0;
+  }
+  void resetAxisState() {
+    axis_accum = 0.0;
+    axis_value120_accum = 0;
+    resetAxisFrame();
+  }
 
   bool hasOverlaySupport() const {
     return compositor != nullptr && shm != nullptr && input_panel != nullptr;
@@ -158,11 +183,9 @@ static const wl_pointer_listener kPointerListener = {
       st->pointer_inside = (surf != nullptr && surf == st->surface);
       st->pointer_x = wl_fixed_to_double(sx);
       st->pointer_y = wl_fixed_to_double(sy);
-      if (st->pointer_inside && st->mapped && st->parent && st->parent->renderer()) {
-        const int32_t hit = otoha_ui_hit_test(st->parent->renderer(),
-                                              static_cast<float>(st->pointer_x),
-                                              static_cast<float>(st->pointer_y));
-        if (otoha_ui_set_hover(st->parent->renderer(), hit)) {
+      if (st->pointer_inside && st->mapped && st->parent) {
+        if (st->parent->handlePointerMotion(static_cast<float>(st->pointer_x),
+                                            static_cast<float>(st->pointer_y))) {
           st->renderAndCommit();
         }
       }
@@ -170,8 +193,9 @@ static const wl_pointer_listener kPointerListener = {
     .leave = [](void* data, wl_pointer*, uint32_t, wl_surface*) {
       auto* st = static_cast<WaylandDisplayState*>(data);
       st->pointer_inside = false;
-      if (st->mapped && st->parent && st->parent->renderer()) {
-        if (otoha_ui_set_hover(st->parent->renderer(), -1)) {
+      st->resetAxisState();
+      if (st->mapped && st->parent) {
+        if (st->parent->handlePointerLeave()) {
           st->renderAndCommit();
         }
       }
@@ -180,11 +204,9 @@ static const wl_pointer_listener kPointerListener = {
       auto* st = static_cast<WaylandDisplayState*>(data);
       st->pointer_x = wl_fixed_to_double(sx);
       st->pointer_y = wl_fixed_to_double(sy);
-      if (st->pointer_inside && st->mapped && st->parent && st->parent->renderer()) {
-        const int32_t hit = otoha_ui_hit_test(st->parent->renderer(),
-                                              static_cast<float>(st->pointer_x),
-                                              static_cast<float>(st->pointer_y));
-        if (otoha_ui_set_hover(st->parent->renderer(), hit)) {
+      if (st->pointer_inside && st->mapped && st->parent) {
+        if (st->parent->handlePointerMotion(static_cast<float>(st->pointer_x),
+                                            static_cast<float>(st->pointer_y))) {
           st->renderAndCommit();
         }
       }
@@ -192,33 +214,116 @@ static const wl_pointer_listener kPointerListener = {
     .button = [](void* data, wl_pointer*, uint32_t, uint32_t, uint32_t button, uint32_t state) {
       auto* st = static_cast<WaylandDisplayState*>(data);
       if (!st->pointer_inside || !st->mapped || state != WL_POINTER_BUTTON_STATE_PRESSED) return;
-      if (button == BTN_LEFT && st->parent && st->parent->renderer()) {
-        const int32_t hit = otoha_ui_hit_test(st->parent->renderer(),
-                                              static_cast<float>(st->pointer_x),
-                                              static_cast<float>(st->pointer_y));
-        if (hit != -1) {
-          st->parent->handlePointerHit(hit);
-        }
+      if (button == BTN_LEFT && st->parent) {
+        st->parent->handlePointerClick(static_cast<float>(st->pointer_x),
+                                       static_cast<float>(st->pointer_y), st->shift_held);
       }
     },
-    .axis = [](void* data, wl_pointer*, uint32_t, uint32_t axis, wl_fixed_t value) {
+    .axis = [](void* data, wl_pointer* ptr, uint32_t, uint32_t axis, wl_fixed_t value) {
       auto* st = static_cast<WaylandDisplayState*>(data);
       if (!st->pointer_inside || !st->mapped || axis != WL_POINTER_AXIS_VERTICAL_SCROLL) return;
       const double v = wl_fixed_to_double(value);
-      if (std::abs(v) > 0.1 && st->parent) {
-        st->parent->handlePointerScroll(v > 0.0);
+      if (wl_pointer_get_version(ptr) >= 5u) {
+        st->frame_has_axis = true;
+        st->frame_axis += v;
+        return;
+      }
+      st->axis_accum += v;
+      while (st->axis_accum >= 15.0 && st->parent) {
+        st->axis_accum -= 15.0;
+        st->parent->handlePointerWheel(static_cast<float>(st->pointer_x),
+                                       static_cast<float>(st->pointer_y), true);
+      }
+      while (st->axis_accum <= -15.0 && st->parent) {
+        st->axis_accum += 15.0;
+        st->parent->handlePointerWheel(static_cast<float>(st->pointer_x),
+                                       static_cast<float>(st->pointer_y), false);
       }
     },
-    .frame = [](void*, wl_pointer*) {},
+    .frame = [](void* data, wl_pointer*) {
+      auto* st = static_cast<WaylandDisplayState*>(data);
+      if (st->pointer_inside && st->mapped && st->parent) {
+        if (st->frame_has_v120) {
+          st->axis_value120_accum += st->frame_v120;
+          st->axis_accum = 0.0;
+          while (st->axis_value120_accum >= 120) {
+            st->axis_value120_accum -= 120;
+            st->parent->handlePointerWheel(static_cast<float>(st->pointer_x),
+                                           static_cast<float>(st->pointer_y), true);
+          }
+          while (st->axis_value120_accum <= -120) {
+            st->axis_value120_accum += 120;
+            st->parent->handlePointerWheel(static_cast<float>(st->pointer_x),
+                                           static_cast<float>(st->pointer_y), false);
+          }
+        } else if (st->frame_has_discrete && st->frame_discrete != 0) {
+          st->axis_accum = 0.0;
+          st->axis_value120_accum = 0;
+          const bool down = (st->frame_discrete > 0);
+          const int32_t steps = std::min(std::abs(st->frame_discrete), 16);
+          for (int32_t i = 0; i < steps; ++i) {
+            st->parent->handlePointerWheel(static_cast<float>(st->pointer_x),
+                                           static_cast<float>(st->pointer_y), down);
+          }
+        } else if (st->frame_has_axis) {
+          st->axis_accum += st->frame_axis;
+          while (st->axis_accum >= 15.0) {
+            st->axis_accum -= 15.0;
+            st->parent->handlePointerWheel(static_cast<float>(st->pointer_x),
+                                           static_cast<float>(st->pointer_y), true);
+          }
+          while (st->axis_accum <= -15.0) {
+            st->axis_accum += 15.0;
+            st->parent->handlePointerWheel(static_cast<float>(st->pointer_x),
+                                           static_cast<float>(st->pointer_y), false);
+          }
+        }
+      }
+      st->resetAxisFrame();
+    },
     .axis_source = [](void*, wl_pointer*, uint32_t) {},
-    .axis_stop = [](void*, wl_pointer*, uint32_t, uint32_t) {},
-    .axis_discrete = [](void*, wl_pointer*, uint32_t, int32_t) {},
+    .axis_stop = [](void* data, wl_pointer*, uint32_t, uint32_t axis) {
+      if (axis == WL_POINTER_AXIS_VERTICAL_SCROLL) {
+        static_cast<WaylandDisplayState*>(data)->resetAxisState();
+      }
+    },
+    .axis_discrete = [](void* data, wl_pointer*, uint32_t axis, int32_t discrete) {
+      auto* st = static_cast<WaylandDisplayState*>(data);
+      if (axis == WL_POINTER_AXIS_VERTICAL_SCROLL) {
+        st->frame_has_discrete = true;
+        st->frame_discrete += discrete;
+      }
+    },
 #ifdef WL_POINTER_AXIS_VALUE120_SINCE_VERSION
-    .axis_value120 = [](void*, wl_pointer*, uint32_t, int32_t) {},
+    .axis_value120 = [](void* data, wl_pointer*, uint32_t axis, int32_t value120) {
+      auto* st = static_cast<WaylandDisplayState*>(data);
+      if (axis == WL_POINTER_AXIS_VERTICAL_SCROLL) {
+        st->frame_has_v120 = true;
+        st->frame_v120 += value120;
+      }
+    },
 #endif
 #ifdef WL_POINTER_AXIS_RELATIVE_DIRECTION_SINCE_VERSION
     .axis_relative_direction = [](void*, wl_pointer*, uint32_t, uint32_t) {},
 #endif
+};
+
+static const wl_keyboard_listener kKeyboardListener = {
+    .keymap = [](void*, wl_keyboard*, uint32_t, int32_t fd, uint32_t) {
+      if (fd >= 0) ::close(fd);
+    },
+    .enter = [](void*, wl_keyboard*, uint32_t, wl_surface*, wl_array*) {},
+    .leave = [](void* data, wl_keyboard*, uint32_t, wl_surface*) {
+      static_cast<WaylandDisplayState*>(data)->shift_held = false;
+    },
+    .key = [](void*, wl_keyboard*, uint32_t, uint32_t, uint32_t, uint32_t) {},
+    .modifiers = [](void* data, wl_keyboard*, uint32_t, uint32_t mods_depressed,
+                    uint32_t mods_latched, uint32_t, uint32_t) {
+      // 标准 XKB 键位映射中 bit 0 为 Shift（与 XCB_MOD_MASK_SHIFT 一致）。
+      static_cast<WaylandDisplayState*>(data)->shift_held =
+          ((mods_depressed | mods_latched) & 1u) != 0;
+    },
+    .repeat_info = [](void*, wl_keyboard*, int32_t, int32_t) {},
 };
 
 static const wl_seat_listener kSeatListener = {
@@ -233,6 +338,18 @@ static const wl_seat_listener kSeatListener = {
       } else if (!has_ptr && st->pointer) {
         wl_pointer_destroy(st->pointer);
         st->pointer = nullptr;
+        st->resetAxisState();
+      }
+      const bool has_kbd = (caps & WL_SEAT_CAPABILITY_KEYBOARD) != 0;
+      if (has_kbd && !st->keyboard) {
+        st->keyboard = wl_seat_get_keyboard(seat);
+        if (st->keyboard) {
+          wl_keyboard_add_listener(st->keyboard, &kKeyboardListener, st);
+        }
+      } else if (!has_kbd && st->keyboard) {
+        wl_keyboard_destroy(st->keyboard);
+        st->keyboard = nullptr;
+        st->shift_held = false;
       }
     },
     .name = [](void*, wl_seat*, const char*) {},
@@ -257,8 +374,13 @@ static const wl_registry_listener kRegistryListener = {
         st->fractional_mgr = static_cast<wp_fractional_scale_manager_v1*>(
             wl_registry_bind(reg, name, &wp_fractional_scale_manager_v1_interface, 1u));
       } else if (std::strcmp(iface, wl_seat_interface.name) == 0 && !st->seat) {
+#ifdef WL_POINTER_AXIS_VALUE120_SINCE_VERSION
+        const uint32_t max_seat_ver = 8u;
+#else
+        const uint32_t max_seat_ver = 5u;
+#endif
         st->seat = static_cast<wl_seat*>(
-            wl_registry_bind(reg, name, &wl_seat_interface, std::min(ver, 5u)));
+            wl_registry_bind(reg, name, &wl_seat_interface, std::min(ver, max_seat_ver)));
         if (st->seat) {
           wl_seat_add_listener(st->seat, &kSeatListener, st);
         }
@@ -313,8 +435,8 @@ void WaylandDisplayState::hide() {
   cancelFrameCallback();
   pending_redraw = false;
   defer_redraw.reset();
-  if (parent && parent->renderer()) {
-    otoha_ui_set_hover(parent->renderer(), -1);
+  if (parent) {
+    parent->onBackendHidden();
   }
   if (mapped && surface) {
     wl_surface_attach(surface, nullptr, 0, 0);
@@ -325,6 +447,7 @@ void WaylandDisplayState::hide() {
   destroySurface();
   if (display) wl_display_flush(display);
   pointer_inside = false;
+  resetAxisState();
 }
 
 void WaylandDisplayState::scheduleNextFrame() {
@@ -341,7 +464,7 @@ void WaylandDisplayState::renderAndCommit() {
   if (!surface || !panel_surface) return;
 
   const uint64_t now_ms = monotonicNowMs();
-  const OtohaUiFrameMetrics m = otoha_ui_measure(parent->renderer(), now_ms);
+  const OtohaUiFrameMetrics m = parent->measureCurrent(now_ms);
   if (m.visible == 0 || m.buffer_w == 0 || m.buffer_h == 0) {
     hide();
     return;
@@ -429,8 +552,8 @@ void WaylandDisplayState::renderAndCommit() {
   }
 
   std::memset(chosen->data, 0, chosen->size_bytes);
-  const bool needs_more = otoha_ui_render_bgra(parent->renderer(), now_ms, chosen->data,
-                                               m.buffer_w, m.buffer_h, chosen->stride);
+  const bool needs_more = parent->renderCurrentBgra(now_ms, chosen->data, m.buffer_w, m.buffer_h,
+                                                    chosen->stride);
 
   if (viewport) {
     wl_surface_set_buffer_scale(surface, 1);
@@ -484,10 +607,16 @@ void WaylandDisplayState::destroySurface() {
 
 void WaylandDisplayState::destroyAll() {
   destroySurface();
+  if (keyboard) {
+    wl_keyboard_destroy(keyboard);
+    keyboard = nullptr;
+  }
+  shift_held = false;
   if (pointer) {
     wl_pointer_destroy(pointer);
     pointer = nullptr;
   }
+  resetAxisState();
   if (seat) {
     wl_seat_destroy(seat);
     seat = nullptr;

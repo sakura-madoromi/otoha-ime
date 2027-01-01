@@ -34,6 +34,7 @@ set(_otoha_ui_libs
 set(_otoha_ui_defs)
 set(_otoha_ui_includes
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../common"
     "${_otoha_repo_root}/crates/otoha-ui-renderer/include"
     "${CMAKE_CURRENT_BINARY_DIR}/protocols"
 )
@@ -79,6 +80,13 @@ if(Fcitx5ModuleXCB_FOUND AND XCB_DEPS_FOUND)
     list(APPEND _otoha_ui_sources src/xcb_backend.cpp)
     list(APPEND _otoha_ui_libs Fcitx5::Module::XCB PkgConfig::XCB_DEPS)
     list(APPEND _otoha_ui_defs OTOHA_UI_ENABLE_XCB=1 FCITX_XCB_EWMH=1)
+
+    # 可选 RandR 扩展：运行时按活跃显示器动态适配 60–165Hz 动画帧率，未安装时自动回退 60Hz
+    pkg_check_modules(XCB_RANDR QUIET IMPORTED_TARGET xcb-randr)
+    if(XCB_RANDR_FOUND)
+        list(APPEND _otoha_ui_libs PkgConfig::XCB_RANDR)
+        list(APPEND _otoha_ui_defs OTOHA_UI_ENABLE_XCB_RANDR=1)
+    endif()
 endif()
 
 # 可选系统托盘托管（NotificationItem）

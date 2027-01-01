@@ -82,27 +82,104 @@ int main() {
   cfg.theme = OTOHA_UI_THEME_DARK;
   otoha_ui_set_config(ui, &cfg);
 
-  // 验证悬停目标去重（仅状态变化返回 true）
-  assert(otoha_ui_set_hover(ui, 1));
-  assert(!otoha_ui_set_hover(ui, 1));
-  assert(otoha_ui_set_hover(ui, -1));
-  assert(!otoha_ui_set_hover(ui, -1));
+  // 验证悬停目标去重与带时间戳 85ms 交叉淡入淡出
+  assert(otoha_ui_set_hover_at(ui, 1, 460));
+  assert(!otoha_ui_set_hover_at(ui, 1, 465));
+  assert(otoha_ui_measure(ui, 490).needs_next_frame == 1);
+  assert(otoha_ui_set_hover_at(ui, -1, 490));
+  assert(!otoha_ui_set_hover_at(ui, -1, 495));
 
-  // 隐藏触发 75ms 极短淡出，结束后自动归零；reset_immediate 立即清空
+  // 验证 Commit 语义 65ms 退场与自动复位，随后测试普通 Cancel 75ms 退场与 reset_immediate
+  otoha_ui_set_next_exit_reason(ui, OTOHA_UI_EXIT_COMMIT);
   snap.visible = 0;
   otoha_ui_update_snapshot(ui, &snap, 500);
   assert(otoha_ui_measure(ui, 530).visible == 1);
-  OtohaUiFrameMetrics m_hidden = otoha_ui_measure(ui, 590);
+  OtohaUiFrameMetrics m_hidden = otoha_ui_measure(ui, 575);
   assert(m_hidden.visible == 0);
   assert(m_hidden.needs_next_frame == 0);
 
   snap.visible = 1;
-  otoha_ui_update_snapshot(ui, &snap, 700);
+  otoha_ui_update_snapshot(ui, &snap, 600);
+  snap.visible = 0;
+  otoha_ui_update_snapshot(ui, &snap, 620);
+  assert(otoha_ui_measure(ui, 650).visible == 1);
+  assert(otoha_ui_measure(ui, 705).visible == 0);
+
+  snap.visible = 1;
+  otoha_ui_update_snapshot(ui, &snap, 710);
   otoha_ui_reset_immediate(ui);
-  assert(otoha_ui_measure(ui, 700).visible == 0);
+  assert(otoha_ui_measure(ui, 710).visible == 0);
+
+  // 验证二维多粒度词组修订矩阵 C99 ABI：渲染、命中测试、悬停去重与切回单行态
+  const std::string m_pre = "wo'qu'kai'hui";
+  const std::string w0 = "我去", w0a = "握拳";
+  const std::string w1 = "开会", w1a = "开回";
+  const OtohaUiUtf8Slice w0_alts[1] = {{w0a.data(), w0a.size()}};
+  const OtohaUiUtf8Slice w1_alts[1] = {{w1a.data(), w1a.size()}};
+  OtohaUiMatrixChunk mchunks[2]{};
+  mchunks[0] = {0, 2, w0.data(), w0.size(), 0.2f, 1, 1, w0_alts, 1};
+  mchunks[1] = {2, 4, w1.data(), w1.size(), 0.1f, 0, 0, w1_alts, 1};
+
+  const std::string chs[4] = {"我", "去", "开", "会"};
+  const std::string a0[5] = {"握", "卧", "沃", "挝", "窝"};
+  const std::string a1[2] = {"取", "区"};
+  const OtohaUiUtf8Slice ca0[5] = {{a0[0].data(), a0[0].size()},
+                                   {a0[1].data(), a0[1].size()},
+                                   {a0[2].data(), a0[2].size()},
+                                   {a0[3].data(), a0[3].size()},
+                                   {a0[4].data(), a0[4].size()}};
+  const OtohaUiUtf8Slice ca1[2] = {{a1[0].data(), a1[0].size()}, {a1[1].data(), a1[1].size()}};
+  OtohaUiMatrixCharCol mcols[4]{};
+  mcols[0] = {0, chs[0].data(), chs[0].size(), 0.2f, 1, 0, ca0, 5};
+  mcols[1] = {1, chs[1].data(), chs[1].size(), 0.8f, 1, 0, ca1, 2};
+  mcols[2] = {2, chs[2].data(), chs[2].size(), 0.1f, 0, 0, ca1, 2};
+  mcols[3] = {3, chs[3].data(), chs[3].size(), 0.9f, 0, 0, ca1, 2};
+
+  const std::string ghost = "。";
+  OtohaUiMatrixState mstate{};
+  mstate.preedit_ptr = m_pre.data();
+  mstate.preedit_len = m_pre.size();
+  mstate.preedit_cursor = static_cast<int32_t>(m_pre.size());
+  mstate.ghost_punct_ptr = ghost.data();
+  mstate.ghost_punct_len = ghost.size();
+  mstate.chunks = mchunks;
+  mstate.chunk_count = 2;
+  mstate.char_cols = mcols;
+  mstate.char_col_count = 4;
+  mstate.word_row_count = 1;
+  mstate.visible_char_rows = 4;
+  mstate.focus_zone = OTOHA_UI_MATRIX_ZONE_WORD_ROWS;
+  mstate.focus_col_idx = 2;
+  mstate.focus_row_in_zone = 0;
+  mstate.low_margin_threshold = 0.35f;
+  mstate.visible = 1;
+
+  otoha_ui_update_matrix(ui, &mstate, 800);
+  OtohaUiFrameMetrics mm = otoha_ui_measure_matrix(ui, 800);
+  assert(mm.visible == 1 && mm.buffer_w > 100 && mm.buffer_h > 100);
+  std::vector<uint8_t> mbuf(static_cast<size_t>(mm.buffer_w) * mm.buffer_h * 4, 0);
+  (void)otoha_ui_render_matrix_bgra(ui, 1100, mbuf.data(), mm.buffer_w, mm.buffer_h,
+                                    mm.buffer_w * 4);
+  size_t m_non_zero = 0;
+  for (uint8_t b : mbuf) {
+    if (b != 0) ++m_non_zero;
+  }
+  assert(m_non_zero > 500);
+
+  OtohaUiMatrixHit mhit = otoha_ui_matrix_hit_test(ui, 2.0f, 2.0f);
+  assert(mhit.kind == OTOHA_UI_MATRIX_HIT_NONE);
+  assert(!otoha_ui_matrix_set_hover(ui, &mhit));
+
+  // TODO(auto-punct-v1): 单行态幽灵标点覆盖接口与矩阵切回单行态
+  otoha_ui_set_ghost_punct(ui, ghost.data(), ghost.size());
+  snap.visible = 1;
+  otoha_ui_update_snapshot(ui, &snap, 1200);
+  OtohaUiFrameMetrics back = otoha_ui_measure(ui, 1200);
+  assert(back.visible == 1);
+  otoha_ui_set_ghost_punct(ui, nullptr, 0);
 
   otoha_ui_free(ui);
   std::cout << "test_otoha_ui_ffi passed (buf=" << m.buffer_w << "x" << m.buffer_h
-            << ", non_zero_bytes=" << non_zero << ")\n";
+            << ", non_zero_bytes=" << non_zero << ", matrix_non_zero=" << m_non_zero << ")\n";
   return 0;
 }

@@ -559,6 +559,7 @@ onBeforeUnmount(() => {
                 :config="runtime.config.value"
                 :schemes="runtime.schemes.value"
                 :custom-keymap="runtime.customKeymap.value"
+                :supports-dag="Boolean(runtime.status.value?.supports_dag)"
                 :saving="saving"
                 :online="runtime.online.value"
                 @select-scheme="runtime.handleSelectScheme"
@@ -567,6 +568,17 @@ onBeforeUnmount(() => {
                     runtime.patchConfig(
                       { abbr_pinyin_enabled: v },
                       v ? '已启用全拼简码与混拼解码' : '已关闭全拼简码与混拼解码',
+                    )
+                "
+                @patch-config="
+                  (p) =>
+                    runtime.patchConfig(
+                      p,
+                      p.typo_1edit_enabled !== undefined
+                        ? p.typo_1edit_enabled
+                          ? '已开启全拼邻键 1-edit 纠错'
+                          : '已关闭全拼邻键 1-edit 纠错'
+                        : '模糊音设置已实时生效',
                     )
                 "
                 @open-custom-editor="runtime.loadCustomKeymap"

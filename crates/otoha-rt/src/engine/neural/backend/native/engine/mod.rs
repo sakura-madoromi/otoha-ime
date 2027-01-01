@@ -3,9 +3,11 @@
 //! 许可证：GPL-3.0-or-later
 
 mod ctx_encoder;
+mod dag_seq2seq;
 mod seq2seq;
 
 pub(crate) use ctx_encoder::NativeContextEncoder;
+pub(crate) use dag_seq2seq::{NativeDagDecoder, NativeDagEncoder, NativeDagEncoderOutput};
 pub(crate) use seq2seq::{NativeDecoder, NativeDecoderCache, NativeEncoder, NativeEncoderOutput};
 
 use super::{safetensors::SafeTensorsFile, weights::QLinear};
@@ -16,6 +18,7 @@ const LN_EPS: f32 = 1e-5;
 const RMS_EPS: f32 = 1e-6;
 
 /// LayerNorm 权重对。
+#[derive(Clone)]
 struct LayerNormParams {
     weight: Vec<f32>,
     bias: Vec<f32>,

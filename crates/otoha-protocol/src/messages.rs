@@ -98,6 +98,58 @@ pub struct ComposeTraceContext {
     pub miss_streak: u8,
 }
 
+/// 用户锁定的词或单字约束（按 raw 相对 seg_start 的字节区间对齐，兼容全拼变长音节与双拼定长槽）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct PinnedChunkSpan {
+    pub rel_start: usize,
+    pub rel_end: usize,
+    pub text: String,
+    pub explicit_pin: bool,
+}
+
+/// 二维矩阵上半区的单个词块列簇（跨越 col_start..col_end 个单字音节列）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct MatrixWordChunk {
+    pub col_start: usize,
+    pub col_end: usize,
+    pub rel_start: usize,
+    pub rel_end: usize,
+    /// Row 0 当前整句在该跨度上的词形
+    pub current_text: String,
+    pub min_margin: f32,
+    pub pinned: bool,
+    pub explicit_pin: bool,
+    /// Row 1..=2 替换备选多字词（严格不含 current_text，最多 3 项）
+    pub alt_words: Vec<String>,
+}
+
+/// 二维矩阵下半区的单个音节窄列。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct MatrixCharColumn {
+    pub col_idx: usize,
+    pub rel_start: usize,
+    pub rel_end: usize,
+    pub current_char: String,
+    pub margin: f32,
+    pub pinned: bool,
+    /// 该音节列全部替换备选单字（严格不含 current_char，按上下文/字频排序，供前端单列独立滚动）
+    pub alt_chars: Vec<String>,
+}
+
+/// 完整二维多粒度候选矩阵载荷（仅在 req.want_matrix == true 时组装返回，常规单行打字零额外序列化开销）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ComposeMatrixPayload {
+    pub word_row_count: usize,
+    pub word_chunks: Vec<MatrixWordChunk>,
+    pub char_columns: Vec<MatrixCharColumn>,
+    /// 推荐初始游标位置：(zone: 0=Row0, 1=WordZone, 2=CharZone, col_idx, row_in_zone)
+    pub initial_focus: (u8, usize, usize),
+}
+
 /// 统一端到端组句请求：薄前端只送原始编码与会话上下文，全部切分/排序/推理在 Rust 后端完成。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ComposeRequest {
@@ -133,6 +185,12 @@ pub struct ComposeRequest {
     /// 加密诊断语料采集激活时附带的 `SurroundingText` 与 `RingText` 双源仲裁快照。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trace_context: Option<Box<ComposeTraceContext>>,
+    /// 是否在响应中组装并返回二维多粒度修订矩阵载荷（常规单行打字保持 `false` 零额外开销）。
+    #[serde(default)]
+    pub want_matrix: bool,
+    /// 用户在二维修订矩阵中锁定的词或单字约束区间列表。
+    #[serde(default)]
+    pub pinned_spans: Vec<PinnedChunkSpan>,
 }
 
 /// 校验组句请求的协议版本与长度上界，防止非法偏移或超长输入引发溢出或长时间阻塞。
@@ -169,6 +227,19 @@ pub fn validate_compose(req: &ComposeRequest) -> Result<(), &'static str> {
     {
         return Err("trace_context_too_long");
     }
+    if req.pinned_spans.len() > 64 {
+        return Err("too_many_pinned_spans");
+    }
+    if req.pinned_spans.iter().any(|p| {
+        p.rel_start >= p.rel_end
+            || p.rel_end > req.raw.len()
+            || p.text.is_empty()
+            || p.text.len() > 256
+            || !req.raw.is_char_boundary(p.rel_start)
+            || !req.raw.is_char_boundary(p.rel_end)
+    }) {
+        return Err("invalid_pinned_span");
+    }
     Ok(())
 }
 
@@ -191,6 +262,9 @@ pub struct ComposedCandidate {
     /// 若该候选来自或包含用户本地自学习词条，携带用于原地遗忘的词条原文；普通候选默认省略。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub learned_word: Option<String>,
+    /// 预留（`TODO(auto-punct-v1)`）：自动断句加标点后的上屏预览文本。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub punctuated_text: Option<String>,
 }
 
 /// 统一端到端组句响应。
@@ -213,6 +287,9 @@ pub struct ComposeResult {
     pub top1_margin: Option<f32>,
     pub elapsed_ms: f64,
     pub error: Option<String>,
+    /// 仅当请求 `want_matrix == true` 时返回的二维多粒度修订矩阵载荷。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matrix: Option<ComposeMatrixPayload>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub config_version: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -251,6 +328,10 @@ pub struct CommitStatsEvent {
     pub tab_rescued: bool,
     #[serde(default)]
     pub hint_shown: bool,
+    #[serde(default)]
+    pub chunk_grid_used: bool,
+    #[serde(default)]
+    pub auto_punct_commit: bool,
 }
 
 /// 单次上屏中包含的一个确认片段（用于本地用户输入习惯学习，与零明文统计通道彻底隔离）。
@@ -650,4 +731,152 @@ pub fn validate(r: &PredictRequest, max: usize) -> anyhow::Result<()> {
         "前文上下文超出长度上限"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matrix_types_round_trip_and_legacy_json_defaults() {
+        let pin = PinnedChunkSpan {
+            rel_start: 0,
+            rel_end: 4,
+            text: "我去".into(),
+            explicit_pin: true,
+        };
+        let pin_json = serde_json::to_string(&pin).unwrap();
+        let pin_rt: PinnedChunkSpan = serde_json::from_str(&pin_json).unwrap();
+        assert_eq!(pin_rt, pin);
+
+        let pin_legacy: PinnedChunkSpan =
+            serde_json::from_str(r#"{"rel_start":2,"rel_end":6,"text":"开会"}"#).unwrap();
+        assert!(!pin_legacy.explicit_pin);
+
+        let matrix = ComposeMatrixPayload {
+            word_row_count: 2,
+            word_chunks: vec![MatrixWordChunk {
+                col_start: 0,
+                col_end: 2,
+                rel_start: 0,
+                rel_end: 4,
+                current_text: "网名".into(),
+                min_margin: 0.12,
+                pinned: false,
+                explicit_pin: false,
+                alt_words: vec!["亡命".into()],
+            }],
+            char_columns: vec![
+                MatrixCharColumn {
+                    col_idx: 0,
+                    rel_start: 0,
+                    rel_end: 2,
+                    current_char: "网".into(),
+                    margin: 0.12,
+                    pinned: false,
+                    alt_chars: vec!["王".into(), "往".into()],
+                },
+                MatrixCharColumn {
+                    col_idx: 1,
+                    rel_start: 2,
+                    rel_end: 4,
+                    current_char: "名".into(),
+                    margin: 0.85,
+                    pinned: false,
+                    alt_chars: vec!["明".into(), "鸣".into()],
+                },
+            ],
+            initial_focus: (1, 0, 0),
+        };
+        let matrix_json = serde_json::to_string(&matrix).unwrap();
+        let matrix_rt: ComposeMatrixPayload = serde_json::from_str(&matrix_json).unwrap();
+        assert_eq!(matrix_rt, matrix);
+
+        let req_legacy: ComposeRequest = serde_json::from_str(
+            r#"{"version":1,"session":1,"request":1,"raw":"nihao"}"#,
+        )
+        .unwrap();
+        assert!(!req_legacy.want_matrix);
+        assert!(req_legacy.pinned_spans.is_empty());
+        assert!(validate_compose(&req_legacy).is_ok());
+
+        let mut bad_span_req = req_legacy.clone();
+        bad_span_req.pinned_spans.push(PinnedChunkSpan {
+            rel_start: 5,
+            rel_end: 2,
+            text: "坏".into(),
+            explicit_pin: true,
+        });
+        assert_eq!(validate_compose(&bad_span_req), Err("invalid_pinned_span"));
+
+        // 空区间、越界、空文本、非 UTF-8 字符边界均须被拒绝
+        let mut empty_span_req = req_legacy.clone();
+        empty_span_req.pinned_spans.push(PinnedChunkSpan {
+            rel_start: 2,
+            rel_end: 2,
+            text: "坏".into(),
+            explicit_pin: true,
+        });
+        assert_eq!(validate_compose(&empty_span_req), Err("invalid_pinned_span"));
+
+        let mut oob_span_req = req_legacy.clone();
+        oob_span_req.pinned_spans.push(PinnedChunkSpan {
+            rel_start: 0,
+            rel_end: req_legacy.raw.len() + 1,
+            text: "坏".into(),
+            explicit_pin: true,
+        });
+        assert_eq!(validate_compose(&oob_span_req), Err("invalid_pinned_span"));
+
+        let mut empty_text_req = req_legacy.clone();
+        empty_text_req.pinned_spans.push(PinnedChunkSpan {
+            rel_start: 0,
+            rel_end: 2,
+            text: String::new(),
+            explicit_pin: true,
+        });
+        assert_eq!(validate_compose(&empty_text_req), Err("invalid_pinned_span"));
+
+        let mut utf8_req = req_legacy.clone();
+        utf8_req.raw = "你好".into();
+        utf8_req.pinned_spans.push(PinnedChunkSpan {
+            rel_start: 1,
+            rel_end: 3,
+            text: "你".into(),
+            explicit_pin: true,
+        });
+        assert_eq!(validate_compose(&utf8_req), Err("invalid_pinned_span"));
+
+        let mut valid_span_req = req_legacy.clone();
+        valid_span_req.pinned_spans.push(PinnedChunkSpan {
+            rel_start: 0,
+            rel_end: req_legacy.raw.len(),
+            text: "你好".into(),
+            explicit_pin: true,
+        });
+        assert!(validate_compose(&valid_span_req).is_ok());
+
+        let cand_legacy: ComposedCandidate = serde_json::from_str(
+            r#"{"text":"你好","comment":"","preedit":"ni'hao","start":0,"end":5,"source":"otoha","underline_bytes":6}"#,
+        )
+        .unwrap();
+        assert_eq!(cand_legacy.punctuated_text, None);
+        let cand_val = serde_json::to_value(&cand_legacy).unwrap();
+        assert!(cand_val.get("punctuated_text").is_none());
+
+        let res_legacy: ComposeResult = serde_json::from_str(
+            r#"{"version":1,"session":1,"request":1,"candidates":[],"sentence_count":0,"hint_eligible":false,"hint_delay_ms":400,"is_partial":false,"top1_margin":null,"elapsed_ms":1.0,"error":null}"#,
+        )
+        .unwrap();
+        assert_eq!(res_legacy.matrix, None);
+        let res_val = serde_json::to_value(&res_legacy).unwrap();
+        assert!(res_val.get("matrix").is_none());
+
+        let stats_legacy: CommitStatsEvent = serde_json::from_str(
+            r#"{"chars":4,"syllables":4,"source":"otoha"}"#,
+        )
+        .unwrap();
+        assert!(!stats_legacy.chunk_grid_used);
+        assert!(!stats_legacy.auto_punct_commit);
+    }
 }

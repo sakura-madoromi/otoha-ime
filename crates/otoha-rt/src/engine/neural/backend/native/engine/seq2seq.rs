@@ -998,6 +998,44 @@ impl NativeDecoderCache {
         }
     }
 
+    pub(crate) fn ensure_len_capacity(&mut self, needed_len: usize) {
+        if needed_len <= self.max_len {
+            return;
+        }
+        let old_max = self.max_len;
+        let new_max = needed_len.next_power_of_two().max(old_max * 2);
+        let per_layer = self.max_beam * self.heads * new_max * self.hd;
+        for layer in 0..self.n_dec {
+            let mut nk = vec![0.0f32; per_layer];
+            let mut nv = vec![0.0f32; per_layer];
+            for bh in 0..(self.max_beam * self.heads) {
+                let src_off = bh * old_max * self.hd;
+                let dst_off = bh * new_max * self.hd;
+                let copy_len = old_max * self.hd;
+                nk[dst_off..dst_off + copy_len]
+                    .copy_from_slice(&self.k_layers[layer][src_off..src_off + copy_len]);
+                nv[dst_off..dst_off + copy_len]
+                    .copy_from_slice(&self.v_layers[layer][src_off..src_off + copy_len]);
+            }
+            self.k_layers[layer].as_mut_slice().zeroize();
+            self.v_layers[layer].as_mut_slice().zeroize();
+            self.k_layers[layer] = nk;
+            self.v_layers[layer] = nv;
+        }
+        self.k_tmp.resize(per_layer, 0.0);
+        self.v_tmp.resize(per_layer, 0.0);
+        self.max_len = new_max;
+    }
+
+    #[inline]
+    pub(crate) fn layer_slices_mut(&mut self, layer: usize) -> (&mut [f32], &mut [f32], usize) {
+        (
+            self.k_layers[layer].as_mut_slice(),
+            self.v_layers[layer].as_mut_slice(),
+            self.max_len,
+        )
+    }
+
     /// 束搜索选优后按 `parents` 重排各束自注意力 KV（若父索引恒等则零拷贝跳过；
     /// 否则仅 `beam 0` 维持完整权威前缀，其余束免拷贝 `[0..next_shared]`）。
     pub(crate) fn reorder(

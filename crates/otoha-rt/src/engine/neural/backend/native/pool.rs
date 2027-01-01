@@ -22,17 +22,37 @@ use std::{
 
 /// 退出推理突发窗后继续自旋等待后续任务的尾窗时长（微秒）。
 const IDLE_SPIN_TAIL_US: u64 = 300;
+/// 推理突发窗内算子间隙（SDPA / Conv / LM Head）的短时自旋上限（微秒），避免层间过早 `futex_wait/wake` 抖动。
+const BURST_SPIN_MAX_US: u64 = 150;
+/// 每次检查时间窗前的 `spin_loop` 批量次数，降低高频时钟查询开销。
+const SPIN_CHECK_CHUNK: u32 = 64;
+/// 高负载退避阈值：纯自旋超出时窗后让出时间片若干次，仍未汇合再转入条件变量休眠，避免空转饿死被抢占线程。
+const YIELD_BEFORE_PARK: u32 = 32;
 
-/// 触发多核并行的最小乘加工作量门槛（约对应 `M=3, 256x256`）。
-pub(super) const PARALLEL_MIN_OPS: usize = 196_608;
+/// 触发多核并行的最小乘加工作量门槛（约对应 Pro `d=512, ffn=1536` 或长句大矩阵，避免微矩阵被栅栏同步反噬）。
+pub(super) const PARALLEL_MIN_OPS: usize = 1_572_864;
+
+/// 小模型（如 Flash `d<=256`）单核直通维度上限：桌面多任务竞争下避免高频栅栏护航抖动。
+const SINGLE_THREAD_DEFAULT_MAX_HIDDEN: usize = 256;
 
 /// 解析原生后端生效线程数（优先 `OTOHA_NATIVE_THREADS`，缺省 `min(4, max(1, 逻辑核数 / 2))`）。
 pub(super) fn resolve_native_threads() -> usize {
+    resolve_native_threads_for_hidden(usize::MAX)
+}
+
+/// 按模型隐层维度解析原生后端生效线程数：
+/// - 显式设置 `OTOHA_NATIVE_THREADS` 时始终尊重用户覆盖；
+/// - 未覆盖且 `hidden <= 256`（Flash 等端侧轻量档）默认单线程零栅栏直通，消除桌面负载下的尾延迟尖峰；
+/// - `hidden > 256`（如 Pro `d=512`）沿用 `min(4, max(1, 逻辑核数 / 2))`。
+pub(super) fn resolve_native_threads_for_hidden(hidden: usize) -> usize {
     if let Ok(raw) = std::env::var("OTOHA_NATIVE_THREADS")
         && let Ok(parsed) = raw.trim().parse::<usize>()
         && parsed >= 1
     {
         return parsed.clamp(1, 8);
+    }
+    if hidden <= SINGLE_THREAD_DEFAULT_MAX_HIDDEN {
+        return 1;
     }
     let logical = thread::available_parallelism()
         .map(std::num::NonZeroUsize::get)
@@ -62,12 +82,16 @@ struct PoolShared {
     in_flight: AtomicBool,
     burst_active: AtomicBool,
     stop: AtomicBool,
-    /// 缓存行 2：工作线程汇合计数与异常标志。
+    /// 缓存行 2：工作线程汇合计数、休眠计数与异常标志。
     done: CacheAlignedUsize,
+    parked_workers: AtomicUsize,
+    main_waiting: AtomicBool,
     panic_flag: AtomicBool,
-    /// 冷路径休眠与唤醒同步原语（热循环内不加锁）。
+    /// 冷路径休眠与唤醒同步原语（空载热循环内零加锁）。
     park_lock: Mutex<()>,
     park_cv: Condvar,
+    join_lock: Mutex<()>,
+    join_cv: Condvar,
 }
 
 unsafe impl Sync for PoolShared {}
@@ -90,9 +114,13 @@ impl HybridSpinPool {
             burst_active: AtomicBool::new(false),
             stop: AtomicBool::new(false),
             done: CacheAlignedUsize(AtomicUsize::new(0)),
+            parked_workers: AtomicUsize::new(0),
+            main_waiting: AtomicBool::new(false),
             panic_flag: AtomicBool::new(false),
             park_lock: Mutex::new(()),
             park_cv: Condvar::new(),
+            join_lock: Mutex::new(()),
+            join_cv: Condvar::new(),
         });
 
         let mut workers = Vec::with_capacity(n_threads.saturating_sub(1));
@@ -109,8 +137,14 @@ impl HybridSpinPool {
     }
 
     /// 按环境与 CPU 核数策略创建默认多核池。
+    #[allow(dead_code)]
     pub(super) fn from_env_or_default() -> Self {
         Self::new(resolve_native_threads())
+    }
+
+    /// 按模型隐层维度与环境变量策略创建多核池（Flash 轻量档默认单核零栅栏，Pro 大模型启用多核）。
+    pub(super) fn for_model_hidden(hidden: usize) -> Self {
+        Self::new(resolve_native_threads_for_hidden(hidden))
     }
 
     /// 当前池包含主线程在内的总执行线程数。
@@ -181,14 +215,12 @@ impl HybridSpinPool {
         self.shared.done.0.store(0, Ordering::Relaxed);
         self.shared.panic_flag.store(false, Ordering::Relaxed);
 
+        // 先 SeqCst 发布新 epoch，再检查休眠工作线程数（与 worker 入睡前的 SeqCst 形成 Dekker 栅栏，杜绝 lost-wakeup）。
         let was_burst = self.shared.burst_active.load(Ordering::Acquire);
-        if !was_burst {
-            // 兜底保护：若调用方未显式开启突发窗，在锁内递增 epoch 并唤醒，杜绝 lost-wakeup。
+        self.shared.epoch.0.fetch_add(1, Ordering::SeqCst);
+        if !was_burst || self.shared.parked_workers.load(Ordering::SeqCst) > 0 {
             let _guard = self.shared.park_lock.lock().unwrap_or_else(|e| e.into_inner());
-            self.shared.epoch.0.fetch_add(1, Ordering::Release);
             self.shared.park_cv.notify_all();
-        } else {
-            self.shared.epoch.0.fetch_add(1, Ordering::Release);
         }
 
         // 主线程亲自执行 tid = 0 分片，同时捕获异常确保先完成汇合再传播。
@@ -196,8 +228,42 @@ impl HybridSpinPool {
             f(0, nt);
         }));
 
-        while self.shared.done.0.load(Ordering::Acquire) < nt - 1 {
-            std::hint::spin_loop();
+        // 三级自适应汇合：短时间窗自旋覆盖空载微秒级汇合 -> yield_now 让核给被抢占兄弟线程 -> 重载时休眠等末个工作线程唤醒。
+        let expected = nt - 1;
+        let spin_budget = Duration::from_micros(BURST_SPIN_MAX_US);
+        let mut spin_start: Option<Instant> = None;
+        let mut spin_iters = 0u32;
+        let mut yield_iters = 0u32;
+        while self.shared.done.0.load(Ordering::Acquire) < expected {
+            if spin_iters < SPIN_CHECK_CHUNK {
+                std::hint::spin_loop();
+                spin_iters += 1;
+            } else if spin_start
+                .get_or_insert_with(Instant::now)
+                .elapsed()
+                < spin_budget
+            {
+                spin_iters = 0;
+            } else if yield_iters < YIELD_BEFORE_PARK {
+                thread::yield_now();
+                yield_iters += 1;
+            } else {
+                let mut guard = self
+                    .shared
+                    .join_lock
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                self.shared.main_waiting.store(true, Ordering::SeqCst);
+                while self.shared.done.0.load(Ordering::SeqCst) < expected {
+                    guard = self
+                        .shared
+                        .join_cv
+                        .wait(guard)
+                        .unwrap_or_else(|e| e.into_inner());
+                }
+                self.shared.main_waiting.store(false, Ordering::SeqCst);
+                break;
+            }
         }
 
         unsafe {
@@ -240,10 +306,16 @@ impl Drop for HybridSpinPool {
 fn worker_loop(shared: Arc<PoolShared>, tid: usize) {
     let mut seen_epoch = 0usize;
     let tail_dur = Duration::from_micros(IDLE_SPIN_TAIL_US);
+    let burst_spin_dur = Duration::from_micros(BURST_SPIN_MAX_US);
 
     loop {
         let mut idle_since: Option<Instant> = None;
+        let mut burst_since: Option<Instant> = None;
         let mut got_work = false;
+        let mut parked_during_burst = false;
+        let mut burst_spin_chunk = 0u32;
+        let mut burst_yield_iters = 0u32;
+        let mut tail_wait_iters = 0u32;
 
         loop {
             if shared.stop.load(Ordering::Acquire) {
@@ -257,24 +329,58 @@ fn worker_loop(shared: Arc<PoolShared>, tid: usize) {
             }
             if shared.burst_active.load(Ordering::Acquire) {
                 idle_since = None;
-                std::hint::spin_loop();
+                tail_wait_iters = 0;
+                if burst_spin_chunk < SPIN_CHECK_CHUNK {
+                    std::hint::spin_loop();
+                    burst_spin_chunk += 1;
+                } else if burst_since
+                    .get_or_insert_with(Instant::now)
+                    .elapsed()
+                    < burst_spin_dur
+                {
+                    burst_spin_chunk = 0;
+                } else if burst_yield_iters < YIELD_BEFORE_PARK {
+                    thread::yield_now();
+                    burst_yield_iters += 1;
+                } else {
+                    // 主线程可能被高负载抢占或处于长串行段：退入休眠，等下一次 run_all 通过 parked_workers 唤醒。
+                    parked_during_burst = true;
+                    break;
+                }
             } else {
+                burst_since = None;
+                burst_spin_chunk = 0;
+                burst_yield_iters = 0;
                 let start = *idle_since.get_or_insert_with(Instant::now);
                 if start.elapsed() >= tail_dur {
                     break;
                 }
-                std::hint::spin_loop();
+                if tail_wait_iters < SPIN_CHECK_CHUNK * 4 {
+                    std::hint::spin_loop();
+                    tail_wait_iters += 1;
+                } else {
+                    thread::yield_now();
+                }
             }
         }
 
         if !got_work {
             let mut guard = shared.park_lock.lock().unwrap_or_else(|e| e.into_inner());
-            while !shared.stop.load(Ordering::Acquire)
-                && !shared.burst_active.load(Ordering::Acquire)
-                && shared.epoch.0.load(Ordering::Acquire) == seen_epoch
-            {
+            shared.parked_workers.fetch_add(1, Ordering::SeqCst);
+            loop {
+                if shared.stop.load(Ordering::Acquire) {
+                    shared.parked_workers.fetch_sub(1, Ordering::SeqCst);
+                    return;
+                }
+                if shared.epoch.0.load(Ordering::SeqCst) != seen_epoch {
+                    break;
+                }
+                if !parked_during_burst && shared.burst_active.load(Ordering::Acquire) {
+                    break;
+                }
                 guard = shared.park_cv.wait(guard).unwrap_or_else(|e| e.into_inner());
             }
+            shared.parked_workers.fetch_sub(1, Ordering::SeqCst);
             continue;
         }
 
@@ -285,7 +391,11 @@ fn worker_loop(shared: Arc<PoolShared>, tid: usize) {
         if res.is_err() {
             shared.panic_flag.store(true, Ordering::Release);
         }
-        shared.done.0.fetch_add(1, Ordering::Release);
+        let prev = shared.done.0.fetch_add(1, Ordering::SeqCst);
+        if prev + 1 == shared.n_threads - 1 && shared.main_waiting.load(Ordering::SeqCst) {
+            let _guard = shared.join_lock.lock().unwrap_or_else(|e| e.into_inner());
+            shared.join_cv.notify_one();
+        }
     }
 }
 
@@ -393,5 +503,37 @@ mod tests {
             });
             assert_eq!(ping.load(Ordering::Relaxed), nt);
         }
+    }
+
+    #[test]
+    fn spin_pool_backoff_park_and_wakeup_under_stalls() {
+        let pool = HybridSpinPool::new(4);
+        let hits = AtomicUsize::new(0);
+
+        // 1. 模拟某个工作线程在高负载下被抢占延迟：主线程应走完 spin -> yield -> join_cv 休眠路径并被末个工作线程可靠唤醒。
+        pool.begin_burst();
+        for round in 0..8usize {
+            let slow_tid = 1 + (round % 3);
+            pool.run_all(|tid, _| {
+                if tid == slow_tid {
+                    thread::sleep(Duration::from_millis(3));
+                }
+                hits.fetch_add(1, Ordering::Relaxed);
+            });
+            // 2. 模拟突发窗内主线程在两层算子间被抢占或执行长串行段：工作线程应退入 park_cv 休眠，并在下一次 run_all 被可靠唤醒。
+            if round % 2 == 0 {
+                thread::sleep(Duration::from_millis(3));
+            }
+        }
+        pool.end_burst();
+        assert_eq!(hits.load(Ordering::Relaxed), 8 * 4);
+
+        // 3. 突发窗退避休眠后再走空闲尾窗休眠与无 begin_burst 唤醒，确保状态机无残留。
+        thread::sleep(Duration::from_millis(2));
+        let post = AtomicUsize::new(0);
+        pool.run_all(|_, _| {
+            post.fetch_add(1, Ordering::Relaxed);
+        });
+        assert_eq!(post.load(Ordering::Relaxed), 4);
     }
 }

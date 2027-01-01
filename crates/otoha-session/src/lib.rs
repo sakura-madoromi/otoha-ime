@@ -9,6 +9,7 @@ pub mod clock;
 pub mod context_store;
 pub mod en_turn;
 pub mod ffi;
+pub mod matrix_state;
 pub mod policy;
 pub mod punct;
 pub mod session_fsm;

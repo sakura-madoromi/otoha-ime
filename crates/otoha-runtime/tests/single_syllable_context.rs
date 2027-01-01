@@ -344,6 +344,8 @@ fn make_single_de_request(ctx: Option<&str>) -> ComposeRequest {
         context_before_cursor: ctx.map(ToOwned::to_owned),
         app: Some("editor".into()),
         trace_context: None,
+        want_matrix: false,
+        pinned_spans: Vec::new(),
     }
 }
 

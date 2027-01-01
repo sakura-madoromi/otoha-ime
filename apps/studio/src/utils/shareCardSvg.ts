@@ -166,8 +166,8 @@ function topSchemeLabel(report: StatsReport): string | null {
 function formatReadableModelName(rawId: string): string {
   const trimmed = rawId.trim();
   if (!trimmed || trimmed === "unknown") return "";
-  // 将 V2 正式模型代号 otoha-v2-flash-1217-w4dec-i8 / otoha-v2-pro-1215-w4i8 格式化为 Otoha V2 Flash 1217
-  const v2 = trimmed.match(/^otoha-v(\d+)-([a-z]+)-(\d{4})(?:-|$)/i);
+  // 将 V2 / V2.1 正式模型代号 otoha-v2.1-flash-1230-w4dec-i8 / otoha-v2-pro-1215-w4i8 格式化为 Otoha V2.1 Flash 1230
+  const v2 = trimmed.match(/^otoha-v(\d+(?:\.\d+)?)-([a-z]+)-(\d{4})(?:-|$)/i);
   if (v2) {
     const tier = v2[2].charAt(0).toUpperCase() + v2[2].slice(1).toLowerCase();
     return `Otoha V${v2[1]} ${tier} ${v2[3]}`;

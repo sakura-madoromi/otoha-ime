@@ -1,6 +1,7 @@
 <script setup lang="ts">
 /** 手感与隐私设置页主编排视图：聚合隐私与学习、日常手感、高级选项、OpenPGP 诊断采集与 Studio 托盘分区。 */
 import AppearanceSection from "../components/preferences/AppearanceSection.vue";
+import ChunkMatrixSection from "../components/preferences/ChunkMatrixSection.vue";
 import DecodingContextSection from "../components/preferences/DecodingContextSection.vue";
 import FluentUiSection, {
   type FluentUiPalette,
@@ -92,6 +93,13 @@ const emit = defineEmits<{
       />
 
       <AppearanceSection
+        :config="config"
+        :saving="saving"
+        :online="online"
+        @patch-config="(p) => emit('patch-config', p)"
+      />
+
+      <ChunkMatrixSection
         :config="config"
         :saving="saving"
         :online="online"

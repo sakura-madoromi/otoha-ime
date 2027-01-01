@@ -103,8 +103,142 @@ bool otoha_ui_render_bgra(OtohaUiRenderer *ui,
  *  返回 >= 0 为候选下标，-2 为上一页按钮，-3 为下一页按钮，-1 为未命中。 */
 int32_t otoha_ui_hit_test(const OtohaUiRenderer *ui, float logical_x, float logical_y);
 
-/** 更新鼠标悬停目标（取值同 hit_test）；仅当悬停项变化时返回 true 提示后端重绘 1 帧。 */
+typedef enum OtohaUiExitReason {
+  OTOHA_UI_EXIT_CANCEL = 0,
+  OTOHA_UI_EXIT_COMMIT = 1,
+} OtohaUiExitReason;
+
+/** 更新鼠标悬停目标（取值同 hit_test）；仅当悬停项变化时返回 true 提示后端重绘。 */
 bool otoha_ui_set_hover(OtohaUiRenderer *ui, int32_t hit_index);
+
+/** 更新鼠标悬停目标并传入单调毫秒时间戳，驱动 85ms 交叉淡入淡出过渡。 */
+bool otoha_ui_set_hover_at(OtohaUiRenderer *ui, int32_t hit_index, uint64_t now_ms);
+
+/** 设定下一次退场语义（OtohaUiExitReason，单次生效：Cancel 轻沉 / Commit 微上浮）。 */
+void otoha_ui_set_next_exit_reason(OtohaUiRenderer *ui, uint8_t reason);
+
+/** TODO(auto-punct-v1): 预留单行候选框句末幽灵标点 UTF-8 覆盖（NULL/0 清空）。 */
+void otoha_ui_set_ghost_punct(OtohaUiRenderer *ui,
+                              const char *utf8_ptr,
+                              size_t utf8_len);
+
+/* ===== 二维多粒度词组修订矩阵 C99 ABI（零拷贝借用切片） ===== */
+
+typedef enum OtohaUiMatrixZone {
+  OTOHA_UI_MATRIX_ZONE_HEADER_ROW0 = 0,
+  OTOHA_UI_MATRIX_ZONE_WORD_ROWS = 1,
+  OTOHA_UI_MATRIX_ZONE_CHAR_ROWS = 2,
+} OtohaUiMatrixZone;
+
+typedef enum OtohaUiMatrixHitKind {
+  OTOHA_UI_MATRIX_HIT_NONE = 0,
+  OTOHA_UI_MATRIX_HIT_HEADER_ROW0 = 1,
+  OTOHA_UI_MATRIX_HIT_WORD_CELL = 2,
+  OTOHA_UI_MATRIX_HIT_CHAR_CELL = 3,
+  OTOHA_UI_MATRIX_HIT_COL_SCROLL_UP = 4,
+  OTOHA_UI_MATRIX_HIT_COL_SCROLL_DOWN = 5,
+  OTOHA_UI_MATRIX_HIT_VIEWPORT_PREV = 6,
+  OTOHA_UI_MATRIX_HIT_VIEWPORT_NEXT = 7,
+} OtohaUiMatrixHitKind;
+
+typedef struct OtohaUiUtf8Slice {
+  const char *ptr;
+  size_t len;
+} OtohaUiUtf8Slice;
+
+/** 二维矩阵上半区的单个词块列簇（跨越 col_start..col_end 个音节列）。 */
+typedef struct OtohaUiMatrixChunk {
+  uint32_t col_start;
+  uint32_t col_end;
+  const char *current_text_ptr;
+  size_t current_text_len;
+  float min_margin;
+  uint8_t pinned;
+  uint8_t explicit_pin;
+  const OtohaUiUtf8Slice *alt_words;
+  size_t alt_word_count;
+} OtohaUiMatrixChunk;
+
+/** 二维矩阵下半区的单个音节窄列（支持每列独立纵向滚动）。 */
+typedef struct OtohaUiMatrixCharCol {
+  uint32_t col_idx;
+  const char *current_char_ptr;
+  size_t current_char_len;
+  float margin;
+  uint8_t pinned;
+  uint32_t scroll_offset;
+  const OtohaUiUtf8Slice *alt_chars;
+  size_t alt_char_count;
+} OtohaUiMatrixCharCol;
+
+/** 二维矩阵完整帧输入快照（仅 borrowed 指针，调用期间有效即可）。 */
+typedef struct OtohaUiMatrixState {
+  const char *preedit_ptr;
+  size_t preedit_len;
+  int32_t preedit_cursor;           /**< UTF-8 字节偏移；<0 不绘制光标 */
+  const char *aux_up_ptr;
+  size_t aux_up_len;
+  const char *ghost_punct_ptr;      /**< TODO(auto-punct-v1): 可选句末幽灵标点 UTF-8 */
+  size_t ghost_punct_len;
+  const OtohaUiMatrixChunk *chunks;
+  size_t chunk_count;
+  const OtohaUiMatrixCharCol *char_cols;
+  size_t char_col_count;
+  uint32_t word_row_count;          /**< WordRows 行数（0..=3） */
+  uint32_t visible_char_rows;       /**< 单字区可视行数（0 表示默认 4） */
+  uint8_t focus_zone;               /**< OtohaUiMatrixZone */
+  uint32_t focus_col_idx;           /**< 当前聚焦音节列 */
+  uint32_t focus_row_in_zone;       /**< 区域内行下标 */
+  float low_margin_threshold;       /**< 未锁低置信琥珀虚线阈值（<=0 表示默认 0.35） */
+  uint8_t visible;                  /**< 0=隐藏/退场（90ms ease-in） */
+} OtohaUiMatrixState;
+
+/** 二维鼠标命中结果。 */
+typedef struct OtohaUiMatrixHit {
+  uint8_t kind;                     /**< OtohaUiMatrixHitKind */
+  uint32_t chunk_idx;               /**< HeaderRow0 / WordCell 有效 */
+  uint32_t col_idx;                 /**< HeaderRow0 / WordCell / CharCell / ColScroll* 有效 */
+  uint32_t row_in_zone;             /**< WordCell / CharCell 有效（CharCell 为可视行 0..4） */
+} OtohaUiMatrixHit;
+
+/** 推送最新二维矩阵快照并推进动效状态机（自动切换至矩阵渲染模式）。 */
+void otoha_ui_update_matrix(OtohaUiRenderer *ui,
+                            const OtohaUiMatrixState *state,
+                            uint64_t now_ms);
+
+/** 测算二维矩阵当前时刻的窗口逻辑尺寸、物理缓冲尺寸及是否还需下一帧。 */
+OtohaUiFrameMetrics otoha_ui_measure_matrix(OtohaUiRenderer *ui, uint64_t now_ms);
+
+/** 光栅化当前二维矩阵帧并写入预乘 BGRA8888 缓冲。返回 true 表示动效仍在进行。 */
+bool otoha_ui_render_matrix_bgra(OtohaUiRenderer *ui,
+                                 uint64_t now_ms,
+                                 uint8_t *dst_bgra,
+                                 uint32_t width,
+                                 uint32_t height,
+                                 uint32_t stride_bytes);
+
+/** 便捷函数：更新矩阵快照并立即测算/光栅化至预乘 BGRA8888 缓冲。 */
+bool otoha_ui_render_matrix(OtohaUiRenderer *ui,
+                            const OtohaUiMatrixState *state,
+                            uint64_t now_ms,
+                            uint8_t *dst_bgra,
+                            uint32_t width,
+                            uint32_t height,
+                            uint32_t stride_bytes,
+                            OtohaUiFrameMetrics *out_metrics);
+
+/** 二维矩阵鼠标命中测试（传入相对于窗口左上角的逻辑像素坐标）。 */
+OtohaUiMatrixHit otoha_ui_matrix_hit_test(const OtohaUiRenderer *ui,
+                                          float logical_x,
+                                          float logical_y);
+
+/** 更新二维矩阵鼠标悬停目标；仅当悬停目标变化时返回 true 提示后端重绘。 */
+bool otoha_ui_matrix_set_hover(OtohaUiRenderer *ui, const OtohaUiMatrixHit *hit);
+
+/** 更新二维矩阵鼠标悬停目标并传入单调毫秒时间戳，驱动 85ms 交叉淡入淡出过渡。 */
+bool otoha_ui_matrix_set_hover_at(OtohaUiRenderer *ui,
+                                  const OtohaUiMatrixHit *hit,
+                                  uint64_t now_ms);
 
 #ifdef __cplusplus
 }

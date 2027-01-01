@@ -4,7 +4,7 @@
 
 use super::{
     LoadedPack, Manifest, PredictOutput,
-    backend::{SaePatchSet, Seq2SeqBackend},
+    backend::{ModelBackend, SaePatchSet, Seq2SeqBackend},
     context::ContextRuntime,
     engram::{
         add_slices_into, dual_modal_hashes_into, encoder_hashes_into, hashes_into,
@@ -14,7 +14,7 @@ use super::{
     scratch::{LmHead, Scratch},
 };
 use crate::{
-    engine::rules::OrpDecodeBiasPlan,
+    engine::{pinyin::V21PhoneticIndex, rules::OrpDecodeBiasPlan},
     learning::{BeamBiasPlan, LearningIndex},
     protocol::Hypothesis,
 };
@@ -35,16 +35,17 @@ pub(super) fn configured_beam_width() -> usize {
 
 
 pub struct Model {
-    pub(super) backend: Box<dyn Seq2SeqBackend>,
+    pub(super) backend: ModelBackend,
     pub(super) context_runtime: Option<ContextRuntime>,
+    pub(super) v21_phonetic: Option<Arc<V21PhoneticIndex>>,
     pub manifest: Manifest,
     pub(super) beam_width: usize,
     pub(super) beam_prune_gap: f32,
     pub(super) step0_fast_margin: f32,
-    pub(super) syllables: HashMap<String, i64>,
-    pub(super) token_ids: HashMap<String, usize>,
-    pub(super) legal_by_id: Vec<Vec<usize>>,
-    pub(super) lm_head: LmHead,
+    pub(super) syllables: Arc<HashMap<String, i64>>,
+    pub(super) token_ids: Arc<HashMap<String, usize>>,
+    pub(super) legal_by_id: Arc<Vec<Vec<usize>>>,
+    pub(super) lm_head: Arc<LmHead>,
     pub(super) simd_arch: Arch,
     pub(super) scratch: Scratch,
 }
@@ -53,6 +54,49 @@ impl Model {
     /// 加载 OMP v2.0 模型包并返回神经推理句柄（内部执行完整 OMP v2.0 与内嵌词库校验）。
     pub fn load(dir: &Path) -> Result<Self> {
         Ok(LoadedPack::load(dir)?.model)
+    }
+
+    /// 共享只读模型权重（`Arc` 零副本）并派生独立工作缓冲副本，供离线多线程并发推理消除多进程 L3 权重抖动。
+    pub fn fork_shared_worker(&self) -> Result<Self> {
+        let backend = self
+            .backend
+            .fork_shared()
+            .ok_or_else(|| anyhow::anyhow!("当前模型后端暂不支持共享权重派生工作副本"))?;
+        let context_runtime = match self.context_runtime.as_ref() {
+            Some(rt) => Some(
+                rt.fork_shared()
+                    .ok_or_else(|| anyhow::anyhow!("当前前文编码器后端暂不支持共享权重派生"))?,
+            ),
+            None => None,
+        };
+        let enc_engram_cols = self
+            .manifest
+            .encoder_engram
+            .as_ref()
+            .map(|ee| ee.bucket_sizes.len())
+            .unwrap_or(0);
+        let scratch = Scratch::new(
+            self.beam_width,
+            self.manifest.config.max_length,
+            self.manifest.config.hidden,
+            self.manifest.engram.bucket_sizes.len(),
+            enc_engram_cols,
+        );
+        Ok(Self {
+            backend,
+            context_runtime,
+            v21_phonetic: self.v21_phonetic.as_ref().map(Arc::clone),
+            manifest: self.manifest.clone(),
+            beam_width: self.beam_width,
+            beam_prune_gap: self.beam_prune_gap,
+            step0_fast_margin: self.step0_fast_margin,
+            syllables: Arc::clone(&self.syllables),
+            token_ids: Arc::clone(&self.token_ids),
+            legal_by_id: Arc::clone(&self.legal_by_id),
+            lm_head: Arc::clone(&self.lm_head),
+            simd_arch: self.simd_arch,
+            scratch,
+        })
     }
 
     /// 热挂载或清空稀疏 JumpReLU SAE 特征补丁，并立即清零所有前文与解码 KV 缓存以防跨补丁残留。
@@ -120,6 +164,17 @@ impl Model {
         if let Some(rt) = self.context_runtime.as_mut() {
             rt.clear_session(session_id);
         }
+        self.backend.clear_encoder_cache_session(session_id);
+    }
+
+    /// 返回当前 V2.1 DAG 编码器缓存的 `(hits, misses)` 累计统计（非 DAG 模型恒为 `(0, 0)`）。
+    pub fn dag_encoder_cache_stats(&self) -> (u64, u64) {
+        self.backend.dag_encoder_cache_stats()
+    }
+
+    /// 返回最近一次解码最优假说的逐字置信度差值切片（`top1_logit - top2_logit`）。
+    pub fn last_top_char_margins(&self) -> &[f32] {
+        &self.scratch.last_top_char_margins
     }
 
     /// 当前生效的神经推理后端名称（`"native"` 或 `"ort"`）。
@@ -161,7 +216,8 @@ impl Model {
                 && let Some(&tid) = self.token_ids.get(ch)
                 && tid >= 4
             {
-                let slot = &mut self.legal_by_id[sid as usize];
+                let legal = Arc::make_mut(&mut self.legal_by_id);
+                let slot = &mut legal[sid as usize];
                 if !slot.contains(&tid) {
                     slot.push(tid);
                 }
@@ -203,6 +259,10 @@ impl Model {
         orp_bias: Option<&OrpDecodeBiasPlan>,
         mut cancelled: impl FnMut() -> bool,
     ) -> Result<PredictOutput> {
+        if self.backend.is_v21_dag() {
+            let _ = (bias, orp_bias);
+            return self.predict_v21_chain(session_id, context_text, py, prefix, cancelled);
+        }
         let c = &self.manifest.config;
         let seq_len = py.len();
         ensure!(
@@ -323,7 +383,10 @@ impl Model {
                 self.0.end_inference_burst();
             }
         }
-        let backend_guard = BurstGuard::enter(&mut *self.backend);
+        let ModelBackend::Seq2SeqV2(ref mut seq_backend) = self.backend else {
+            anyhow::bail!("V2.1 DAG 模型不应进入 V2 链式推理路径");
+        };
+        let backend_guard = BurstGuard::enter(&mut **seq_backend);
 
         // 编码器前向：通过统一后端抽象执行，内部缓存对齐投影与编码端跨注意力 KV。
         let t_enc = profile::start_timer();
@@ -346,6 +409,11 @@ impl Model {
         // 扁平化束历史：每条束占 seq_len 槽位，解码循环内零堆分配。
         self.scratch.histories.resize(beam_width * seq_len, 0);
         self.scratch.next_histories.resize(beam_width * seq_len, 0);
+        self.scratch.char_margins.resize(beam_width * seq_len, 10.0);
+        self.scratch
+            .next_char_margins
+            .resize(beam_width * seq_len, 10.0);
+        self.scratch.last_top_char_margins.clear();
         let mut scores = Vec::with_capacity(beam_width);
         scores.push(0f32);
         let mut tokens = Vec::with_capacity(beam_width);
@@ -408,6 +476,7 @@ impl Model {
                     tokens.clear();
                     tokens.push(forced);
                     self.scratch.histories[step] = forced;
+                    self.scratch.char_margins[step] = 10.0;
                     return Ok(());
                 }
                 let exact_candidates = &self.legal_by_id[self.scratch.ids[step] as usize];
@@ -475,34 +544,57 @@ impl Model {
                         .unwrap_or(0.0)
                 };
 
+                let mut parent_step_margins: Vec<f32> = Vec::with_capacity(scores.len());
                 for (parent, &parent_score) in scores.iter().enumerate() {
                     let row_logits =
                         &self.scratch.cand_logits[parent * cand_count..(parent + 1) * cand_count];
                     let z = self.scratch.beam_max_logits[parent];
                     let base = parent_score - z;
+                    let mut top1 = f32::NEG_INFINITY;
+                    let mut top2 = f32::NEG_INFINITY;
                     if let Some(plan) = bias {
                         let parent_hist =
                             &self.scratch.histories[parent * seq_len..parent * seq_len + step];
                         let parent_pot = plan.potential(parent_hist);
                         for (&t, &v) in cands_slice.iter().zip(row_logits) {
-                            let delta = plan.potential_with_next(parent_hist, t) - parent_pot;
-                            self.scratch.next_cands.push((
-                                base + v + delta + orp_delta_for(t),
-                                parent,
-                                t,
-                            ));
+                            let adj = v + (plan.potential_with_next(parent_hist, t) - parent_pot)
+                                + orp_delta_for(t);
+                            if adj > top1 {
+                                top2 = top1;
+                                top1 = adj;
+                            } else if adj > top2 {
+                                top2 = adj;
+                            }
+                            self.scratch.next_cands.push((base + adj, parent, t));
                         }
                     } else if !orp_step_biases.is_empty() {
                         for (&t, &v) in cands_slice.iter().zip(row_logits) {
-                            self.scratch
-                                .next_cands
-                                .push((base + v + orp_delta_for(t), parent, t));
+                            let adj = v + orp_delta_for(t);
+                            if adj > top1 {
+                                top2 = top1;
+                                top1 = adj;
+                            } else if adj > top2 {
+                                top2 = adj;
+                            }
+                            self.scratch.next_cands.push((base + adj, parent, t));
                         }
                     } else {
                         for (&t, &v) in cands_slice.iter().zip(row_logits) {
+                            if v > top1 {
+                                top2 = top1;
+                                top1 = v;
+                            } else if v > top2 {
+                                top2 = v;
+                            }
                             self.scratch.next_cands.push((base + v, parent, t));
                         }
                     }
+                    let margin = if cand_count >= 2 && top2.is_finite() {
+                        (top1 - top2).max(0.0)
+                    } else {
+                        10.0
+                    };
+                    parent_step_margins.push(margin);
                 }
 
                 let cmp = |a: &(f32, usize, usize), b: &(f32, usize, usize)| {
@@ -555,10 +647,17 @@ impl Model {
                     if step > 0 {
                         self.scratch.next_histories[dst_off..dst_off + step]
                             .copy_from_slice(&self.scratch.histories[src_off..src_off + step]);
+                        self.scratch.next_char_margins[dst_off..dst_off + step]
+                            .copy_from_slice(&self.scratch.char_margins[src_off..src_off + step]);
                     }
                     self.scratch.next_histories[dst_off + step] = t;
+                    self.scratch.next_char_margins[dst_off + step] = parent_step_margins[p];
                 }
                 std::mem::swap(&mut self.scratch.histories, &mut self.scratch.next_histories);
+                std::mem::swap(
+                    &mut self.scratch.char_margins,
+                    &mut self.scratch.next_char_margins,
+                );
                 profile::record(ProfileBucket::BeamSelect, t_bs);
                 Ok(())
             };
@@ -613,6 +712,11 @@ impl Model {
         }
         drop(backend_guard);
 
+        if !scores.is_empty() {
+            self.scratch
+                .last_top_char_margins
+                .extend_from_slice(&self.scratch.char_margins[..seq_len]);
+        }
         let hypotheses = (0..scores.len())
             .map(|b| {
                 let h = &self.scratch.histories[b * seq_len..(b + 1) * seq_len];
@@ -768,7 +872,12 @@ impl Model {
             .as_ref()
             .map(|ee| ee.bucket_sizes.len())
             .unwrap_or(0);
-        self.backend.ensure_beam_capacity(clamped);
+        let cap = if self.backend.is_v21_dag() {
+            clamped * 2
+        } else {
+            clamped
+        };
+        self.backend.ensure_beam_capacity(cap);
         self.scratch = Scratch::new(
             clamped,
             c.max_length,

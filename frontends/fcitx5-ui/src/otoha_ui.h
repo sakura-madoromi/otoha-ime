@@ -72,6 +72,17 @@ class OtohaUI final : public fcitx::UserInterface {
   void handlePointerHit(int32_t hit);
   void handlePointerScroll(bool page_next);
 
+  /// 统一的单行 / 二维矩阵帧测算、光栅化与指针交互入口。
+  bool isMatrixMode() const { return matrix_mode_active_; }
+  OtohaUiFrameMetrics measureCurrent(uint64_t now_ms) const;
+  bool renderCurrentBgra(uint64_t now_ms, uint8_t* dst_bgra, uint32_t width, uint32_t height,
+                         uint32_t stride_bytes) const;
+  bool handlePointerMotion(float logical_x, float logical_y);
+  bool handlePointerLeave();
+  void handlePointerClick(float logical_x, float logical_y, bool shift_held);
+  void handlePointerWheel(float logical_x, float logical_y, bool scroll_down);
+  void onBackendHidden();
+
   /// 后端可用性变化时通知 Fcitx5 UserInterfaceManager 重新仲裁（可无缝切回 classicui）。
   void notifyAvailabilityChanged();
 
@@ -80,9 +91,14 @@ class OtohaUI final : public fcitx::UserInterface {
 
  private:
   bool reloadStudioPrefsIfChanged(bool force = false);
+  bool resolveMatrixBridge();
   bool pushSnapshotFromInputContext(fcitx::InputContext* ic, float scale_factor,
                                     uint32_t max_logical_w, bool& out_has_content);
   void hideAllBackends();
+
+  struct MatrixBridgeState;
+  std::unique_ptr<MatrixBridgeState> bridge_;
+  bool matrix_mode_active_ = false;
 
   fcitx::Instance* instance_ = nullptr;
   OtohaUiRenderer* renderer_ = nullptr;

@@ -19,6 +19,27 @@ use crate::{
 };
 use std::time::{Duration, Instant};
 
+/// 主路径单次整句神经解码预算：新击键会经 `is_cancelled()` 立即抢占，
+/// 故仅用于极端高负载下的硬保护，放宽至 500 ms 避免系统繁忙时过早截断并回退到残缺前缀。
+#[inline]
+pub(super) fn primary_decode_budget() -> Duration {
+    if cfg!(debug_assertions) {
+        Duration::from_millis(1000)
+    } else {
+        Duration::from_millis(500)
+    }
+}
+
+/// 轻量辅路径（单音节上下文 / 中英混输短段）解码预算。
+#[inline]
+pub(super) fn aux_decode_budget() -> Duration {
+    if cfg!(debug_assertions) {
+        Duration::from_millis(500)
+    } else {
+        Duration::from_millis(250)
+    }
+}
+
 pub(super) struct DecodePlan {
     pub active_paths: Vec<Vec<ParsedSyllable>>,
     pub prior_deltas: Vec<f32>,
@@ -153,7 +174,7 @@ fn decode_continuing_suffix(
                 ctx_hash,
                 first_all,
                 Some(confirmed_norm.as_ref()),
-                Duration::from_millis(120),
+                primary_decode_budget(),
                 no_cache,
                 model,
                 learning,
@@ -180,7 +201,7 @@ fn decode_continuing_suffix(
             ctx_hash,
             &active_paths[0],
             None,
-            Duration::from_millis(120),
+            primary_decode_budget(),
             no_cache,
             model,
             learning,
@@ -217,7 +238,7 @@ fn decode_full_multipath(
         ctx_hash,
         &plan.active_paths[0],
         None,
-        Duration::from_millis(120),
+        primary_decode_budget(),
         no_cache,
         model,
         learning,

@@ -9,7 +9,8 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     fs,
-    path::{Component, Path},
+    io::Read,
+    path::{Component, Path, PathBuf},
 };
 
 /// 当前运行时实现的 OMP v2.0 纯原生 SafeTensors 规范版本。
@@ -26,15 +27,26 @@ pub const RUNTIME_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const MAX_MANIFEST_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_RULES_BYTES: usize = 4 * 1024 * 1024;
 
-/// 当前运行时具备的标准模型能力标识清单（纯 Rust SIMD OMP v2.0，不含 ORT/ONNX）。
+/// 当前运行时支持的架构家族常量。
+pub const OMP_FAMILY_V2: &str = "otoha_seq2seq_v2";
+pub const OMP_FAMILY_V2_1_DAG: &str = "otoha_seq2seq_v2_1_dag";
+
+/// 自动断句加标点能力标识（预留 `auto_punct_v1`）。
+pub const CAP_AUTO_PUNCT_V1: &str = "auto_punct_v1";
+
+/// 当前运行时具备的标准模型能力标识清单（纯 Rust SIMD OMP v2.0 + V2.1 DAG，不含 ORT/ONNX）。
 pub const SUPPORTED_CAPABILITIES: &[&str] = &[
     "omp_v2_safetensors",
     "decoder_engram_hanzi",
     "decoder_engram_dual_modal",
     "encoder_engram",
     "context_v2",
+    "context_en2k",
+    "dag_v2_1",
     "olex_v1",
     "lexicon_rules_v1",
+    #[cfg(feature = "auto-punct")]
+    CAP_AUTO_PUNCT_V1,
 ];
 
 /// 标准 SemVer 2.0.0 解析与比较封装（委托纯 Rust 零网络 `semver` crate，严格按 §10 忽略 `+build` 元数据）。
@@ -179,6 +191,9 @@ pub struct ModelComponents {
     /// OMP v2.0 单文件 SafeTensors 权重包。
     #[serde(default)]
     pub weights: Option<WeightsComponentSpec>,
+    /// 可选自动断句标点头 SafeTensors 权重包（预留 `auto_punct_v1`）。
+    #[serde(default)]
+    pub punct_weights: Option<WeightsComponentSpec>,
 }
 
 fn default_true() -> bool {
@@ -243,6 +258,12 @@ pub struct RecommendedDecoding {
     pub multipath_primary_score_threshold: Option<f32>,
     #[serde(default)]
     pub extra_syllable_penalty: Option<f32>,
+    #[serde(default)]
+    pub typo_logit_penalty: Option<f32>,
+    #[serde(default)]
+    pub active_beam_cap: Option<usize>,
+    #[serde(default)]
+    pub default_typo_1edit: Option<bool>,
 }
 
 fn deserialize_null_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
@@ -277,7 +298,19 @@ fn default_swiglu() -> String {
     "swiglu".to_owned()
 }
 
-/// OMP v2.0 编码器显式拓扑声明（`arch.encoder`）。
+fn default_engram_max_deg() -> usize {
+    3
+}
+
+fn default_fuzzy_bitmap_bits() -> usize {
+    12
+}
+
+fn default_max_dag_nodes() -> usize {
+    96
+}
+
+/// OMP v2.0 / V2.1 编码器显式拓扑声明（`arch.encoder`）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EncoderArchSpec {
     pub layers: usize,
@@ -301,9 +334,17 @@ pub struct EncoderArchSpec {
     pub layer_mix: bool,
     #[serde(default = "default_neg_one")]
     pub engram_layer: i32,
+    #[serde(default)]
+    pub edge_typed_conv: bool,
+    #[serde(default)]
+    pub key_edge_bias: bool,
+    #[serde(default)]
+    pub x0_residual: bool,
+    #[serde(default = "default_engram_max_deg")]
+    pub engram_max_deg: usize,
 }
 
-/// OMP v2.0 解码器显式拓扑声明（`arch.decoder`）。
+/// OMP v2.0 / V2.1 解码器显式拓扑声明（`arch.decoder`）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DecoderArchSpec {
     pub layers: usize,
@@ -331,15 +372,48 @@ pub struct DecoderArchSpec {
     pub engram_max_ngram: usize,
     #[serde(default)]
     pub engram_heads: usize,
+    #[serde(default)]
+    pub route_mode: String,
+    #[serde(default)]
+    pub frontier_pool: bool,
+    #[serde(default)]
+    pub frontier_attn_pool: bool,
+    #[serde(default)]
+    pub cursor_rel_bias: bool,
+    #[serde(default)]
+    pub edge_logit_softcap: f32,
+    #[serde(default)]
+    pub swiglu_late_fusion: bool,
+    #[serde(default)]
+    pub late_fusion_ffn_dim: usize,
+    #[serde(default = "default_true")]
+    pub engram_skip_abbr: bool,
 }
 
-/// OMP v2.0 显式架构描述块（`manifest.arch`）。
+/// 可选自动断句标点头显式拓扑声明（`arch.punct_head`，预留 `auto_punct_v1`）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PunctHeadArchSpec {
+    pub family: String,
+    pub hidden: usize,
+    pub layers: usize,
+    pub heads: usize,
+    pub max_chars: usize,
+    pub labels: Vec<String>,
+}
+
+/// OMP v2.0 / V2.1 显式架构描述块（`manifest.arch`）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OmpV2Arch {
     pub family: String,
     pub hidden: usize,
     pub vocab_size: usize,
     pub syllable_vocab_size: usize,
+    #[serde(default)]
+    pub base_syllable_vocab_size: Option<usize>,
+    #[serde(default = "default_fuzzy_bitmap_bits")]
+    pub fuzzy_bitmap_bits: usize,
+    #[serde(default = "default_max_dag_nodes")]
+    pub max_dag_nodes: usize,
     pub max_length: usize,
     #[serde(default = "default_rope_base")]
     pub rope_base: f32,
@@ -349,6 +423,9 @@ pub struct OmpV2Arch {
     pub rms_eps: f32,
     pub encoder: EncoderArchSpec,
     pub decoder: DecoderArchSpec,
+    /// 可选自动断句标点头拓扑声明（`arch.punct_head`）。
+    #[serde(default)]
+    pub punct_head: Option<PunctHeadArchSpec>,
 }
 
 impl OmpV2Arch {
@@ -425,8 +502,14 @@ pub struct EngramSpec {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EncoderEngramSpec {
+    #[serde(default)]
+    pub mode: String,
     pub windows: Vec<Vec<isize>>,
     pub heads: usize,
+    #[serde(default)]
+    pub head_dim: usize,
+    #[serde(default)]
+    pub max_deg: usize,
     pub syllables: usize,
     pub bucket_sizes: Vec<i64>,
     pub offsets: Vec<i64>,
@@ -455,6 +538,9 @@ pub struct OmpManifest {
     #[serde(default)]
     pub max_runtime_version: Option<String>,
     pub required_capabilities: Vec<String>,
+    /// 可选能力标识（如 `auto_punct_v1`），不影响不具备该能力的旧运行时加载基础模型。
+    #[serde(default)]
+    pub optional_capabilities: Vec<String>,
     #[serde(default)]
     pub syllable_scheme: Option<String>,
     pub metadata: ModelMetadata,
@@ -492,6 +578,33 @@ impl OmpManifest {
     /// 判断是否为 OMP v2.0 纯原生 SafeTensors 模型包。
     pub fn is_omp_v2(&self) -> bool {
         self.spec_version == OMP_SPEC_VERSION_V2
+    }
+
+    /// 判断是否为 Otoha V2.1 Syllable-Lattice DAG 架构模型包。
+    pub fn is_v21_dag(&self) -> bool {
+        self.arch
+            .as_ref()
+            .is_some_and(|a| a.family == OMP_FAMILY_V2_1_DAG)
+    }
+
+    /// 判断当前模型包是否完整声明了自动断句加标点能力（`auto_punct_v1`）。
+    ///
+    /// 必须同时满足：
+    /// 1. `optional_capabilities` 或 `required_capabilities` 中声明了 `auto_punct_v1`；
+    /// 2. `components.punct_weights` 为 `Some(...)`；
+    /// 3. `arch.punct_head` 为 `Some(...)`。
+    pub fn supports_auto_punct(&self) -> bool {
+        if !cfg!(feature = "auto-punct") {
+            return false;
+        }
+        let has_cap = self
+            .optional_capabilities
+            .iter()
+            .chain(self.required_capabilities.iter())
+            .any(|c| c == CAP_AUTO_PUNCT_V1);
+        has_cap
+            && self.components.punct_weights.is_some()
+            && self.arch.as_ref().is_some_and(|a| a.punct_head.is_some())
     }
 }
 
@@ -696,10 +809,51 @@ fn validate_omp_v2_arch(manifest: &OmpManifest) -> Result<()> {
         .as_ref()
         .context("OMP v2.0 清单缺少必需的 arch 显式架构块")?;
     ensure!(
-        arch.family == "otoha_seq2seq_v2",
+        arch.family == OMP_FAMILY_V2 || arch.family == OMP_FAMILY_V2_1_DAG,
         "不支持的 OMP v2.0 架构家族：{}",
         arch.family
     );
+    let is_v21 = arch.family == OMP_FAMILY_V2_1_DAG;
+    let has_dag_cap = manifest.required_capabilities.iter().any(|c| c == "dag_v2_1");
+    if is_v21 {
+        ensure!(
+            has_dag_cap,
+            "V2.1 DAG 模型包必须在 required_capabilities 中声明 dag_v2_1"
+        );
+        let base_n = arch
+            .base_syllable_vocab_size
+            .context("V2.1 DAG 清单缺少 arch.base_syllable_vocab_size")?;
+        ensure!(
+            base_n >= 3 && base_n + 29 == arch.syllable_vocab_size,
+            "V2.1 DAG syllable_vocab_size ({}) 必须等于 base_syllable_vocab_size ({base_n}) + 29",
+            arch.syllable_vocab_size
+        );
+        ensure!(
+            arch.fuzzy_bitmap_bits == 12,
+            "V2.1 DAG fuzzy_bitmap_bits 当前仅支持 12（实际 {}）",
+            arch.fuzzy_bitmap_bits
+        );
+        ensure!(
+            (8..=256).contains(&arch.max_dag_nodes),
+            "V2.1 DAG max_dag_nodes 必须位于 8..=256（实际 {}）",
+            arch.max_dag_nodes
+        );
+        ensure!(
+            arch.decoder.route_mode == "late_fusion",
+            "V2.1 DAG 当前运行时仅支持 decoder.route_mode == \"late_fusion\"（实际 {:?}）",
+            arch.decoder.route_mode
+        );
+        ensure!(
+            arch.decoder.edge_logit_softcap.is_finite() && arch.decoder.edge_logit_softcap >= 0.0,
+            "V2.1 DAG decoder.edge_logit_softcap 必须为非负有限数"
+        );
+        ensure!(
+            (1..=8).contains(&arch.encoder.engram_max_deg),
+            "V2.1 DAG encoder.engram_max_deg 必须位于 1..=8"
+        );
+    } else if has_dag_cap {
+        bail!("声明了 dag_v2_1 能力时 arch.family 必须为 {OMP_FAMILY_V2_1_DAG}");
+    }
     ensure!(
         arch.vocab_size == manifest.tokens.len() && (16..=65536).contains(&arch.vocab_size),
         "arch.vocab_size 与 tokens 长度不匹配或越界"
@@ -797,7 +951,196 @@ fn validate_omp_v2_arch(manifest: &OmpManifest) -> Result<()> {
     if let Some(ref kind) = manifest.package_kind {
         ensure!(kind == "model", "OMP 清单 package_kind 必须为 model");
     }
+    if let Some(ref ph) = arch.punct_head {
+        ensure!(
+            matches!(
+                ph.family.as_str(),
+                "hanzi_biconv_attn_v1" | "decoder_hidden_bi_v1"
+            ),
+            "不支持的 arch.punct_head.family：{}",
+            ph.family
+        );
+        ensure!(
+            ph.hidden >= 16
+                && (1..=16).contains(&ph.layers)
+                && ph.heads > 0
+                && ph.hidden.is_multiple_of(ph.heads),
+            "arch.punct_head 维度、层数或头数非法"
+        );
+        ensure!(
+            (16..=1024).contains(&ph.max_chars)
+                && ph.labels.len() >= 2
+                && ph.labels.iter().all(|l| !l.is_empty()),
+            "arch.punct_head.max_chars 或 labels 非法"
+        );
+    }
     Ok(())
+}
+
+/// 校验可选权重组件（如 `components.punct_weights`）的相对路径安全性、防符号链接、体积与 SHA-256 完整性。
+pub fn verify_safetensors_component_file(
+    dir: &Path,
+    spec: &WeightsComponentSpec,
+    label: &str,
+) -> Result<PathBuf> {
+    let rel = validate_safe_rel_path(&spec.path)?;
+    ensure!(
+        spec.format == "safetensors",
+        "{label} format 必须为 safetensors（实际 {:?}）",
+        spec.format
+    );
+    ensure!(
+        is_valid_sha256_hex(&spec.sha256),
+        "{label} sha256 格式非法"
+    );
+    ensure!(
+        spec.size_bytes >= 16,
+        "{label} size_bytes 不能小于 16（实际 {}）",
+        spec.size_bytes
+    );
+
+    let mut cur = dir.to_path_buf();
+    let mut comps = rel.components().peekable();
+    let mut expected_meta: Option<fs::Metadata> = None;
+    while let Some(comp) = comps.next() {
+        cur.push(comp);
+        let md = fs::symlink_metadata(&cur)
+            .with_context(|| format!("缺少或无法访问 {label} 路径：{}", spec.path))?;
+        let ft = md.file_type();
+        ensure!(
+            !ft.is_symlink(),
+            "{label} 禁止包含符号链接路径：{}",
+            spec.path
+        );
+        if comps.peek().is_some() {
+            ensure!(ft.is_dir(), "{label} 父路径必须是普通目录：{}", spec.path);
+        } else {
+            ensure!(
+                ft.is_file(),
+                "{label} 必须是普通文件（禁止符号链接或目录）：{}",
+                spec.path
+            );
+            ensure!(
+                md.len() == spec.size_bytes,
+                "{label} 文件体积不匹配（期望 {} 字节，实际 {} 字节）",
+                spec.size_bytes,
+                md.len()
+            );
+            expected_meta = Some(md);
+        }
+    }
+
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // 在常见 Unix 目标上通过 O_NOFOLLOW 在 open(2) 层面原子拒绝末级符号链接
+        #[cfg(all(
+            target_os = "linux",
+            any(
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "riscv64",
+                target_arch = "s390x",
+                target_arch = "loongarch64",
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_arch = "sparc",
+                target_arch = "sparc64"
+            )
+        ))]
+        const O_NOFOLLOW_FLAG: i32 = 0x20000;
+        #[cfg(all(
+            target_os = "linux",
+            any(
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "powerpc",
+                target_arch = "powerpc64"
+            )
+        ))]
+        const O_NOFOLLOW_FLAG: i32 = 0x8000;
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd"
+        ))]
+        const O_NOFOLLOW_FLAG: i32 = 0x0100;
+        #[cfg(any(
+            all(
+                target_os = "linux",
+                any(
+                    target_arch = "x86_64",
+                    target_arch = "x86",
+                    target_arch = "riscv64",
+                    target_arch = "s390x",
+                    target_arch = "loongarch64",
+                    target_arch = "mips",
+                    target_arch = "mips64",
+                    target_arch = "sparc",
+                    target_arch = "sparc64",
+                    target_arch = "aarch64",
+                    target_arch = "arm",
+                    target_arch = "powerpc",
+                    target_arch = "powerpc64"
+                )
+            ),
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd"
+        ))]
+        opts.custom_flags(O_NOFOLLOW_FLAG);
+    }
+    let mut file = opts.open(&cur).with_context(|| format!("打开 {label} 失败"))?;
+    let fd_meta = file
+        .metadata()
+        .with_context(|| format!("读取 {label} 打开句柄元数据失败"))?;
+    ensure!(
+        fd_meta.file_type().is_file(),
+        "{label} 必须是普通文件：{}",
+        spec.path
+    );
+    ensure!(
+        fd_meta.len() == spec.size_bytes,
+        "{label} 打开句柄体积不匹配（期望 {} 字节，实际 {} 字节）",
+        spec.size_bytes,
+        fd_meta.len()
+    );
+    #[cfg(unix)]
+    if let Some(exp) = &expected_meta {
+        use std::os::unix::fs::MetadataExt;
+        ensure!(
+            fd_meta.dev() == exp.dev() && fd_meta.ino() == exp.ino(),
+            "{label} 文件在校验与打开之间发生变化（拒绝 TOCTOU 替换）：{}",
+            spec.path
+        );
+    }
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total = total.saturating_add(n as u64);
+    }
+    ensure!(
+        total == spec.size_bytes,
+        "{label} 读取体积不匹配（期望 {} 字节，实际 {total} 字节）",
+        spec.size_bytes
+    );
+    let actual_sha = format!("{:x}", hasher.finalize());
+    ensure!(
+        actual_sha == spec.sha256,
+        "{label} SHA-256 校验失败（期望 {}，实际 {actual_sha}）",
+        spec.sha256
+    );
+    Ok(cur)
 }
 
 /// 校验 `COMPLETE` 锚点并读取解析 `manifest.json`。
@@ -839,6 +1182,9 @@ pub fn read_and_verify_manifest(dir: &Path) -> Result<OmpManifest> {
         "OMP v2.0 清单必须在 required_capabilities 中声明 olex_v1"
     );
     validate_omp_v2_arch(&manifest)?;
+    if let Some(ref pw) = manifest.components.punct_weights {
+        verify_safetensors_component_file(dir, pw, "components.punct_weights")?;
+    }
     if let Some(ref arch) = manifest.arch {
         manifest.config = arch.to_model_config();
     }
@@ -858,6 +1204,7 @@ mod tests {
             min_runtime_version: min_rt.into(),
             max_runtime_version: max_rt.map(ToOwned::to_owned),
             required_capabilities: caps.into_iter().map(ToOwned::to_owned).collect(),
+            optional_capabilities: Vec::new(),
             syllable_scheme: Some("otoha_pinyin_v1".into()),
             metadata: ModelMetadata {
                 model_id: "otoha-test-v2-pack".into(),
@@ -878,6 +1225,7 @@ mod tests {
                     size_bytes: 64,
                     format: "safetensors".into(),
                 }),
+                punct_weights: None,
             },
             lexicon: Some(LexiconBundleSpec {
                 path: "lexicon.olex".into(),
@@ -1110,5 +1458,218 @@ mod tests {
         raw["arch"]["decoder"]["heads"] = serde_json::json!(2);
         let mismatch: OmpManifest = serde_json::from_value(raw).unwrap();
         assert!(validate_omp_v2_arch(&mismatch).is_err());
+    }
+
+    fn write_test_pack(dir: &Path, manifest: &serde_json::Value) {
+        let manifest_bytes = serde_json::to_vec_pretty(manifest).unwrap();
+        let manifest_sha = format!("{:x}", Sha256::digest(&manifest_bytes));
+        fs::write(dir.join("manifest.json"), &manifest_bytes).unwrap();
+        fs::write(
+            dir.join("COMPLETE"),
+            format!("spec=omp/2.0\nmanifest_sha256={manifest_sha}\n"),
+        )
+        .unwrap();
+    }
+
+    fn base_v2_manifest_json() -> serde_json::Value {
+        serde_json::json!({
+            "spec_version": "2.0",
+            "package_kind": "model",
+            "min_runtime_version": "0.5.0-rc.1",
+            "required_capabilities": ["omp_v2_safetensors", "olex_v1"],
+            "syllable_scheme": "otoha_pinyin_v1",
+            "metadata": {
+                "model_id": "otoha-v2-punct-test",
+                "display_name": "V2 Punct Test",
+                "license": "Apache-2.0"
+            },
+            "checkpoint_sha256": "0".repeat(64),
+            "components": {
+                "neural_license": "Apache-2.0",
+                "weights": {
+                    "path": "weights.safetensors",
+                    "sha256": "1".repeat(64),
+                    "size_bytes": 16,
+                    "format": "safetensors"
+                }
+            },
+            "lexicon": {
+                "path": "lexicon.olex",
+                "sha256": "4".repeat(64),
+                "size_bytes": 64,
+                "olex_version": 1,
+                "required_sections": [1, 2, 3, 4, 7],
+                "syllable_normalization": "otoha_pinyin_v1",
+                "license": "GPL-3.0-or-later"
+            },
+            "arch": {
+                "family": "otoha_seq2seq_v2",
+                "hidden": 64,
+                "vocab_size": 16,
+                "syllable_vocab_size": 4,
+                "max_length": 32,
+                "encoder": { "layers": 2, "heads": 4, "ffn_dim": 128 },
+                "decoder": { "layers": 2, "heads": 4, "ffn_dim": 128, "engram_layer": -1 }
+            },
+            "config": null,
+            "engram": null,
+            "tokens": vec!["<pad>"; 16],
+            "syllables": vec!["<pad>", "<eos>", "ni", "hao"],
+            "legal": { "2": [4], "3": [5] }
+        })
+    }
+
+    #[test]
+    fn legacy_manifest_without_auto_punct_fields_passes_and_reports_unsupported() {
+        let tmp = std::env::temp_dir().join(format!(
+            "otoha-manifest-legacy-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        let raw = base_v2_manifest_json();
+        write_test_pack(&tmp, &raw);
+
+        let m = read_and_verify_manifest(&tmp).unwrap();
+        assert!(!m.supports_auto_punct());
+        assert!(m.optional_capabilities.is_empty());
+        assert!(m.components.punct_weights.is_none());
+        assert!(m.arch.as_ref().unwrap().punct_head.is_none());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn manifest_with_valid_punct_weights_and_head_passes() {
+        let tmp = std::env::temp_dir().join(format!(
+            "otoha-manifest-punct-ok-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        let punct_bytes = b"ST_FAKE_PUNCT_WEIGHTS_0123456789";
+        let punct_sha = format!("{:x}", Sha256::digest(punct_bytes));
+        fs::write(tmp.join("punct.safetensors"), punct_bytes).unwrap();
+
+        let mut raw = base_v2_manifest_json();
+        raw["optional_capabilities"] = serde_json::json!([CAP_AUTO_PUNCT_V1]);
+        raw["components"]["punct_weights"] = serde_json::json!({
+            "path": "punct.safetensors",
+            "sha256": punct_sha,
+            "size_bytes": punct_bytes.len(),
+            "format": "safetensors"
+        });
+        raw["arch"]["punct_head"] = serde_json::json!({
+            "family": "hanzi_biconv_attn_v1",
+            "hidden": 128,
+            "layers": 2,
+            "heads": 4,
+            "max_chars": 128,
+            "labels": ["NONE", "，", "。", "？", "！"]
+        });
+        write_test_pack(&tmp, &raw);
+
+        let m = read_and_verify_manifest(&tmp).unwrap();
+        assert!(validate_manifest_gate(&m, "0.5.0-rc.1").compatible);
+        assert_eq!(m.supports_auto_punct(), cfg!(feature = "auto-punct"));
+        assert_eq!(
+            SUPPORTED_CAPABILITIES.contains(&CAP_AUTO_PUNCT_V1),
+            cfg!(feature = "auto-punct")
+        );
+        assert_eq!(m.optional_capabilities, vec![CAP_AUTO_PUNCT_V1]);
+
+        // required_capabilities 含 auto_punct_v1 时应严格跟随 feature 开关放行或拒绝
+        let mut req_punct = m.clone();
+        req_punct.required_capabilities.push(CAP_AUTO_PUNCT_V1.into());
+        assert_eq!(
+            validate_manifest_gate(&req_punct, "0.5.0-rc.1").compatible,
+            cfg!(feature = "auto-punct")
+        );
+
+        // 缺少 auto_punct_v1 能力声明时应返回 supports_auto_punct() == false
+        let mut no_cap = m.clone();
+        no_cap.optional_capabilities.clear();
+        assert!(!no_cap.supports_auto_punct());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn manifest_rejects_bad_punct_weights_path_symlink_and_sha_mismatch() {
+        let tmp = std::env::temp_dir().join(format!(
+            "otoha-manifest-punct-bad-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        let punct_bytes = b"ST_FAKE_PUNCT_WEIGHTS_0123456789";
+        let punct_sha = format!("{:x}", Sha256::digest(punct_bytes));
+        fs::write(tmp.join("punct.safetensors"), punct_bytes).unwrap();
+
+        // 1. 路径穿越
+        let mut bad_path = base_v2_manifest_json();
+        bad_path["optional_capabilities"] = serde_json::json!([CAP_AUTO_PUNCT_V1]);
+        bad_path["components"]["punct_weights"] = serde_json::json!({
+            "path": "../punct.safetensors",
+            "sha256": punct_sha,
+            "size_bytes": punct_bytes.len(),
+            "format": "safetensors"
+        });
+        write_test_pack(&tmp, &bad_path);
+        assert!(read_and_verify_manifest(&tmp).is_err());
+
+        // 2. SHA-256 不匹配
+        let mut bad_sha = base_v2_manifest_json();
+        bad_sha["optional_capabilities"] = serde_json::json!([CAP_AUTO_PUNCT_V1]);
+        bad_sha["components"]["punct_weights"] = serde_json::json!({
+            "path": "punct.safetensors",
+            "sha256": "a".repeat(64),
+            "size_bytes": punct_bytes.len(),
+            "format": "safetensors"
+        });
+        write_test_pack(&tmp, &bad_sha);
+        assert!(read_and_verify_manifest(&tmp).is_err());
+
+        // 3. 文件大小不匹配
+        let mut bad_size = base_v2_manifest_json();
+        bad_size["optional_capabilities"] = serde_json::json!([CAP_AUTO_PUNCT_V1]);
+        bad_size["components"]["punct_weights"] = serde_json::json!({
+            "path": "punct.safetensors",
+            "sha256": punct_sha,
+            "size_bytes": punct_bytes.len() + 1,
+            "format": "safetensors"
+        });
+        write_test_pack(&tmp, &bad_size);
+        assert!(read_and_verify_manifest(&tmp).is_err());
+
+        // 4. 符号链接拒绝（Unix）
+        #[cfg(unix)]
+        {
+            let link_path = tmp.join("punct_link.safetensors");
+            std::os::unix::fs::symlink(tmp.join("punct.safetensors"), &link_path).unwrap();
+            let mut bad_link = base_v2_manifest_json();
+            bad_link["optional_capabilities"] = serde_json::json!([CAP_AUTO_PUNCT_V1]);
+            bad_link["components"]["punct_weights"] = serde_json::json!({
+                "path": "punct_link.safetensors",
+                "sha256": punct_sha,
+                "size_bytes": punct_bytes.len(),
+                "format": "safetensors"
+            });
+            write_test_pack(&tmp, &bad_link);
+            assert!(read_and_verify_manifest(&tmp).is_err());
+
+            // 5. 父目录为符号链接同样拒绝
+            let real_sub = tmp.join("real_sub");
+            fs::create_dir_all(&real_sub).unwrap();
+            fs::write(real_sub.join("punct.safetensors"), punct_bytes).unwrap();
+            std::os::unix::fs::symlink(&real_sub, tmp.join("sym_sub")).unwrap();
+            let mut bad_dir_link = base_v2_manifest_json();
+            bad_dir_link["optional_capabilities"] = serde_json::json!([CAP_AUTO_PUNCT_V1]);
+            bad_dir_link["components"]["punct_weights"] = serde_json::json!({
+                "path": "sym_sub/punct.safetensors",
+                "sha256": punct_sha,
+                "size_bytes": punct_bytes.len(),
+                "format": "safetensors"
+            });
+            write_test_pack(&tmp, &bad_dir_link);
+            assert!(read_and_verify_manifest(&tmp).is_err());
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

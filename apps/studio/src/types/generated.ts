@@ -5,6 +5,8 @@ export const TRACE_CONSENT_MANIFEST_VERSION = 1;
 
 export type BracePunctMode = "corner" | "double_corner" | "halfwidth";
 
+export type ChunkRepredictMode = "lock_left_auto" | "explicit";
+
 export type ToolsConfig = { datetime: boolean, uuid: boolean, calculator: boolean, unicode: boolean, emoji: boolean, lunar: boolean, converter: boolean, random: boolean, symbols: boolean, };
 
 export type UpdaterConfig = { 
@@ -143,7 +145,15 @@ effective_second_sentence_margin: number, max_word_candidates: number, partial_c
 /**
  * 是否启用全拼简码与简全混拼词图还音（仅影响全拼方案）
  */
-abbr_pinyin_enabled: boolean, sentence_cycle_key: "tab" | "grave" | "off", sentence_cycle_diff_badge: boolean, sentence_cycle_hint_margin: number, sentence_cycle_hint_delay_ms: number, 
+abbr_pinyin_enabled: boolean, 
+/**
+ * V2.1 11-bit 模糊音掩码（bit 0..10 依次对应 z/zh, c/ch, s/sh, l/n, f/h, r/l, an/ang, en/eng, in/ing, ian/iang, uan/uang）
+ */
+fuzzy_pinyin_mask: number, 
+/**
+ * V2.1 全拼 1-edit 键盘邻键容错开关（仅全拼模型生效，双拼下自动屏蔽）
+ */
+typo_1edit_enabled: boolean, sentence_cycle_key: "tab" | "grave" | "off", sentence_cycle_diff_badge: boolean, sentence_cycle_hint_margin: number, sentence_cycle_hint_delay_ms: number, 
 /**
  * 是否启用繁体中文实时输出（基于内嵌 OpenCC s2t 映射表）
  */
@@ -183,7 +193,39 @@ double_pinyin_preedit_mode: "expanded" | "compact",
 /**
  * 是否为神经预测候选词绘制底线下划线标识（默认开启）
  */
-candidate_underline: boolean, tools_enabled: ToolsConfig, stats_enabled: boolean, 
+candidate_underline: boolean, 
+/**
+ * 是否启用音节对齐的二维多粒度词组修订矩阵（默认开启）
+ */
+chunk_grid_enabled: boolean, 
+/**
+ * 展开二维修订矩阵的触发快捷键：`ctrl_down` | `tab` | `down` | `shift_tab` | `off`
+ */
+chunk_grid_trigger_key: "ctrl_down" | "tab" | "down" | "shift_tab" | "off", 
+/**
+ * 二维修订矩阵内确认单元格后的重预测策略：`lock_left_auto` | `explicit`
+ */
+chunk_repredict_mode: ChunkRepredictMode, 
+/**
+ * 展开矩阵时视为低置信度提示/优先定位的逐字分差阈值（范围 `0.0..=5.0`，默认 `0.35`）
+ */
+chunk_low_margin_threshold: number, 
+/**
+ * 预留：是否启用自动断句加标点上屏（待加载含 `auto_punct_v1` 能力的模型后生效，默认关闭）
+ */
+auto_punct_enabled: boolean, 
+/**
+ * 预留：自动断句加标点上屏触发快捷键：`ctrl_enter` | `shift_space` | `off`
+ */
+auto_punct_commit_key: "ctrl_enter" | "shift_space" | "off", 
+/**
+ * 预留：是否在候选窗预览半透明幽灵标点（默认开启，仅在自动标点激活时生效）
+ */
+auto_punct_ghost_preview: boolean, 
+/**
+ * 派生只读标志：当前活跃模型包是否声明并携带 `auto_punct_v1` 标点权重（随模型切换刷新）
+ */
+model_supports_auto_punct: boolean, tools_enabled: ToolsConfig, stats_enabled: boolean, 
 /**
  * 是否启用本地用户输入习惯学习（仅保存于本机私有库，绝不联网；开启隐私模式时自动暂停读写）
  */
@@ -245,7 +287,7 @@ active_sae_patches: Record<string, string>,
  */
 updater: UpdaterConfig, };
 
-export type ConfigPatch = { enabled?: boolean, input_scheme?: string, beam_width?: number, beam_prune_gap?: number, beam_prune_gap_auto?: boolean, max_segmentation_paths?: number, second_sentence_margin?: number, second_sentence_margin_auto?: boolean, max_word_candidates?: number, partial_completion_enabled?: boolean, abbr_pinyin_enabled?: boolean, sentence_cycle_key?: "tab" | "grave" | "off", sentence_cycle_diff_badge?: boolean, sentence_cycle_hint_margin?: number, sentence_cycle_hint_delay_ms?: number, traditional_chinese?: boolean, punct_auto_commit?: boolean, punct_auto_commit_keys?: Array<string>, smart_number_punct?: boolean, comma_period_paging?: boolean, select_char_brackets?: boolean, brace_punct_mode?: BracePunctMode, candidate_page_size?: number, double_pinyin_preedit_mode?: "expanded" | "compact", candidate_underline?: boolean, tools_enabled?: ToolsConfig, stats_enabled?: boolean, learning_enabled?: boolean, context_disambiguation_enabled?: boolean, privacy_mode?: boolean, auto_app_mode_enabled?: boolean, app_mode_overrides?: Record<string, "zh" | "en">, excluded_apps?: Array<string>, stats_excluded_apps?: Array<string>, trace_capture?: TraceCaptureConfigPatch, enabled_lexicon_packs?: Array<string>, enabled_rule_packs?: Array<string>, rule_pack_settings?: Record<string, Record<string, unknown>>, updater?: UpdaterConfigPatch, };
+export type ConfigPatch = { enabled?: boolean, input_scheme?: string, beam_width?: number, beam_prune_gap?: number, beam_prune_gap_auto?: boolean, max_segmentation_paths?: number, second_sentence_margin?: number, second_sentence_margin_auto?: boolean, max_word_candidates?: number, partial_completion_enabled?: boolean, abbr_pinyin_enabled?: boolean, fuzzy_pinyin_mask?: number, typo_1edit_enabled?: boolean, sentence_cycle_key?: "tab" | "grave" | "off", sentence_cycle_diff_badge?: boolean, sentence_cycle_hint_margin?: number, sentence_cycle_hint_delay_ms?: number, traditional_chinese?: boolean, punct_auto_commit?: boolean, punct_auto_commit_keys?: Array<string>, smart_number_punct?: boolean, comma_period_paging?: boolean, select_char_brackets?: boolean, brace_punct_mode?: BracePunctMode, candidate_page_size?: number, double_pinyin_preedit_mode?: "expanded" | "compact", candidate_underline?: boolean, chunk_grid_enabled?: boolean, chunk_grid_trigger_key?: "ctrl_down" | "tab" | "down" | "shift_tab" | "off", chunk_repredict_mode?: ChunkRepredictMode, chunk_low_margin_threshold?: number, auto_punct_enabled?: boolean, auto_punct_commit_key?: "ctrl_enter" | "shift_space" | "off", auto_punct_ghost_preview?: boolean, tools_enabled?: ToolsConfig, stats_enabled?: boolean, learning_enabled?: boolean, context_disambiguation_enabled?: boolean, privacy_mode?: boolean, auto_app_mode_enabled?: boolean, app_mode_overrides?: Record<string, "zh" | "en">, excluded_apps?: Array<string>, stats_excluded_apps?: Array<string>, trace_capture?: TraceCaptureConfigPatch, enabled_lexicon_packs?: Array<string>, enabled_rule_packs?: Array<string>, rule_pack_settings?: Record<string, Record<string, unknown>>, updater?: UpdaterConfigPatch, };
 
 export type LearnedEntry = { pinyin_key: string, word: string, abbr_key: string, explicit_count: number, default_count: number, required_count: number, reject_count: number, consecutive_rejects: number, 
 /**

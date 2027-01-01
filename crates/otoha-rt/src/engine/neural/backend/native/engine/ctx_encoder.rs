@@ -47,12 +47,12 @@ pub(crate) struct NativeContextEncoder {
     rope_cos: Vec<f32>,
     rope_sin: Vec<f32>,
     rope_max_pos: usize,
-    extra_embedding: Vec<f32>,
-    in_proj: Option<QLinear>,
-    blocks: Vec<CtxBlock>,
+    extra_embedding: Arc<Vec<f32>>,
+    in_proj: Option<Arc<QLinear>>,
+    blocks: Arc<Vec<CtxBlock>>,
     final_norm: LayerNormParams,
-    enc_kv_projs: Vec<QLinear>,
-    dec_kv_projs: Vec<QLinear>,
+    enc_kv_projs: Arc<Vec<QLinear>>,
+    dec_kv_projs: Arc<Vec<QLinear>>,
     sae_patch: Option<Arc<SaePatchSet>>,
     // 复用的临时工作缓冲，避免增量编码时堆分配。
     x_buf: Vec<f32>,
@@ -226,12 +226,12 @@ impl NativeContextEncoder {
                 rope_cos,
                 rope_sin,
                 rope_max_pos,
-                extra_embedding,
-                in_proj,
-                blocks,
+                extra_embedding: Arc::new(extra_embedding),
+                in_proj: in_proj.map(Arc::new),
+                blocks: Arc::new(blocks),
                 final_norm,
-                enc_kv_projs,
-                dec_kv_projs,
+                enc_kv_projs: Arc::new(enc_kv_projs),
+                dec_kv_projs: Arc::new(dec_kv_projs),
                 sae_patch: None,
                 x_buf: Vec::with_capacity(max_len * ctx_hidden),
                 h_buf: Vec::with_capacity(max_len * ctx_hidden),
@@ -251,6 +251,44 @@ impl NativeContextEncoder {
 
     pub(crate) fn set_sae_patch(&mut self, patch: Option<Arc<SaePatchSet>>) {
         self.sae_patch = patch;
+    }
+
+    /// 共享全部只读权重并分配独立工作缓冲，供离线多线程并发推理零副本复用权重。
+    pub(crate) fn fork_shared(&self) -> Self {
+        Self {
+            ctx_layers: self.ctx_layers,
+            ctx_hidden: self.ctx_hidden,
+            ctx_heads: self.ctx_heads,
+            ctx_hd: self.ctx_hd,
+            base_hidden: self.base_hidden,
+            base_heads: self.base_heads,
+            base_hd: self.base_hd,
+            norm_eps: self.norm_eps,
+            base_vocab_size: self.base_vocab_size,
+            extra_vocab: self.extra_vocab,
+            rope_cos: self.rope_cos.clone(),
+            rope_sin: self.rope_sin.clone(),
+            rope_max_pos: self.rope_max_pos,
+            extra_embedding: Arc::clone(&self.extra_embedding),
+            in_proj: self.in_proj.as_ref().map(Arc::clone),
+            blocks: Arc::clone(&self.blocks),
+            final_norm: self.final_norm.clone(),
+            enc_kv_projs: Arc::clone(&self.enc_kv_projs),
+            dec_kv_projs: Arc::clone(&self.dec_kv_projs),
+            sae_patch: self.sae_patch.clone(),
+            x_buf: Vec::with_capacity(self.x_buf.capacity()),
+            h_buf: Vec::with_capacity(self.h_buf.capacity()),
+            qkv_gate_buf: Vec::with_capacity(self.qkv_gate_buf.capacity()),
+            q_heads_buf: Vec::with_capacity(self.q_heads_buf.capacity()),
+            attn_out_buf: Vec::with_capacity(self.attn_out_buf.capacity()),
+            ffn_gu_buf: Vec::with_capacity(self.ffn_gu_buf.capacity()),
+            ffn_act_buf: Vec::with_capacity(self.ffn_act_buf.capacity()),
+            kv_tmp_k: Vec::with_capacity(self.kv_tmp_k.capacity()),
+            kv_tmp_v: Vec::with_capacity(self.kv_tmp_v.capacity()),
+            scores_buf: vec![0.0f32; self.scores_buf.len()],
+            kv_proj_out: Vec::with_capacity(self.kv_proj_out.capacity()),
+            gemm: GemmScratch::new(),
+        }
     }
 
     pub(crate) fn clear_scratch_zeroize(&mut self) {

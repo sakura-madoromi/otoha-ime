@@ -8,6 +8,7 @@ __pycache__/
 target/
 frontends/common/build/
 frontends/fcitx5/build/
+frontends/fcitx5-ui/build/
 frontends/macos/build/
 frontends/windows-weasel/build/
 crates/otoha-runtime/target/

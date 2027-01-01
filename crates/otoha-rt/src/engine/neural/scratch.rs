@@ -21,6 +21,11 @@ pub(super) struct Scratch {
     /// 扁平化束历史缓冲区（按 `beam_idx * seq_len + pos` 索引），避免解码循环内每步堆分配。
     pub(super) histories: Vec<usize>,
     pub(super) next_histories: Vec<usize>,
+    /// 扁平化逐字置信度差值（`top1_logit - top2_logit`，仅 1 个合法字时取 `10.0`），按 `beam_idx * seq_len + pos` 索引。
+    pub(super) char_margins: Vec<f32>,
+    pub(super) next_char_margins: Vec<f32>,
+    /// 上一次解码最优假说的逐字置信度差值缓存（供二维矩阵使用，避免破坏 `PredictOutput` 结构签名）。
+    pub(super) last_top_char_margins: Vec<f32>,
 }
 
 impl Scratch {
@@ -42,6 +47,9 @@ impl Scratch {
             next_cands: Vec::with_capacity(beam_width * 128),
             histories: Vec::with_capacity(beam_width * max_length),
             next_histories: Vec::with_capacity(beam_width * max_length),
+            char_margins: Vec::with_capacity(beam_width * max_length),
+            next_char_margins: Vec::with_capacity(beam_width * max_length),
+            last_top_char_margins: Vec::with_capacity(max_length),
         }
     }
 }

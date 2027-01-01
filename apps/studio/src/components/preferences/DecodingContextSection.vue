@@ -28,6 +28,7 @@ const newExcludedApp = ref("");
 const newStatsExcludedApp = ref("");
 const hintMargin = ref(1.0);
 const hintDelayMs = ref(500);
+const chunkLowMargin = ref(0.35);
 
 const excludedAppPlaceholder = isWindowsPlatform
   ? "如 KeePassXC.exe、Bitwarden.exe、1Password.exe"
@@ -46,6 +47,7 @@ watch(
   (cfg) => {
     hintMargin.value = cfg.sentence_cycle_hint_margin;
     hintDelayMs.value = cfg.sentence_cycle_hint_delay_ms;
+    chunkLowMargin.value = cfg.chunk_low_margin_threshold;
   },
   { immediate: true, deep: true },
 );
@@ -217,6 +219,28 @@ function removeStatsExcludedApp(name: string) {
             @change="emit('patch-config', { sentence_cycle_hint_delay_ms: hintDelayMs })"
           />
           <span class="mono-num w-12 text-right text-xs font-semibold text-text">{{ hintDelayMs }} ms</span>
+        </div>
+      </div>
+
+      <div class="flex flex-wrap items-center justify-between gap-4 px-4 py-3">
+        <div>
+          <div class="text-[13px] font-semibold text-text">修订矩阵低置信提示阈值</div>
+          <div class="mt-0.5 text-xs text-text-muted">展开二维矩阵时，逐字 top1 - top2 分差低于此值将在第 0 行显示琥珀虚线低置信提示（初始焦点仍固定定位至分差最低的未锁定词块）</div>
+        </div>
+        <div class="flex w-52 items-center gap-3">
+          <input
+            v-model.number="chunkLowMargin"
+            type="range"
+            min="0"
+            max="5"
+            step="0.05"
+            :disabled="!online || saving || !config.chunk_grid_enabled"
+            class="otoha-range flex-1"
+            @change="emit('patch-config', { chunk_low_margin_threshold: chunkLowMargin })"
+          />
+          <span class="mono-num w-12 text-right text-xs font-semibold text-text">
+            {{ chunkLowMargin.toFixed(2) }}
+          </span>
         </div>
       </div>
 

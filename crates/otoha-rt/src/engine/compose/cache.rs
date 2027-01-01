@@ -21,6 +21,7 @@ pub(super) struct CompleteCacheEntry {
     pub(super) ctx_hash: u64,
     pub(super) paths: Vec<Vec<ParsedSyllable>>,
     pub(super) hypotheses: Vec<Hypothesis>,
+    pub(super) char_margins: Vec<Vec<f32>>,
 }
 
 /// 每个输入上下文的轻量组句会话状态（仅存内存，隐私态或失焦时立刻清零擦除）。
@@ -84,6 +85,30 @@ impl SessionComposeState {
         paths: Vec<Vec<ParsedSyllable>>,
         hypotheses: Vec<Hypothesis>,
     ) {
+        self.record_complete_with_margins(
+            seg_start,
+            seg_raw,
+            scheme,
+            confirmed,
+            ctx_hash,
+            paths,
+            hypotheses,
+            Vec::new(),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn record_complete_with_margins(
+        &mut self,
+        seg_start: usize,
+        seg_raw: &str,
+        scheme: &str,
+        confirmed: &str,
+        ctx_hash: u64,
+        paths: Vec<Vec<ParsedSyllable>>,
+        hypotheses: Vec<Hypothesis>,
+        char_margins: Vec<Vec<f32>>,
+    ) {
         if let Some(pos) = self.complete_history.iter().position(|e| {
             e.seg_start == seg_start
                 && e.seg_raw == seg_raw
@@ -107,6 +132,7 @@ impl SessionComposeState {
             ctx_hash,
             paths,
             hypotheses,
+            char_margins,
         });
     }
 
@@ -158,11 +184,37 @@ impl SessionComposeState {
 
 /// 跨会话推理 LRU 缓存键（包含习惯势能指纹、前文规范指纹、音节序列与可选前缀）。
 pub type PredictCacheKey = (u64, u64, Vec<String>, Option<String>);
+type DagCacheKey = (u64, u64, String, String);
 
 struct LruSlot {
     key: PredictCacheKey,
     value: Vec<Hypothesis>,
     last_used: u64,
+}
+
+/// V2.1 DAG 全局 LRU 缓存值（切分起止字节以相对 `seg_start = 0` 归一化存储）。
+#[derive(Clone)]
+pub(super) struct DagLruValue {
+    pub(super) hypotheses: Vec<Hypothesis>,
+    pub(super) rel_paths: Vec<Vec<ParsedSyllable>>,
+    pub(super) char_margins: Vec<Vec<f32>>,
+    pub(super) dag_tier: Option<&'static str>,
+    pub(super) dag_nodes: usize,
+}
+
+struct DagLruSlot {
+    key: DagCacheKey,
+    value: DagLruValue,
+    last_used: u64,
+}
+
+fn hash_dag_key(flags_fp: u64, ctx_hash: u64, scheme: &str, raw_lower: &str) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    flags_fp.hash(&mut h);
+    ctx_hash.hash(&mut h);
+    scheme.hash(&mut h);
+    raw_lower.hash(&mut h);
+    h.finish()
 }
 
 /// 计算缓存键 64 位摘要，支持查表阶段零堆分配直查。
@@ -187,6 +239,7 @@ pub struct ComposeLruCache {
     cap: usize,
     tick: u64,
     entries: HashMap<u64, LruSlot>,
+    dag_entries: HashMap<u64, DagLruSlot>,
 }
 
 impl ComposeLruCache {
@@ -195,6 +248,7 @@ impl ComposeLruCache {
             cap,
             tick: 0,
             entries: HashMap::with_capacity(cap),
+            dag_entries: HashMap::with_capacity(cap),
         }
     }
 
@@ -207,6 +261,19 @@ impl ComposeLruCache {
         }
         for h in &mut slot.value {
             h.text.zeroize();
+        }
+    }
+
+    fn zeroize_dag_slot(mut slot: DagLruSlot) {
+        slot.key.2.zeroize();
+        slot.key.3.zeroize();
+        for h in &mut slot.value.hypotheses {
+            h.text.zeroize();
+        }
+        for path in &mut slot.value.rel_paths {
+            for syl in path {
+                syl.pinyin.zeroize();
+            }
         }
     }
 
@@ -259,9 +326,69 @@ impl ComposeLruCache {
         );
     }
 
+    pub(super) fn get_dag(
+        &mut self,
+        flags_fp: u64,
+        ctx_hash: u64,
+        scheme: &str,
+        raw_lower: &str,
+    ) -> Option<DagLruValue> {
+        let key_hash = hash_dag_key(flags_fp, ctx_hash, scheme, raw_lower);
+        let slot = self.dag_entries.get_mut(&key_hash)?;
+        if slot.key.0 != flags_fp
+            || slot.key.1 != ctx_hash
+            || slot.key.2 != scheme
+            || slot.key.3 != raw_lower
+        {
+            return None;
+        }
+        self.tick = self.tick.wrapping_add(1);
+        slot.last_used = self.tick;
+        Some(slot.value.clone())
+    }
+
+    pub(super) fn insert_dag(
+        &mut self,
+        flags_fp: u64,
+        ctx_hash: u64,
+        scheme: &str,
+        raw_lower: &str,
+        value: DagLruValue,
+    ) {
+        if self.cap == 0 {
+            return;
+        }
+        let key_hash = hash_dag_key(flags_fp, ctx_hash, scheme, raw_lower);
+        if let Some(old) = self.dag_entries.remove(&key_hash) {
+            Self::zeroize_dag_slot(old);
+        }
+        while self.dag_entries.len() >= self.cap {
+            if let Some((&evict_k, _)) =
+                self.dag_entries.iter().min_by_key(|(_, s)| s.last_used)
+                && let Some(old) = self.dag_entries.remove(&evict_k)
+            {
+                Self::zeroize_dag_slot(old);
+            } else {
+                break;
+            }
+        }
+        self.tick = self.tick.wrapping_add(1);
+        self.dag_entries.insert(
+            key_hash,
+            DagLruSlot {
+                key: (flags_fp, ctx_hash, scheme.to_owned(), raw_lower.to_owned()),
+                value,
+                last_used: self.tick,
+            },
+        );
+    }
+
     pub fn clear_zeroize(&mut self) {
         for (_, slot) in self.entries.drain() {
             Self::zeroize_slot(slot);
+        }
+        for (_, slot) in self.dag_entries.drain() {
+            Self::zeroize_dag_slot(slot);
         }
     }
 }
@@ -304,6 +431,41 @@ mod tests {
             st.find_complete_longest_prefix(4, "kaifang", "full_pinyin", "固件", 77)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn dag_lru_roundtrip_eviction_and_zeroize() {
+        let mut lru = ComposeLruCache::new(2);
+        let mk = |txt: &str| DagLruValue {
+            hypotheses: vec![Hypothesis {
+                text: txt.into(),
+                score: -0.5,
+                path_index: 0,
+            }],
+            rel_paths: vec![vec![ParsedSyllable {
+                pinyin: "jin".into(),
+                lex_id: 1,
+                start: 0,
+                end: 2,
+            }]],
+            dag_tier: Some("double_pinyin"),
+            dag_nodes: 1,
+            char_margins: Vec::new(),
+        };
+        lru.insert_dag(1, 100, "flypy", "jb", mk("今"));
+        lru.insert_dag(1, 100, "flypy", "tm", mk("天"));
+        assert_eq!(lru.get_dag(1, 100, "flypy", "jb").unwrap().hypotheses[0].text, "今");
+        // flags_fp / ctx_hash / scheme 不同均不得串命中
+        assert!(lru.get_dag(2, 100, "flypy", "jb").is_none());
+        assert!(lru.get_dag(1, 101, "flypy", "jb").is_none());
+        assert!(lru.get_dag(1, 100, "zrm", "jb").is_none());
+        // 触发淘汰最久未用的 "tm"
+        lru.insert_dag(1, 100, "flypy", "qi", mk("气"));
+        assert!(lru.get_dag(1, 100, "flypy", "tm").is_none());
+        assert!(lru.get_dag(1, 100, "flypy", "jb").is_some());
+        assert!(lru.get_dag(1, 100, "flypy", "qi").is_some());
+        lru.clear_zeroize();
+        assert!(lru.get_dag(1, 100, "flypy", "jb").is_none());
     }
 }
 

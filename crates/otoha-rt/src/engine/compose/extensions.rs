@@ -195,6 +195,7 @@ pub fn overlay_olp_lexicon_candidates(
             canonical_text: None,
             learned_pinyin_key: None,
             learned_word: None,
+            punctuated_text: None,
         };
         if h.pin_top_hint {
             pinned.push(item);
@@ -248,6 +249,7 @@ pub fn apply_olp_emoji_overlay(
                     canonical_text: None,
                     learned_pinyin_key: None,
                     learned_word: None,
+                    punctuated_text: None,
                 });
                 if to_add.len() >= 2 {
                     break;
@@ -288,6 +290,7 @@ pub fn apply_olp_emoji_and_s2t(
                     canonical_text: None,
                     learned_pinyin_key: None,
                     learned_word: None,
+                    punctuated_text: None,
                 });
                 if to_add.len() >= 2 {
                     break;
@@ -407,6 +410,7 @@ pub fn apply_orp_candidates_hook(
                 canonical_text: None,
                 learned_pinyin_key: None,
                 learned_word: None,
+                punctuated_text: None,
             });
         }
     }

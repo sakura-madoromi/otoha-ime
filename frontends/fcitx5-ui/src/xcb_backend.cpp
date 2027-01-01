@@ -11,14 +11,19 @@
 #include <unistd.h>
 #include <xcb/xcb.h>
 #include <xcb/xcb_ewmh.h>
+#ifdef OTOHA_UI_ENABLE_XCB_RANDR
+#include <xcb/randr.h>
+#endif
 
 #include <algorithm>
 #include <cctype>
 #include <climits>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace otoha::fcitx5_ui {
@@ -67,25 +72,115 @@ float queryXftScaleFactor(xcb_connection_t* conn, xcb_screen_t* screen) {
       size_t eol = text.find('\n', pos);
       if (eol == std::string::npos) eol = text.size();
       std::string_view line(text.data() + pos, eol - pos);
-      constexpr std::string_view kKey = "Xft.dpi:";
+      while (!line.empty() && std::isspace(static_cast<unsigned char>(line.front()))) {
+        line.remove_prefix(1);
+      }
+      constexpr std::string_view kKey = "Xft.dpi";
       if (line.rfind(kKey, 0) == 0) {
         std::string_view val = line.substr(kKey.size());
         while (!val.empty() && std::isspace(static_cast<unsigned char>(val.front()))) {
           val.remove_prefix(1);
         }
-        std::string num_str(val);
-        char* end = nullptr;
-        const float dpi = std::strtof(num_str.c_str(), &end);
-        if (end != num_str.c_str() && dpi >= 72.0f && dpi <= 384.0f) {
-          scale = std::clamp(dpi / 96.0f, 0.75f, 4.0f);
+        if (!val.empty() && val.front() == ':') {
+          val.remove_prefix(1);
+          while (!val.empty() && std::isspace(static_cast<unsigned char>(val.front()))) {
+            val.remove_prefix(1);
+          }
+          std::string num_str(val);
+          char* end = nullptr;
+          const float dpi = std::strtof(num_str.c_str(), &end);
+          if (end != num_str.c_str() && std::isfinite(dpi) && dpi >= 72.0f && dpi <= 384.0f) {
+            scale = std::clamp(dpi / 96.0f, 0.75f, 4.0f);
+          }
+          break;
         }
-        break;
       }
       pos = eol + 1;
     }
   }
   std::free(reply);
   return scale;
+}
+
+/// 实时查询 X11 根窗口几何尺寸，避免 xcb_get_setup 缓存值在 XWayland/RandR 分辨率或缩放变更后过期。
+void queryRootGeometry(xcb_connection_t* conn, xcb_screen_t* screen, int32_t& out_w,
+                       int32_t& out_h) {
+  if (!screen) return;
+  out_w = static_cast<int32_t>(screen->width_in_pixels);
+  out_h = static_cast<int32_t>(screen->height_in_pixels);
+  if (!conn) return;
+  auto cookie = xcb_get_geometry(conn, screen->root);
+  if (auto* reply = xcb_get_geometry_reply(conn, cookie, nullptr)) {
+    if (reply->width > 0 && reply->height > 0) {
+      out_w = static_cast<int32_t>(reply->width);
+      out_h = static_cast<int32_t>(reply->height);
+    }
+    std::free(reply);
+  }
+}
+
+/// 查询当前 X11/XWayland 活跃显示器的刷新率（Hz，钳制 60..=165；无 RandR 扩展或失败时回退 60）。
+uint32_t queryRefreshRateHz(xcb_connection_t* conn, xcb_screen_t* screen) {
+#ifdef OTOHA_UI_ENABLE_XCB_RANDR
+  if (!conn || !screen) return 60u;
+  const xcb_query_extension_reply_t* ext = xcb_get_extension_data(conn, &xcb_randr_id);
+  if (!ext || !ext->present) return 60u;
+
+  auto res_cookie = xcb_randr_get_screen_resources_current(conn, screen->root);
+  auto* res = xcb_randr_get_screen_resources_current_reply(conn, res_cookie, nullptr);
+  if (!res) return 60u;
+
+  std::unordered_map<xcb_randr_mode_t, double> mode_hz;
+  const int mode_len = xcb_randr_get_screen_resources_current_modes_length(res);
+  const auto* modes = xcb_randr_get_screen_resources_current_modes(res);
+  if (modes && mode_len > 0) {
+    mode_hz.reserve(static_cast<size_t>(mode_len));
+    for (int i = 0; i < mode_len; ++i) {
+      const auto& m = modes[i];
+      double vtotal = static_cast<double>(m.vtotal);
+      if (m.mode_flags & XCB_RANDR_MODE_FLAG_DOUBLE_SCAN) vtotal *= 2.0;
+      if (m.mode_flags & XCB_RANDR_MODE_FLAG_INTERLACE) vtotal *= 0.5;
+      if (m.dot_clock > 0 && m.htotal > 0 && vtotal > 0.0) {
+        const double hz =
+            static_cast<double>(m.dot_clock) / (static_cast<double>(m.htotal) * vtotal);
+        if (std::isfinite(hz) && hz >= 30.0 && hz <= 480.0) {
+          mode_hz[m.id] = hz;
+        }
+      }
+    }
+  }
+
+  double best_hz = 0.0;
+  const int crtc_len = xcb_randr_get_screen_resources_current_crtcs_length(res);
+  const auto* crtcs = xcb_randr_get_screen_resources_current_crtcs(res);
+  if (crtcs && crtc_len > 0) {
+    std::vector<xcb_randr_get_crtc_info_cookie_t> cookies;
+    cookies.reserve(static_cast<size_t>(crtc_len));
+    for (int i = 0; i < crtc_len; ++i) {
+      cookies.push_back(xcb_randr_get_crtc_info(conn, crtcs[i], res->config_timestamp));
+    }
+    for (const auto& ck : cookies) {
+      if (auto* ci = xcb_randr_get_crtc_info_reply(conn, ck, nullptr)) {
+        if (ci->mode != XCB_NONE && ci->num_outputs > 0) {
+          if (auto it = mode_hz.find(ci->mode); it != mode_hz.end()) {
+            best_hz = std::max(best_hz, it->second);
+          }
+        }
+        std::free(ci);
+      }
+    }
+  }
+  std::free(res);
+
+  if (best_hz >= 55.0) {
+    return static_cast<uint32_t>(std::clamp<long>(std::lround(best_hz), 60L, 165L));
+  }
+  return 60u;
+#else
+  (void)conn;
+  (void)screen;
+  return 60u;
+#endif
 }
 
 }  // namespace
@@ -96,6 +191,11 @@ struct XcbDisplayState {
   xcb_connection_t* conn = nullptr;
   xcb_screen_t* screen = nullptr;
   float scale_factor = 1.0f;
+  int32_t root_w = 0;
+  int32_t root_h = 0;
+  uint32_t refresh_hz = 60u;
+  uint64_t frame_interval_us = 16667ULL;
+  uint64_t last_metrics_refresh_ms = 0;
   xcb_visualid_t visual = XCB_NONE;
   xcb_colormap_t colormap = XCB_NONE;
   xcb_window_t window = XCB_NONE;
@@ -103,6 +203,9 @@ struct XcbDisplayState {
   xcb_pixmap_t pixmap = XCB_NONE;
   uint32_t pix_w = 0;
   uint32_t pix_h = 0;
+  bool pixmap_fresh = true;
+  uint32_t prev_drawn_w = 0;
+  uint32_t prev_drawn_h = 0;
   bool mapped = false;
   int32_t last_win_x = INT_MIN;
   int32_t last_win_y = INT_MIN;
@@ -117,15 +220,46 @@ struct XcbDisplayState {
 
   bool isReady() const { return conn != nullptr && screen != nullptr && window != XCB_NONE; }
 
+  void refreshDisplayMetrics(bool force);
   void initWindow(fcitx::AddonInstance* xcb_addon);
   void ensurePixmap(uint32_t w, uint32_t h);
-  void blitPixmap();
+  void blitPixmap(uint32_t w, uint32_t h);
   void hide();
   void renderFrame(bool force_raise, bool freeze_pos);
   void scheduleFrame(bool freeze_pos);
   void destroy();
   ~XcbDisplayState() { destroy(); }
 };
+
+void XcbDisplayState::refreshDisplayMetrics(bool force) {
+  if (!conn || !screen) return;
+  const uint64_t now_ms = monotonicNowMs();
+  // 会话打字期间（mapped==true）零 X11 往返；每次新起候选会话按 1.5s 节流刷新 DPI、根窗口尺寸与刷新率，
+  // 解决 KDE/XWayland 登录竞态及动态调整屏幕缩放/刷新率后的适配问题。
+  if (!force && (mapped || (last_metrics_refresh_ms > 0 && now_ms - last_metrics_refresh_ms < 1500ULL))) {
+    return;
+  }
+  last_metrics_refresh_ms = now_ms;
+
+  const float next_scale = queryXftScaleFactor(conn, screen);
+  int32_t next_w = root_w;
+  int32_t next_h = root_h;
+  queryRootGeometry(conn, screen, next_w, next_h);
+  const uint32_t next_hz = queryRefreshRateHz(conn, screen);
+
+  const bool changed = std::fabs(next_scale - scale_factor) > 0.005f || next_w != root_w ||
+                       next_h != root_h || next_hz != refresh_hz;
+  scale_factor = next_scale;
+  root_w = next_w;
+  root_h = next_h;
+  refresh_hz = next_hz;
+  frame_interval_us = std::clamp<uint64_t>(1000000ULL / std::max(refresh_hz, 60u), 6000ULL, 16667ULL);
+  if (!force && changed) {
+    FCITX_INFO() << "otohaui: XCB display '" << name << "' metrics updated xft_scale="
+                 << scale_factor << " root=" << root_w << "x" << root_h
+                 << " refresh=" << refresh_hz << "Hz";
+  }
+}
 
 void XcbDisplayState::initWindow(fcitx::AddonInstance* xcb_addon) {
   visual = findArgb32Visual(screen);
@@ -199,27 +333,25 @@ void XcbDisplayState::initWindow(fcitx::AddonInstance* xcb_addon) {
             auto* bp = reinterpret_cast<xcb_button_press_event_t*>(ev);
             if (bp->event != window) return false;
             const float inv_s = 1.0f / std::max(scale_factor, 0.75f);
-            if (bp->detail == 1 && parent && parent->renderer()) {
-              const int32_t hit = otoha_ui_hit_test(parent->renderer(),
-                                                    static_cast<float>(bp->event_x) * inv_s,
-                                                    static_cast<float>(bp->event_y) * inv_s);
-              if (hit != -1) parent->handlePointerHit(hit);
+            const float lx = static_cast<float>(bp->event_x) * inv_s;
+            const float ly = static_cast<float>(bp->event_y) * inv_s;
+            if (bp->detail == 1 && parent) {
+              const bool shift_held = (bp->state & XCB_MOD_MASK_SHIFT) != 0;
+              parent->handlePointerClick(lx, ly, shift_held);
             } else if (bp->detail == 4 && parent) {
-              parent->handlePointerScroll(false);
+              parent->handlePointerWheel(lx, ly, false);
             } else if (bp->detail == 5 && parent) {
-              parent->handlePointerScroll(true);
+              parent->handlePointerWheel(lx, ly, true);
             }
             return true;
           }
           if (type == XCB_MOTION_NOTIFY) {
             auto* mp = reinterpret_cast<xcb_motion_notify_event_t*>(ev);
             if (mp->event != window) return false;
-            if (parent && parent->renderer()) {
+            if (parent) {
               const float inv_s = 1.0f / std::max(scale_factor, 0.75f);
-              const int32_t hit = otoha_ui_hit_test(parent->renderer(),
-                                                    static_cast<float>(mp->event_x) * inv_s,
-                                                    static_cast<float>(mp->event_y) * inv_s);
-              if (otoha_ui_set_hover(parent->renderer(), hit)) {
+              if (parent->handlePointerMotion(static_cast<float>(mp->event_x) * inv_s,
+                                              static_cast<float>(mp->event_y) * inv_s)) {
                 renderFrame(false, false);
               }
             }
@@ -228,7 +360,7 @@ void XcbDisplayState::initWindow(fcitx::AddonInstance* xcb_addon) {
           if (type == XCB_LEAVE_NOTIFY) {
             auto* lp = reinterpret_cast<xcb_leave_notify_event_t*>(ev);
             if (lp->event != window) return false;
-            if (parent && parent->renderer() && otoha_ui_set_hover(parent->renderer(), -1)) {
+            if (parent && parent->handlePointerLeave()) {
               renderFrame(false, false);
             }
             return true;
@@ -237,7 +369,7 @@ void XcbDisplayState::initWindow(fcitx::AddonInstance* xcb_addon) {
             auto* ex = reinterpret_cast<xcb_expose_event_t*>(ev);
             if (ex->window == window) {
               if (pixmap != XCB_NONE && pix_w > 0 && pix_h > 0) {
-                blitPixmap();
+                blitPixmap(pix_w, pix_h);
                 xcb_flush(conn);
               } else {
                 renderFrame(false, false);
@@ -261,18 +393,24 @@ void XcbDisplayState::ensurePixmap(uint32_t w, uint32_t h) {
   xcb_create_pixmap(conn, 32, pixmap, window, static_cast<uint16_t>(w), static_cast<uint16_t>(h));
   pix_w = w;
   pix_h = h;
+  pixmap_fresh = true;
+  prev_drawn_w = 0;
+  prev_drawn_h = 0;
 }
 
-void XcbDisplayState::blitPixmap() {
+void XcbDisplayState::blitPixmap(uint32_t w, uint32_t h) {
   if (pixmap == XCB_NONE || pix_w == 0 || pix_h == 0) return;
-  xcb_copy_area(conn, pixmap, window, gc, 0, 0, 0, 0, static_cast<uint16_t>(pix_w),
-                static_cast<uint16_t>(pix_h));
+  const uint32_t copy_w = std::min(w, pix_w);
+  const uint32_t copy_h = std::min(h, pix_h);
+  if (copy_w == 0 || copy_h == 0) return;
+  xcb_copy_area(conn, pixmap, window, gc, 0, 0, 0, 0, static_cast<uint16_t>(copy_w),
+                static_cast<uint16_t>(copy_h));
 }
 
 void XcbDisplayState::hide() {
   frame_timer.reset();
-  if (parent && parent->renderer()) {
-    otoha_ui_set_hover(parent->renderer(), -1);
+  if (parent) {
+    parent->onBackendHidden();
   }
   if (mapped && conn && window != XCB_NONE) {
     xcb_unmap_window(conn, window);
@@ -281,14 +419,19 @@ void XcbDisplayState::hide() {
   mapped = false;
   win_w = 0;
   win_h = 0;
+  prev_drawn_w = 0;
+  prev_drawn_h = 0;
+  pixmap_fresh = true;
   last_win_x = INT_MIN;
   last_win_y = INT_MIN;
 }
 
 void XcbDisplayState::scheduleFrame(bool freeze_pos) {
   if (!parent || !parent->instance() || frame_timer) return;
+  const uint64_t interval_us = std::clamp<uint64_t>(frame_interval_us, 6000ULL, 16667ULL);
+  const uint64_t accuracy_us = std::min<uint64_t>(1000ULL, interval_us / 6ULL);
   frame_timer = parent->instance()->eventLoop().addTimeEvent(
-      CLOCK_MONOTONIC, fcitx::now(CLOCK_MONOTONIC) + 16000ULL, 2000ULL,
+      CLOCK_MONOTONIC, fcitx::now(CLOCK_MONOTONIC) + interval_us, accuracy_us,
       [this, freeze_pos](fcitx::EventSourceTime*, uint64_t) {
         frame_timer.reset();
         if (mapped) renderFrame(false, freeze_pos);
@@ -299,7 +442,7 @@ void XcbDisplayState::scheduleFrame(bool freeze_pos) {
 void XcbDisplayState::renderFrame(bool force_raise, bool freeze_pos) {
   if (!isReady() || !parent || !parent->renderer()) return;
   const uint64_t now_ms = monotonicNowMs();
-  const OtohaUiFrameMetrics m = otoha_ui_measure(parent->renderer(), now_ms);
+  const OtohaUiFrameMetrics m = parent->measureCurrent(now_ms);
   if (m.visible == 0 || m.buffer_w == 0 || m.buffer_h == 0) {
     hide();
     return;
@@ -307,20 +450,25 @@ void XcbDisplayState::renderFrame(bool force_raise, bool freeze_pos) {
 
   const uint32_t w = m.buffer_w;
   const uint32_t h = m.buffer_h;
-  const int32_t scr_w = static_cast<int32_t>(screen->width_in_pixels);
-  const int32_t scr_h = static_cast<int32_t>(screen->height_in_pixels);
+  const float eff_scale = std::clamp(scale_factor, 0.75f, 4.0f);
+  const int32_t scr_w = root_w > 0 ? root_w : static_cast<int32_t>(screen->width_in_pixels);
+  const int32_t scr_h = root_h > 0 ? root_h : static_cast<int32_t>(screen->height_in_pixels);
+  const int32_t anchor_x = static_cast<int32_t>(std::lround(m.anchor_offset_x * eff_scale));
+  const int32_t anchor_y = static_cast<int32_t>(std::lround(m.anchor_offset_y * eff_scale));
+  const int32_t gap = static_cast<int32_t>(std::lround(4.0f * eff_scale));
+  const int32_t min_cursor_h = static_cast<int32_t>(std::lround(16.0f * eff_scale));
 
   int32_t x = last_win_x;
   int32_t y = last_win_y;
   if (!freeze_pos || !mapped || x == INT_MIN || y == INT_MIN) {
-    x = last_cursor_x - m.anchor_offset_x;
-    y = last_cursor_y + std::max(last_cursor_h, 16) + 4 - m.anchor_offset_y;
+    x = last_cursor_x - anchor_x;
+    y = last_cursor_y + std::max(last_cursor_h, min_cursor_h) + gap - anchor_y;
     if (x + static_cast<int32_t>(w) > scr_w) {
       x = std::max(0, scr_w - static_cast<int32_t>(w));
     }
     if (x < 0) x = 0;
     if (y + static_cast<int32_t>(h) > scr_h) {
-      y = std::max(0, last_cursor_y - static_cast<int32_t>(h) + m.anchor_offset_y - 4);
+      y = std::max(0, last_cursor_y - static_cast<int32_t>(h) + anchor_y - gap);
     }
   }
 
@@ -332,34 +480,44 @@ void XcbDisplayState::renderFrame(bool force_raise, bool freeze_pos) {
   };
   const uint32_t max_avail_w = static_cast<uint32_t>(std::max(1, scr_w - x));
   const uint32_t max_avail_h = static_cast<uint32_t>(std::max(1, scr_h - y));
-  uint32_t alloc_w = std::max(w, std::min(roundBucket(w, 512u, 128u), max_avail_w));
-  uint32_t alloc_h = std::max(h, std::min(roundBucket(h, 96u, 64u), max_avail_h));
+  const uint32_t min_bw = static_cast<uint32_t>(std::ceil(512.0f * eff_scale));
+  const uint32_t min_bh = static_cast<uint32_t>(std::ceil(96.0f * eff_scale));
+  uint32_t alloc_w = std::max(w, std::min(roundBucket(w, min_bw, 128u), max_avail_w));
+  uint32_t alloc_h = std::max(h, std::min(roundBucket(h, min_bh, 64u), max_avail_h));
   if (mapped) {
     alloc_w = std::max(alloc_w, win_w);
     alloc_h = std::max(alloc_h, win_h);
   }
 
-  // 先清零整张离屏缓冲，再以 alloc_stride 渲染有效候选框区域，右侧/底侧保持全透明
-  const uint32_t alloc_stride = alloc_w * 4u;
-  pixel_buf.resize(static_cast<size_t>(alloc_stride) * alloc_h);
+  ensurePixmap(alloc_w, alloc_h);
+  // 首次或高水位扩容后整图清零上传保证空白区全透明；稳态动画帧仅清零并上传 max(curr, prev) 脏区，
+  // 在杜绝收缩残影的同时大幅降低高分屏 XWayland 像素传输开销。
+  const bool full_clear = pixmap_fresh || !mapped;
+  const uint32_t dirty_w = full_clear ? alloc_w : std::min(alloc_w, std::max(w, prev_drawn_w));
+  const uint32_t dirty_h = full_clear ? alloc_h : std::min(alloc_h, std::max(h, prev_drawn_h));
+  const uint32_t dirty_stride = dirty_w * 4u;
+  pixel_buf.resize(static_cast<size_t>(dirty_stride) * dirty_h);
   std::memset(pixel_buf.data(), 0, pixel_buf.size());
   const bool needs_more =
-      otoha_ui_render_bgra(parent->renderer(), now_ms, pixel_buf.data(), w, h, alloc_stride);
+      parent->renderCurrentBgra(now_ms, pixel_buf.data(), w, h, dirty_stride);
 
-  ensurePixmap(alloc_w, alloc_h);
-  const uint32_t max_rows = std::max(1u, 65536u / std::max(alloc_stride, 1u));
-  for (uint32_t row = 0; row < alloc_h; row += max_rows) {
-    const uint32_t chunk_h = std::min(max_rows, alloc_h - row);
-    xcb_put_image(conn, XCB_IMAGE_FORMAT_Z_PIXMAP, pixmap, gc, static_cast<uint16_t>(alloc_w),
+  const uint32_t max_rows = std::max(1u, 65536u / std::max(dirty_stride, 1u));
+  for (uint32_t row = 0; row < dirty_h; row += max_rows) {
+    const uint32_t chunk_h = std::min(max_rows, dirty_h - row);
+    xcb_put_image(conn, XCB_IMAGE_FORMAT_Z_PIXMAP, pixmap, gc, static_cast<uint16_t>(dirty_w),
                   static_cast<uint16_t>(chunk_h), 0, static_cast<int16_t>(row), 0, 32,
-                  chunk_h * alloc_stride,
-                  pixel_buf.data() + static_cast<size_t>(row) * alloc_stride);
+                  chunk_h * dirty_stride,
+                  pixel_buf.data() + static_cast<size_t>(row) * dirty_stride);
   }
+  pixmap_fresh = false;
+  prev_drawn_w = w;
+  prev_drawn_h = h;
 
   // 仅在首次映射、坐标变化、高水位扩容或显式置顶时发 configure_window
   uint16_t cfg_mask = 0;
   uint32_t cfg_vals[5];
   size_t cfg_n = 0;
+  const bool was_mapped = mapped;
   if (!mapped || x != last_win_x || y != last_win_y) {
     cfg_mask |= XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y;
     cfg_vals[cfg_n++] = static_cast<uint32_t>(x);
@@ -387,7 +545,7 @@ void XcbDisplayState::renderFrame(bool force_raise, bool freeze_pos) {
     mapped = true;
   }
 
-  blitPixmap();
+  blitPixmap(was_mapped ? dirty_w : alloc_w, was_mapped ? dirty_h : alloc_h);
   xcb_flush(conn);
 
   if (needs_more) {
@@ -420,6 +578,9 @@ void XcbDisplayState::destroy() {
     xcb_flush(conn);
   }
   mapped = false;
+  pixmap_fresh = true;
+  prev_drawn_w = 0;
+  prev_drawn_h = 0;
   last_win_x = INT_MIN;
   last_win_y = INT_MIN;
   win_w = 0;
@@ -453,13 +614,15 @@ void XcbBackend::onDisplayAdded(const std::string& name, xcb_connection_t* conn,
   st->name = name;
   st->conn = conn;
   st->screen = scr;
-  st->scale_factor = queryXftScaleFactor(conn, scr);
+  st->refreshDisplayMetrics(/*force=*/true);
   auto* xcb_addon = parent_->instance()->addonManager().addon("xcb", false);
   st->initWindow(xcb_addon);
   const bool ok = st->isReady();
   FCITX_INFO() << "otohaui: XCB display '" << name
                << "' argb32=" << (ok ? "available" : "unavailable")
-               << " xft_scale=" << st->scale_factor;
+               << " xft_scale=" << st->scale_factor
+               << " root=" << st->root_w << "x" << st->root_h
+               << " refresh=" << st->refresh_hz << "Hz";
   if (ok) {
     displays_[name] = std::move(st);
     if (parent_) parent_->notifyAvailabilityChanged();
@@ -491,6 +654,7 @@ bool XcbBackend::supportsDisplay(const std::string& display) const {
 
 float XcbBackend::scaleFactorForDisplay(const std::string& display) const {
   if (auto* st = resolveDisplay(display)) {
+    st->refreshDisplayMetrics(/*force=*/false);
     return st->scale_factor;
   }
   return 1.0f;
@@ -498,8 +662,10 @@ float XcbBackend::scaleFactorForDisplay(const std::string& display) const {
 
 uint32_t XcbBackend::maxLogicalWidthForDisplay(const std::string& display) const {
   if (auto* st = resolveDisplay(display); st && st->screen) {
+    st->refreshDisplayMetrics(/*force=*/false);
+    const int32_t scr_w = st->root_w > 0 ? st->root_w : static_cast<int32_t>(st->screen->width_in_pixels);
     const float logical_scr =
-        static_cast<float>(st->screen->width_in_pixels) / std::max(st->scale_factor, 0.75f);
+        static_cast<float>(scr_w) / std::max(st->scale_factor, 0.75f);
     return static_cast<uint32_t>(std::clamp(logical_scr * 0.80f, 480.0f, 1200.0f));
   }
   return 920u;

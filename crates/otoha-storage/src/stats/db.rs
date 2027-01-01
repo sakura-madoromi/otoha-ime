@@ -123,6 +123,8 @@ fn ensure_v2_columns(conn: &Connection) -> Result<()> {
         ("len_b5", "INTEGER NOT NULL DEFAULT 0"),
         ("beam_steps_total", "INTEGER NOT NULL DEFAULT 0"),
         ("beam_steps_pruned", "INTEGER NOT NULL DEFAULT 0"),
+        ("chunk_grid_commits_total", "INTEGER NOT NULL DEFAULT 0"),
+        ("auto_punct_commits_total", "INTEGER NOT NULL DEFAULT 0"),
     ];
     for (col, spec) in additions {
         if !existing.contains(col) {

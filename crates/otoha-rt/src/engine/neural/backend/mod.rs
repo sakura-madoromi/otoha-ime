@@ -9,7 +9,10 @@ pub use self::native::sae_patch::{
     SaePatchMetadata, SaePatchSet, SiteJumpReluPatch,
 };
 
-use crate::{engine::neural::scratch::LmHead, package::manifest::OmpManifest};
+use crate::{
+    engine::{neural::scratch::LmHead, pinyin::v21_dag::DagGraph},
+    package::manifest::OmpManifest,
+};
 use anyhow::{Context, Result, ensure};
 use pulp::Arch;
 use sha2::{Digest, Sha256};
@@ -93,11 +96,168 @@ pub trait ContextEncoderBackend: Send {
 
     /// 物理清零后端内部临时工作缓冲区。
     fn clear_scratch_zeroize(&mut self);
+
+    /// 共享只读权重并派生独立工作缓冲副本（用于离线多线程零副本推理）。
+    fn fork_shared(&self) -> Option<Box<dyn ContextEncoderBackend>> {
+        None
+    }
 }
 
-/// 统一装载产物：主干 Seq2Seq 后端与可选前文编码器后端。
+/// Otoha V2.1 Syllable-Lattice DAG 编解码统一抽象接口（`late_fusion`）。
+pub(super) trait DagSeq2SeqBackend: Send {
+    fn name(&self) -> &'static str;
+
+    fn begin_inference_burst(&mut self) {}
+
+    fn end_inference_burst(&mut self) {}
+
+    fn encode_dag(
+        &mut self,
+        arch: Arch,
+        dag: &DagGraph,
+        user_bitmap: u16,
+        enc_ctx: Option<(&[Vec<f32>], usize)>,
+    ) -> Result<()>;
+
+    /// 带会话级小型 LRU 缓存的 DAG 编码器前向；返回 `true` 表示命中缓存并完全跳过编码器计算。
+    #[allow(clippy::too_many_arguments)]
+    fn encode_dag_cached(
+        &mut self,
+        arch: Arch,
+        _session_id: u64,
+        _ctx_hash: u64,
+        dag: &DagGraph,
+        user_bitmap: u16,
+        enc_ctx: Option<(&[Vec<f32>], usize)>,
+    ) -> Result<bool> {
+        self.encode_dag(arch, dag, user_bitmap, enc_ctx)?;
+        Ok(false)
+    }
+
+    fn clear_encoder_cache_session(&mut self, _session_id: u64) {}
+
+    fn encoder_cache_stats(&self) -> (u64, u64) {
+        (0, 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decode_backbone_step(
+        &mut self,
+        arch: Arch,
+        prev_tokens: &[usize],
+        prev2_tokens: &[usize],
+        cursor_positions: &[usize],
+        q_positions: &[usize],
+        out_edges: &[&[usize]],
+        step: usize,
+        shared_prefix_len: usize,
+        dag: &DagGraph,
+        lm_head: &LmHead,
+        dec_ctx: Option<(&[Vec<f32>], usize)>,
+    ) -> Result<()>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn score_edges(
+        &mut self,
+        arch: Arch,
+        out_edges: &[&[usize]],
+        pair_bi: &[usize],
+        edge_log_probs_out: &mut Vec<f32>,
+    ) -> Result<()>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn fuse_pairs(
+        &mut self,
+        arch: Arch,
+        pair_bi: &[usize],
+        pair_ni: &[usize],
+        prev_tokens: &[usize],
+        dag: &DagGraph,
+    ) -> Result<&[f32]>;
+
+    fn reorder_decode_cache(
+        &mut self,
+        parents: &[usize],
+        prev_width: usize,
+        next_step: usize,
+        next_shared_prefix_len: usize,
+    ) -> Result<()>;
+
+    fn ensure_beam_capacity(&mut self, beam_cap: usize);
+
+    fn set_sae_patch(&mut self, patch: Option<Arc<SaePatchSet>>);
+
+    fn clear_caches_zeroize(&mut self);
+
+    /// 共享只读权重并派生独立工作缓冲副本（用于离线多线程零副本推理）。
+    fn fork_shared(&self) -> Option<Box<dyn DagSeq2SeqBackend>> {
+        None
+    }
+}
+
+/// 主干后端枚举：兼容现役 V2 链式模型与 V2.1 DAG 模型。
+pub(super) enum ModelBackend {
+    Seq2SeqV2(Box<dyn Seq2SeqBackend>),
+    DagV21(Box<dyn DagSeq2SeqBackend>),
+}
+
+impl ModelBackend {
+    pub(super) fn name(&self) -> &'static str {
+        match self {
+            Self::Seq2SeqV2(b) => b.name(),
+            Self::DagV21(b) => b.name(),
+        }
+    }
+
+    pub(super) fn is_v21_dag(&self) -> bool {
+        matches!(self, Self::DagV21(_))
+    }
+
+    pub(super) fn set_sae_patch(&mut self, patch: Option<Arc<SaePatchSet>>) {
+        match self {
+            Self::Seq2SeqV2(b) => b.set_sae_patch(patch),
+            Self::DagV21(b) => b.set_sae_patch(patch),
+        }
+    }
+
+    pub(super) fn fork_shared(&self) -> Option<Self> {
+        match self {
+            Self::Seq2SeqV2(_) => None,
+            Self::DagV21(b) => b.fork_shared().map(Self::DagV21),
+        }
+    }
+
+    pub(super) fn clear_caches_zeroize(&mut self) {
+        match self {
+            Self::Seq2SeqV2(b) => b.clear_caches_zeroize(),
+            Self::DagV21(b) => b.clear_caches_zeroize(),
+        }
+    }
+
+    pub(super) fn clear_encoder_cache_session(&mut self, session_id: u64) {
+        if let Self::DagV21(b) = self {
+            b.clear_encoder_cache_session(session_id);
+        }
+    }
+
+    pub(super) fn dag_encoder_cache_stats(&self) -> (u64, u64) {
+        match self {
+            Self::DagV21(b) => b.encoder_cache_stats(),
+            Self::Seq2SeqV2(_) => (0, 0),
+        }
+    }
+
+    pub(super) fn ensure_beam_capacity(&mut self, beam_cap: usize) {
+        match self {
+            Self::Seq2SeqV2(b) => b.ensure_beam_capacity(beam_cap),
+            Self::DagV21(b) => b.ensure_beam_capacity(beam_cap),
+        }
+    }
+}
+
+/// 统一装载产物：主干 Seq2Seq/DAG 后端与可选前文编码器后端。
 pub(super) struct LoadedBackends {
-    pub(super) seq2seq: Box<dyn Seq2SeqBackend>,
+    pub(super) seq2seq: ModelBackend,
     pub(super) context_encoder: Option<Box<dyn ContextEncoderBackend>>,
 }
 
@@ -106,6 +266,7 @@ pub(super) struct LoadedV2Assets {
     pub(super) backends: LoadedBackends,
     pub(super) lm_head: LmHead,
     pub(super) context_null_k: Option<Vec<f32>>,
+    pub(super) v21_syl_applicable_bits: Option<Vec<i32>>,
 }
 
 /// 读取并严格校验单个模型部件文件的字节长度与 SHA-256 摘要。

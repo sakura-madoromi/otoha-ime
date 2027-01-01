@@ -5,6 +5,10 @@ edition = "2024"
 license = "GPL-3.0-or-later"
 description = "Otoha 音羽输入法纯本地核心推理库（零网络、零异步、零 IPC、零 SQLite、零 ORT，纯 Rust SIMD OMP v2.0）"
 
+[features]
+default = ["auto-punct"]
+auto-punct = []
+
 [dependencies]
 otoha-protocol = { path = "../otoha-protocol" }
 anyhow = "1"

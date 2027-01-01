@@ -78,12 +78,17 @@ pub fn dispatch(cli: Cli) -> CtlResult<()> {
                 let ver = val["runtime_version"].as_str().unwrap_or("?");
                 let ready = val["model_ready"].as_bool().unwrap_or(false);
                 let mid = val["model_id"].as_str().unwrap_or("(待机)");
+                let dag_tag = if val["supports_dag"].as_bool() == Some(true) {
+                    " · V2.1 DAG"
+                } else {
+                    ""
+                };
                 let patch = val["active_sae_patch_id"]
                     .as_str()
                     .map(|p| format!(" · SAE补丁 {p}"))
                     .unwrap_or_default();
                 Some(format!(
-                    "otoha-runtime v{ver} · {} · 模型 {mid}{patch}",
+                    "otoha-runtime v{ver} · {} · 模型 {mid}{dag_tag}{patch}",
                     if ready { "在线" } else { "待机" }
                 ))
             } else {

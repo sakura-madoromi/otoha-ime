@@ -64,6 +64,7 @@ fn append_abbr_phrase_candidates(
                 canonical_text: None,
                 learned_pinyin_key: None,
                 learned_word: None,
+                punctuated_text: None,
             });
         }
     }
@@ -88,6 +89,7 @@ fn append_abbr_phrase_candidates(
                     canonical_text: None,
                     learned_pinyin_key: Some(learned_py),
                     learned_word: Some(learned_w),
+                    punctuated_text: None,
                 });
             }
         }
@@ -208,6 +210,7 @@ pub(super) fn finalize_composed_outcome(
                         canonical_text: None,
                         learned_pinyin_key: None,
                         learned_word: None,
+                        punctuated_text: None,
                     });
                     if emoji_cands.len() >= 3 {
                         break;
@@ -248,6 +251,7 @@ pub(super) fn finalize_composed_outcome(
                         canonical_text: None,
                         learned_pinyin_key: Some(rec.pinyin_key.clone()),
                         learned_word: Some(rec.word.clone()),
+                        punctuated_text: None,
                     });
                 }
             }
@@ -319,6 +323,7 @@ pub(super) fn finalize_composed_outcome(
                 canonical_text: None,
                 learned_pinyin_key: None,
                 learned_word: None,
+                punctuated_text: None,
             });
         }
     }
@@ -347,6 +352,7 @@ pub(super) fn finalize_composed_outcome(
             canonical_text: None,
             learned_pinyin_key: None,
             learned_word: None,
+            punctuated_text: None,
         });
     }
 

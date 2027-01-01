@@ -1,6 +1,8 @@
 //! Otoha 纯 Rust Fluent 2 候选框动效、排版与光栅化引擎（C99 FFI + Rust API）。
 
 pub mod layout;
+pub mod matrix_layout;
+pub mod matrix_paint;
 pub mod motion;
 pub mod paint;
 pub mod tokens;
@@ -8,10 +10,18 @@ pub mod tokens;
 use std::slice;
 
 use cosmic_text::{FontSystem, SwashCache, fontdb};
-use tiny_skia::Pixmap;
+use tiny_skia::{Mask, Pixmap};
 
-use crate::layout::{CandidateInput, PanelLayout, PanelSnapshot, RenderConfig, ResolvedFonts, build_layout};
-use crate::motion::MotionState;
+use crate::layout::{
+    CandidateInput, LogicalRect, PanelLayout, PanelSnapshot, RenderConfig, ResolvedFonts,
+    build_layout,
+};
+use crate::matrix_layout::{
+    MatrixCharColInput, MatrixChunkInput, MatrixHit, MatrixLayout, MatrixSnapshot, MatrixZone,
+    build_matrix_layout,
+};
+use crate::matrix_paint::render_matrix_pixmap;
+use crate::motion::{ExitReason, MotionState};
 use crate::paint::{copy_rgba_to_bgra, render_frame_pixmap};
 use crate::tokens::{
     DEFAULT_MAX_LOGICAL_W, SHADOW_BOTTOM, SHADOW_LEFT, SHADOW_RIGHT, SHADOW_TOP, ThemeMode,
@@ -73,17 +83,192 @@ pub struct OtohaUiFrameMetrics {
     pub needs_next_frame: u8,
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct OtohaUiUtf8Slice {
+    pub ptr: *const u8,
+    pub len: usize,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct OtohaUiMatrixChunk {
+    pub col_start: u32,
+    pub col_end: u32,
+    pub current_text_ptr: *const u8,
+    pub current_text_len: usize,
+    pub min_margin: f32,
+    pub pinned: u8,
+    pub explicit_pin: u8,
+    pub alt_words: *const OtohaUiUtf8Slice,
+    pub alt_word_count: usize,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct OtohaUiMatrixCharCol {
+    pub col_idx: u32,
+    pub current_char_ptr: *const u8,
+    pub current_char_len: usize,
+    pub margin: f32,
+    pub pinned: u8,
+    pub scroll_offset: u32,
+    pub alt_chars: *const OtohaUiUtf8Slice,
+    pub alt_char_count: usize,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct OtohaUiMatrixState {
+    pub preedit_ptr: *const u8,
+    pub preedit_len: usize,
+    pub preedit_cursor: i32,
+    pub aux_up_ptr: *const u8,
+    pub aux_up_len: usize,
+    pub ghost_punct_ptr: *const u8,
+    pub ghost_punct_len: usize,
+    pub chunks: *const OtohaUiMatrixChunk,
+    pub chunk_count: usize,
+    pub char_cols: *const OtohaUiMatrixCharCol,
+    pub char_col_count: usize,
+    pub word_row_count: u32,
+    pub visible_char_rows: u32,
+    pub focus_zone: u8,
+    pub focus_col_idx: u32,
+    pub focus_row_in_zone: u32,
+    pub low_margin_threshold: f32,
+    pub visible: u8,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OtohaUiMatrixHit {
+    pub kind: u8,
+    pub chunk_idx: u32,
+    pub col_idx: u32,
+    pub row_in_zone: u32,
+}
+
+pub const OTOHA_UI_MATRIX_HIT_NONE: u8 = 0;
+pub const OTOHA_UI_MATRIX_HIT_HEADER_ROW0: u8 = 1;
+pub const OTOHA_UI_MATRIX_HIT_WORD_CELL: u8 = 2;
+pub const OTOHA_UI_MATRIX_HIT_CHAR_CELL: u8 = 3;
+pub const OTOHA_UI_MATRIX_HIT_COL_SCROLL_UP: u8 = 4;
+pub const OTOHA_UI_MATRIX_HIT_COL_SCROLL_DOWN: u8 = 5;
+pub const OTOHA_UI_MATRIX_HIT_VIEWPORT_PREV: u8 = 6;
+pub const OTOHA_UI_MATRIX_HIT_VIEWPORT_NEXT: u8 = 7;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveMode {
+    SingleLine,
+    Matrix,
+}
+
+impl From<MatrixHit> for OtohaUiMatrixHit {
+    fn from(hit: MatrixHit) -> Self {
+        match hit {
+            MatrixHit::None => Self {
+                kind: OTOHA_UI_MATRIX_HIT_NONE,
+                ..Self::default()
+            },
+            MatrixHit::HeaderRow0 { chunk_idx, col_idx } => Self {
+                kind: OTOHA_UI_MATRIX_HIT_HEADER_ROW0,
+                chunk_idx: chunk_idx as u32,
+                col_idx: col_idx as u32,
+                row_in_zone: 0,
+            },
+            MatrixHit::WordCell {
+                chunk_idx,
+                col_idx,
+                row_in_zone,
+            } => Self {
+                kind: OTOHA_UI_MATRIX_HIT_WORD_CELL,
+                chunk_idx: chunk_idx as u32,
+                col_idx: col_idx as u32,
+                row_in_zone: row_in_zone as u32,
+            },
+            MatrixHit::CharCell {
+                col_idx,
+                row_in_zone,
+            } => Self {
+                kind: OTOHA_UI_MATRIX_HIT_CHAR_CELL,
+                chunk_idx: 0,
+                col_idx: col_idx as u32,
+                row_in_zone: row_in_zone as u32,
+            },
+            MatrixHit::ColScrollUp { col_idx } => Self {
+                kind: OTOHA_UI_MATRIX_HIT_COL_SCROLL_UP,
+                chunk_idx: 0,
+                col_idx: col_idx as u32,
+                row_in_zone: 0,
+            },
+            MatrixHit::ColScrollDown { col_idx } => Self {
+                kind: OTOHA_UI_MATRIX_HIT_COL_SCROLL_DOWN,
+                chunk_idx: 0,
+                col_idx: col_idx as u32,
+                row_in_zone: 0,
+            },
+            MatrixHit::ViewportPrev => Self {
+                kind: OTOHA_UI_MATRIX_HIT_VIEWPORT_PREV,
+                ..Self::default()
+            },
+            MatrixHit::ViewportNext => Self {
+                kind: OTOHA_UI_MATRIX_HIT_VIEWPORT_NEXT,
+                ..Self::default()
+            },
+        }
+    }
+}
+
+impl OtohaUiMatrixHit {
+    fn to_internal(self) -> MatrixHit {
+        match self.kind {
+            OTOHA_UI_MATRIX_HIT_HEADER_ROW0 => MatrixHit::HeaderRow0 {
+                chunk_idx: self.chunk_idx as usize,
+                col_idx: self.col_idx as usize,
+            },
+            OTOHA_UI_MATRIX_HIT_WORD_CELL => MatrixHit::WordCell {
+                chunk_idx: self.chunk_idx as usize,
+                col_idx: self.col_idx as usize,
+                row_in_zone: self.row_in_zone as usize,
+            },
+            OTOHA_UI_MATRIX_HIT_CHAR_CELL => MatrixHit::CharCell {
+                col_idx: self.col_idx as usize,
+                row_in_zone: self.row_in_zone as usize,
+            },
+            OTOHA_UI_MATRIX_HIT_COL_SCROLL_UP => MatrixHit::ColScrollUp {
+                col_idx: self.col_idx as usize,
+            },
+            OTOHA_UI_MATRIX_HIT_COL_SCROLL_DOWN => MatrixHit::ColScrollDown {
+                col_idx: self.col_idx as usize,
+            },
+            OTOHA_UI_MATRIX_HIT_VIEWPORT_PREV => MatrixHit::ViewportPrev,
+            OTOHA_UI_MATRIX_HIT_VIEWPORT_NEXT => MatrixHit::ViewportNext,
+            _ => MatrixHit::None,
+        }
+    }
+}
+
 pub struct OtohaUiRenderer {
     font_system: FontSystem,
     fonts: ResolvedFonts,
     swash_cache: SwashCache,
     config: RenderConfig,
+    mode: ActiveMode,
     snapshot: PanelSnapshot,
     layout: PanelLayout,
+    matrix_snapshot: MatrixSnapshot,
+    matrix_layout: MatrixLayout,
     motion: MotionState,
     pixmap: Option<Pixmap>,
+    scratch_layer: Option<Pixmap>,
+    scratch_mask: Option<Mask>,
+    last_now_ms: u64,
+    next_exit_reason: ExitReason,
     layout_dirty: bool,
     hovered_hit: i32,
+    matrix_hovered_hit: MatrixHit,
+    pending_ghost_punct: Option<String>,
 }
 
 impl OtohaUiRenderer {
@@ -97,17 +282,37 @@ impl OtohaUiRenderer {
             fonts,
             swash_cache: SwashCache::new(),
             config: RenderConfig::default(),
+            mode: ActiveMode::SingleLine,
             snapshot: PanelSnapshot::default(),
             layout: PanelLayout::empty(),
+            matrix_snapshot: MatrixSnapshot::default(),
+            matrix_layout: MatrixLayout::empty(),
             motion: MotionState::default(),
             pixmap: None,
+            scratch_layer: None,
+            scratch_mask: None,
+            last_now_ms: 0,
+            next_exit_reason: ExitReason::Cancel,
             layout_dirty: false,
             hovered_hit: -1,
+            matrix_hovered_hit: MatrixHit::None,
+            pending_ghost_punct: None,
         }
     }
 
     pub fn resolved_fonts(&self) -> &ResolvedFonts {
         &self.fonts
+    }
+
+    /// TODO(auto-punct-v1): 预留单行候选框句末幽灵标点覆盖（作用于候选 #0）。
+    pub fn set_ghost_punct(&mut self, punct: Option<String>) {
+        let normalized = punct.filter(|s| !s.is_empty());
+        if self.pending_ghost_punct != normalized {
+            self.pending_ghost_punct = normalized;
+            if self.mode == ActiveMode::SingleLine && self.snapshot.visible {
+                self.layout_dirty = true;
+            }
+        }
     }
 
     pub fn set_config(&mut self, cfg: RenderConfig) {
@@ -117,13 +322,83 @@ impl OtohaUiRenderer {
             || (self.config.scale_factor - cfg.scale_factor).abs() > 0.005
             || (self.config.max_logical_w - cfg.max_logical_w).abs() > 1.0;
         self.config = cfg;
-        if changed && self.snapshot.visible {
+        if changed && (self.snapshot.visible || self.matrix_snapshot.visible) {
             self.layout_dirty = true;
         }
     }
 
-    /// 更新当前指针悬停目标（取值同 `hit_test`）；仅在目标变化且窗口可交互时返回 `true` 提示重绘 1 帧。
-    pub fn set_hover(&mut self, hit_index: i32) -> bool {
+    fn single_hover_rect(&self, hit_index: i32) -> Option<LogicalRect> {
+        if hit_index >= 0 {
+            if self.layout.cursor_index == Some(hit_index as usize) {
+                return None;
+            }
+            self.layout.candidates.get(hit_index as usize).map(|c| c.rect)
+        } else if hit_index == -2 && self.layout.has_prev_page {
+            self.layout.prev_btn
+        } else if hit_index == -3 && self.layout.has_next_page {
+            self.layout.next_btn
+        } else {
+            None
+        }
+    }
+
+    fn matrix_hover_rect(&self, hit: MatrixHit) -> Option<LogicalRect> {
+        match hit {
+            MatrixHit::HeaderRow0 { chunk_idx, .. } => self
+                .matrix_layout
+                .header_chunks
+                .iter()
+                .find(|c| c.chunk_idx == chunk_idx)
+                .map(|c| c.rect),
+            MatrixHit::WordCell {
+                chunk_idx,
+                row_in_zone,
+                ..
+            } => self
+                .matrix_layout
+                .word_cells
+                .iter()
+                .find(|c| {
+                    c.chunk_idx == chunk_idx && c.row_in_zone == row_in_zone && c.text.is_some()
+                })
+                .map(|c| c.rect),
+            MatrixHit::CharCell {
+                col_idx,
+                row_in_zone,
+            } => self
+                .matrix_layout
+                .char_cols
+                .iter()
+                .find(|c| c.col_idx == col_idx)
+                .and_then(|c| c.cells.get(row_in_zone))
+                .filter(|c| c.text.is_some())
+                .map(|c| c.rect),
+            MatrixHit::ColScrollUp { col_idx } => self
+                .matrix_layout
+                .char_cols
+                .iter()
+                .find(|c| c.col_idx == col_idx)
+                .and_then(|c| c.scroll_up_rect),
+            MatrixHit::ColScrollDown { col_idx } => self
+                .matrix_layout
+                .char_cols
+                .iter()
+                .find(|c| c.col_idx == col_idx)
+                .and_then(|c| c.scroll_down_rect),
+            MatrixHit::ViewportPrev => self.matrix_layout.left_rail_rect,
+            MatrixHit::ViewportNext => self.matrix_layout.right_rail_rect,
+            MatrixHit::None => None,
+        }
+    }
+
+    /// 设定下一次退场语义（单次生效，触发隐藏或切回可见态后自动恢复默认 Cancel）。
+    pub fn set_next_exit_reason(&mut self, reason: ExitReason) {
+        self.next_exit_reason = reason;
+    }
+
+    /// 更新当前指针悬停目标（取值同 `hit_test`），带单调毫秒时间戳以驱动 85ms 交叉淡入淡出。
+    pub fn set_hover_at(&mut self, hit_index: i32, now_ms: u64) -> bool {
+        self.last_now_ms = self.last_now_ms.max(now_ms);
         let normalized = if !self.motion.is_interactive() {
             -1
         } else if hit_index >= 0 {
@@ -143,19 +418,42 @@ impl OtohaUiRenderer {
             return false;
         }
         self.hovered_hit = normalized;
+        let rect = self.single_hover_rect(normalized);
+        self.motion
+            .hover
+            .set_target(rect, now_ms, self.config.reduced_motion);
         true
     }
 
-    /// 立即重置隐藏（跳过 75ms 退场淡出，用于 suspend 切换回 classicui 或 Wayland 上屏防位移）。
-    pub fn reset_immediate(&mut self) {
-        self.snapshot = PanelSnapshot::default();
-        self.layout = PanelLayout::empty();
-        self.motion.hide_immediate();
-        self.layout_dirty = false;
-        self.hovered_hit = -1;
+    /// 更新当前指针悬停目标（向后兼容接口，复用最近已知时间戳）。
+    pub fn set_hover(&mut self, hit_index: i32) -> bool {
+        self.set_hover_at(hit_index, self.last_now_ms)
     }
 
-    pub fn update_snapshot(&mut self, snap: PanelSnapshot, now_ms: u64) {
+    /// 立即重置隐藏（跳过退场淡出，用于 suspend 切换回 classicui 或 Wayland 上屏防位移）。
+    pub fn reset_immediate(&mut self) {
+        self.mode = ActiveMode::SingleLine;
+        self.snapshot = PanelSnapshot::default();
+        self.layout = PanelLayout::empty();
+        self.matrix_snapshot = MatrixSnapshot::default();
+        self.matrix_layout = MatrixLayout::empty();
+        self.motion.hide_immediate();
+        self.next_exit_reason = ExitReason::Cancel;
+        self.layout_dirty = false;
+        self.hovered_hit = -1;
+        self.matrix_hovered_hit = MatrixHit::None;
+        self.pending_ghost_punct = None;
+    }
+
+    pub fn update_snapshot(&mut self, mut snap: PanelSnapshot, now_ms: u64) {
+        self.last_now_ms = self.last_now_ms.max(now_ms);
+        if let Some(gp) = &self.pending_ghost_punct
+            && let Some(first) = snap.candidates.first_mut()
+            && first.ghost_punct.is_none()
+        {
+            first.ghost_punct = Some(gp.clone());
+        }
+
         let has_content = snap.visible
             && (!snap.candidates.is_empty()
                 || !snap.preedit.is_empty()
@@ -163,27 +461,108 @@ impl OtohaUiRenderer {
                 || !snap.aux_down.is_empty());
 
         if !has_content {
+            let reason = std::mem::take(&mut self.next_exit_reason);
             self.snapshot = PanelSnapshot::default();
             self.layout_dirty = false;
             self.hovered_hit = -1;
+            self.matrix_hovered_hit = MatrixHit::None;
+            if self.mode == ActiveMode::Matrix {
+                if self.config.reduced_motion
+                    || self.matrix_layout.panel_w <= 0.0
+                    || self.matrix_layout.panel_h <= 0.0
+                {
+                    self.matrix_snapshot = MatrixSnapshot::default();
+                    self.matrix_layout = MatrixLayout::empty();
+                    self.mode = ActiveMode::SingleLine;
+                    self.motion.hide_immediate();
+                } else {
+                    self.matrix_snapshot = MatrixSnapshot::default();
+                    self.motion.begin_matrix_exit(now_ms, false, reason);
+                }
+                return;
+            }
             if self.config.reduced_motion || self.layout.panel_w <= 0.0 || self.layout.panel_h <= 0.0 {
                 self.layout = PanelLayout::empty();
                 self.motion.hide_immediate();
             } else {
-                // 保留上一帧 layout 进行 75ms 极短淡出，与唤起呼应且随时可 0ms 打断
-                self.motion.begin_exit(now_ms, false);
+                // 保留上一帧 layout 进行极短语义化淡出，随时可被新按键打断
+                self.motion.begin_exit(now_ms, false, reason);
             }
             return;
         }
 
+        self.next_exit_reason = ExitReason::Cancel;
+        self.mode = ActiveMode::SingleLine;
+        self.matrix_snapshot = MatrixSnapshot::default();
+        self.matrix_hovered_hit = MatrixHit::None;
         self.snapshot = snap;
         self.rebuild_layout(now_ms);
     }
 
+    pub fn update_matrix(&mut self, snap: MatrixSnapshot, now_ms: u64) {
+        self.last_now_ms = self.last_now_ms.max(now_ms);
+        let has_content = snap.visible && (!snap.chunks.is_empty() || !snap.char_cols.is_empty());
+        if !has_content {
+            let reason = std::mem::take(&mut self.next_exit_reason);
+            self.matrix_snapshot = MatrixSnapshot::default();
+            self.layout_dirty = false;
+            self.matrix_hovered_hit = MatrixHit::None;
+            if self.config.reduced_motion
+                || self.matrix_layout.panel_w <= 0.0
+                || self.matrix_layout.panel_h <= 0.0
+            {
+                self.matrix_layout = MatrixLayout::empty();
+                self.motion.hide_immediate();
+            } else {
+                self.motion.begin_matrix_exit(now_ms, false, reason);
+            }
+            return;
+        }
+
+        self.next_exit_reason = ExitReason::Cancel;
+        self.mode = ActiveMode::Matrix;
+        self.hovered_hit = -1;
+        self.matrix_snapshot = snap;
+        self.rebuild_matrix_layout(now_ms);
+    }
+
+    pub fn matrix_set_hover_at(&mut self, hit: MatrixHit, now_ms: u64) -> bool {
+        self.last_now_ms = self.last_now_ms.max(now_ms);
+        let normalized = if !self.motion.is_interactive() || self.mode != ActiveMode::Matrix {
+            MatrixHit::None
+        } else {
+            hit
+        };
+        if self.matrix_hovered_hit == normalized {
+            return false;
+        }
+        self.matrix_hovered_hit = normalized;
+        let rect = self.matrix_hover_rect(normalized);
+        self.motion
+            .hover
+            .set_target(rect, now_ms, self.config.reduced_motion);
+        true
+    }
+
+    pub fn matrix_set_hover(&mut self, hit: MatrixHit) -> bool {
+        self.matrix_set_hover_at(hit, self.last_now_ms)
+    }
+
     fn rebuild_layout(&mut self, now_ms: u64) {
+        if let Some(gp) = &self.pending_ghost_punct
+            && let Some(first) = self.snapshot.candidates.first_mut()
+            && first.ghost_punct.is_none()
+        {
+            first.ghost_punct = Some(gp.clone());
+        }
         self.layout = build_layout(&mut self.font_system, &self.fonts, &self.snapshot, &self.config);
         let top1 = self.snapshot.candidates.first().map(|c| c.text.as_str());
         let target_caret_x = self.layout.preedit_row.as_ref().and_then(|p| p.caret_x);
+        let target_preedit_scroll_x = self
+            .layout
+            .preedit_row
+            .as_ref()
+            .map_or(0.0, |p| p.preedit_scroll_x);
         // 布局重建后校验当前悬停下标仍有效，避免候选数缩小后悬停错位
         if (self.hovered_hit >= 0 && (self.hovered_hit as usize) >= self.layout.candidates.len())
             || (self.hovered_hit == -2 && !self.layout.has_prev_page)
@@ -196,6 +575,7 @@ impl OtohaUiRenderer {
             self.layout.panel_h,
             self.layout.active_pill_rect(),
             target_caret_x,
+            target_preedit_scroll_x,
             self.layout.cursor_index,
             self.snapshot.page_index,
             &self.snapshot.preedit,
@@ -203,10 +583,56 @@ impl OtohaUiRenderer {
             now_ms,
             self.config.reduced_motion,
         );
+        self.motion
+            .hover
+            .sync_active_rect(self.single_hover_rect(self.hovered_hit));
+        self.layout_dirty = false;
+    }
+
+    fn rebuild_matrix_layout(&mut self, now_ms: u64) {
+        self.matrix_layout = build_matrix_layout(
+            &mut self.font_system,
+            &self.fonts,
+            &self.matrix_snapshot,
+            &self.config,
+        );
+        let target_caret_x = self
+            .matrix_layout
+            .preedit_row
+            .as_ref()
+            .and_then(|p| p.caret_x);
+        let target_preedit_scroll_x = self
+            .matrix_layout
+            .preedit_row
+            .as_ref()
+            .map_or(0.0, |p| p.preedit_scroll_x);
+        let col_scrolls: Vec<(usize, usize)> = self
+            .matrix_snapshot
+            .char_cols
+            .iter()
+            .map(|c| (c.col_idx, c.scroll_offset))
+            .collect();
+        self.motion.on_matrix_updated(
+            self.matrix_layout.panel_w,
+            self.matrix_layout.panel_h,
+            self.matrix_layout.active_pill_rect,
+            target_caret_x,
+            target_preedit_scroll_x,
+            self.matrix_layout.vis_col_start,
+            &col_scrolls,
+            now_ms,
+            self.config.reduced_motion,
+        );
+        self.motion
+            .hover
+            .sync_active_rect(self.matrix_hover_rect(self.matrix_hovered_hit));
         self.layout_dirty = false;
     }
 
     pub fn measure(&mut self, now_ms: u64) -> OtohaUiFrameMetrics {
+        if self.mode == ActiveMode::Matrix {
+            return self.measure_matrix(now_ms);
+        }
         if self.layout_dirty && self.snapshot.visible {
             self.rebuild_layout(now_ms);
         }
@@ -219,6 +645,41 @@ impl OtohaUiRenderer {
         }
         let cur_w = self.motion.panel_w.value(now_ms).max(self.layout.panel_w);
         let cur_h = self.motion.panel_h.value(now_ms).max(self.layout.panel_h);
+        let logical_w = (cur_w + SHADOW_LEFT + SHADOW_RIGHT).ceil().max(1.0) as u32;
+        let logical_h = (cur_h + SHADOW_TOP + SHADOW_BOTTOM + 8.0).ceil().max(1.0) as u32;
+        let scale = self.config.scale_factor.clamp(0.75, 4.0);
+        let buffer_w = ((logical_w as f32) * scale).ceil().max(1.0) as u32;
+        let buffer_h = ((logical_h as f32) * scale).ceil().max(1.0) as u32;
+
+        OtohaUiFrameMetrics {
+            logical_w,
+            logical_h,
+            buffer_w,
+            buffer_h,
+            anchor_offset_x: SHADOW_LEFT.round() as i32,
+            anchor_offset_y: SHADOW_TOP.round() as i32,
+            visible: 1,
+            needs_next_frame: u8::from(self.motion.needs_next_frame(now_ms)),
+        }
+    }
+
+    pub fn measure_matrix(&mut self, now_ms: u64) -> OtohaUiFrameMetrics {
+        if self.layout_dirty && self.matrix_snapshot.visible {
+            self.rebuild_matrix_layout(now_ms);
+        }
+        self.motion.sync_phase(now_ms);
+        if !self.motion.is_drawable(now_ms)
+            || self.matrix_layout.panel_w <= 0.0
+            || self.matrix_layout.panel_h <= 0.0
+        {
+            if !self.motion.is_drawable(now_ms) && !self.matrix_snapshot.visible {
+                self.matrix_layout = MatrixLayout::empty();
+            }
+            return OtohaUiFrameMetrics::default();
+        }
+        let (anim_w, anim_h) = self.motion.matrix_panel_size(now_ms);
+        let cur_w = anim_w.max(self.matrix_layout.panel_w);
+        let cur_h = anim_h.max(self.matrix_layout.panel_h);
         let logical_w = (cur_w + SHADOW_LEFT + SHADOW_RIGHT).ceil().max(1.0) as u32;
         let logical_h = (cur_h + SHADOW_TOP + SHADOW_BOTTOM + 8.0).ceil().max(1.0) as u32;
         let scale = self.config.scale_factor.clamp(0.75, 4.0);
@@ -250,16 +711,30 @@ impl OtohaUiRenderer {
             self.pixmap = Pixmap::new(m.buffer_w, m.buffer_h);
         }
         let pix = self.pixmap.as_mut()?;
-        render_frame_pixmap(
-            pix,
-            &mut self.font_system,
-            &mut self.swash_cache,
-            &self.layout,
-            &self.motion,
-            &self.config,
-            self.hovered_hit,
-            now_ms,
-        );
+        match self.mode {
+            ActiveMode::SingleLine => render_frame_pixmap(
+                pix,
+                &mut self.font_system,
+                &mut self.swash_cache,
+                &self.layout,
+                &self.motion,
+                &self.config,
+                self.hovered_hit,
+                now_ms,
+            ),
+            ActiveMode::Matrix => render_matrix_pixmap(
+                pix,
+                &mut self.scratch_layer,
+                &mut self.scratch_mask,
+                &mut self.font_system,
+                &mut self.swash_cache,
+                &self.matrix_layout,
+                &self.motion,
+                &self.config,
+                self.matrix_hovered_hit,
+                now_ms,
+            ),
+        }
         self.pixmap.as_ref()
     }
 
@@ -271,6 +746,9 @@ impl OtohaUiRenderer {
         height: u32,
         stride_bytes: u32,
     ) -> bool {
+        if self.mode == ActiveMode::Matrix {
+            return self.render_matrix_bgra(now_ms, dst, width, height, stride_bytes);
+        }
         if self.layout_dirty && self.snapshot.visible {
             self.rebuild_layout(now_ms);
         }
@@ -302,11 +780,63 @@ impl OtohaUiRenderer {
         self.motion.needs_next_frame(now_ms)
     }
 
+    pub fn render_matrix_bgra(
+        &mut self,
+        now_ms: u64,
+        dst: &mut [u8],
+        width: u32,
+        height: u32,
+        stride_bytes: u32,
+    ) -> bool {
+        if self.layout_dirty && self.matrix_snapshot.visible {
+            self.rebuild_matrix_layout(now_ms);
+        }
+        self.motion.sync_phase(now_ms);
+        if !self.motion.is_drawable(now_ms) || width == 0 || height == 0 {
+            dst.fill(0);
+            return false;
+        }
+        let need_alloc = self
+            .pixmap
+            .as_ref()
+            .is_none_or(|p| p.width() != width || p.height() != height);
+        if need_alloc {
+            self.pixmap = Pixmap::new(width, height);
+        }
+        if let Some(pix) = self.pixmap.as_mut() {
+            render_matrix_pixmap(
+                pix,
+                &mut self.scratch_layer,
+                &mut self.scratch_mask,
+                &mut self.font_system,
+                &mut self.swash_cache,
+                &self.matrix_layout,
+                &self.motion,
+                &self.config,
+                self.matrix_hovered_hit,
+                now_ms,
+            );
+            copy_rgba_to_bgra(pix, dst, width, height, stride_bytes);
+        }
+        self.motion.needs_next_frame(now_ms)
+    }
+
     pub fn hit_test(&self, logical_x: f32, logical_y: f32) -> i32 {
-        if !self.motion.is_interactive() {
+        if !self.motion.is_interactive() || self.mode != ActiveMode::SingleLine {
             return -1;
         }
         self.layout.hit_test(logical_x, logical_y)
+    }
+
+    pub fn matrix_hit_test(&self, logical_x: f32, logical_y: f32) -> MatrixHit {
+        if !self.motion.is_interactive() || self.mode != ActiveMode::Matrix {
+            return MatrixHit::None;
+        }
+        self.matrix_layout.hit_test(logical_x, logical_y)
+    }
+
+    pub fn matrix_layout(&self) -> &MatrixLayout {
+        &self.matrix_layout
     }
 }
 
@@ -404,6 +934,7 @@ pub unsafe extern "C" fn otoha_ui_update_snapshot(
                 comment: c_utf8_lossy(c.comment_ptr, c.comment_len),
                 underline_start: c.underline_start,
                 underline_end: c.underline_end,
+                ghost_punct: None,
             });
         }
     }
@@ -463,6 +994,21 @@ pub unsafe extern "C" fn otoha_ui_measure(
     unsafe { (&mut *ui).measure(now_ms) }
 }
 
+fn validate_bgra_buffer_len(width: u32, height: u32, stride_bytes: u32) -> Option<usize> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let min_stride = width.checked_mul(4)?;
+    if stride_bytes < min_stride {
+        return None;
+    }
+    let total_bytes = (stride_bytes as usize).checked_mul(height as usize)?;
+    if total_bytes > isize::MAX as usize {
+        return None;
+    }
+    Some(total_bytes)
+}
+
 /// # Safety
 /// `ui` 必须有效，`dst_bgra` 必须至少可写 `stride_bytes * height` 字节。
 #[unsafe(no_mangle)]
@@ -474,11 +1020,13 @@ pub unsafe extern "C" fn otoha_ui_render_bgra(
     height: u32,
     stride_bytes: u32,
 ) -> bool {
-    if ui.is_null() || dst_bgra.is_null() || width == 0 || height == 0 || stride_bytes < width * 4 {
+    if ui.is_null() || dst_bgra.is_null() {
         return false;
     }
-    let total_bytes = (stride_bytes as usize).saturating_mul(height as usize);
-    // SAFETY: 调用方保证缓冲区容量满足 stride_bytes * height。
+    let Some(total_bytes) = validate_bgra_buffer_len(width, height, stride_bytes) else {
+        return false;
+    };
+    // SAFETY: 调用方保证缓冲区容量满足 stride_bytes * height，且已校验无溢出且 <= isize::MAX。
     let dst = unsafe { slice::from_raw_parts_mut(dst_bgra, total_bytes) };
     let renderer = unsafe { &mut *ui };
     renderer.render_bgra(now_ms, dst, width, height, stride_bytes)
@@ -510,10 +1058,270 @@ pub unsafe extern "C" fn otoha_ui_set_hover(ui: *mut OtohaUiRenderer, hit_index:
     unsafe { (&mut *ui).set_hover(hit_index) }
 }
 
+/// # Safety
+/// `ui` 必须有效或为 NULL。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn otoha_ui_set_hover_at(
+    ui: *mut OtohaUiRenderer,
+    hit_index: i32,
+    now_ms: u64,
+) -> bool {
+    if ui.is_null() {
+        return false;
+    }
+    // SAFETY: 非空指针。
+    unsafe { (&mut *ui).set_hover_at(hit_index, now_ms) }
+}
+
+/// # Safety
+/// `ui` 必须有效或为 NULL。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn otoha_ui_set_next_exit_reason(ui: *mut OtohaUiRenderer, reason: u8) {
+    if ui.is_null() {
+        return;
+    }
+    let parsed = match reason {
+        1 => ExitReason::Commit,
+        _ => ExitReason::Cancel,
+    };
+    // SAFETY: 非空指针。
+    unsafe { (&mut *ui).set_next_exit_reason(parsed) };
+}
+
+/// # Safety
+/// `ui` 必须有效或为 NULL；`utf8_ptr` 在 `utf8_len` 字节内有效。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn otoha_ui_set_ghost_punct(
+    ui: *mut OtohaUiRenderer,
+    utf8_ptr: *const u8,
+    utf8_len: usize,
+) {
+    if ui.is_null() {
+        return;
+    }
+    // SAFETY: 调用方保证 pointer 与 length 合法。
+    let renderer = unsafe { &mut *ui };
+    let text = c_utf8_lossy(utf8_ptr, utf8_len);
+    renderer.set_ghost_punct(if text.is_empty() { None } else { Some(text) });
+}
+
+fn decode_matrix_state(s: &OtohaUiMatrixState) -> MatrixSnapshot {
+    let mut chunks = Vec::with_capacity(s.chunk_count.min(256));
+    if !s.chunks.is_null() && s.chunk_count > 0 {
+        let slice_chunks = unsafe { slice::from_raw_parts(s.chunks, s.chunk_count.min(256)) };
+        for ch in slice_chunks {
+            let mut alt_words = Vec::with_capacity(ch.alt_word_count.min(8));
+            if !ch.alt_words.is_null() && ch.alt_word_count > 0 {
+                let words =
+                    unsafe { slice::from_raw_parts(ch.alt_words, ch.alt_word_count.min(8)) };
+                for w in words {
+                    alt_words.push(c_utf8_lossy(w.ptr, w.len));
+                }
+            }
+            chunks.push(MatrixChunkInput {
+                col_start: ch.col_start as usize,
+                col_end: ch.col_end as usize,
+                current_text: c_utf8_lossy(ch.current_text_ptr, ch.current_text_len),
+                min_margin: ch.min_margin,
+                pinned: ch.pinned != 0,
+                explicit_pin: ch.explicit_pin != 0,
+                alt_words,
+            });
+        }
+    }
+
+    let mut char_cols = Vec::with_capacity(s.char_col_count.min(256));
+    if !s.char_cols.is_null() && s.char_col_count > 0 {
+        let slice_cols = unsafe { slice::from_raw_parts(s.char_cols, s.char_col_count.min(256)) };
+        for col in slice_cols {
+            let mut alt_chars = Vec::with_capacity(col.alt_char_count.min(512));
+            if !col.alt_chars.is_null() && col.alt_char_count > 0 {
+                let chars =
+                    unsafe { slice::from_raw_parts(col.alt_chars, col.alt_char_count.min(512)) };
+                for c in chars {
+                    alt_chars.push(c_utf8_lossy(c.ptr, c.len));
+                }
+            }
+            char_cols.push(MatrixCharColInput {
+                col_idx: col.col_idx as usize,
+                current_char: c_utf8_lossy(col.current_char_ptr, col.current_char_len),
+                margin: col.margin,
+                pinned: col.pinned != 0,
+                scroll_offset: (col.scroll_offset as usize).min(alt_chars.len()),
+                alt_chars,
+            });
+        }
+    }
+
+    let ghost_raw = c_utf8_lossy(s.ghost_punct_ptr, s.ghost_punct_len);
+    let focus_zone = match s.focus_zone {
+        1 => MatrixZone::WordRows,
+        2 => MatrixZone::CharRows,
+        _ => MatrixZone::HeaderRow0,
+    };
+
+    MatrixSnapshot {
+        preedit: c_utf8_lossy(s.preedit_ptr, s.preedit_len),
+        preedit_cursor: if s.preedit_cursor >= 0 {
+            Some(s.preedit_cursor as usize)
+        } else {
+            None
+        },
+        aux_up: c_utf8_lossy(s.aux_up_ptr, s.aux_up_len),
+        ghost_punct: if ghost_raw.is_empty() {
+            None
+        } else {
+            Some(ghost_raw)
+        },
+        chunks,
+        char_cols,
+        word_row_count: s.word_row_count as usize,
+        visible_char_rows: s.visible_char_rows as usize,
+        focus_zone,
+        focus_col_idx: s.focus_col_idx as usize,
+        focus_row_in_zone: s.focus_row_in_zone as usize,
+        low_margin_threshold: s.low_margin_threshold,
+        visible: s.visible != 0,
+    }
+}
+
+/// # Safety
+/// `ui` 与 `state` 及内部借用切片在本次调用期间必须有效。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn otoha_ui_update_matrix(
+    ui: *mut OtohaUiRenderer,
+    state: *const OtohaUiMatrixState,
+    now_ms: u64,
+) {
+    if ui.is_null() || state.is_null() {
+        return;
+    }
+    let (renderer, s) = unsafe { (&mut *ui, &*state) };
+    renderer.update_matrix(decode_matrix_state(s), now_ms);
+}
+
+/// # Safety
+/// `ui` 必须有效或为 NULL。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn otoha_ui_measure_matrix(
+    ui: *mut OtohaUiRenderer,
+    now_ms: u64,
+) -> OtohaUiFrameMetrics {
+    if ui.is_null() {
+        return OtohaUiFrameMetrics::default();
+    }
+    unsafe { (&mut *ui).measure_matrix(now_ms) }
+}
+
+/// # Safety
+/// `ui` 必须有效，`dst_bgra` 必须至少可写 `stride_bytes * height` 字节。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn otoha_ui_render_matrix_bgra(
+    ui: *mut OtohaUiRenderer,
+    now_ms: u64,
+    dst_bgra: *mut u8,
+    width: u32,
+    height: u32,
+    stride_bytes: u32,
+) -> bool {
+    if ui.is_null() || dst_bgra.is_null() {
+        return false;
+    }
+    let Some(total_bytes) = validate_bgra_buffer_len(width, height, stride_bytes) else {
+        return false;
+    };
+    let dst = unsafe { slice::from_raw_parts_mut(dst_bgra, total_bytes) };
+    let renderer = unsafe { &mut *ui };
+    renderer.render_matrix_bgra(now_ms, dst, width, height, stride_bytes)
+}
+
+/// # Safety
+/// `ui` 与 `state` 必须有效；`dst_bgra` 可为 NULL（仅测算 `out_metrics`）。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn otoha_ui_render_matrix(
+    ui: *mut OtohaUiRenderer,
+    state: *const OtohaUiMatrixState,
+    now_ms: u64,
+    dst_bgra: *mut u8,
+    width: u32,
+    height: u32,
+    stride_bytes: u32,
+    out_metrics: *mut OtohaUiFrameMetrics,
+) -> bool {
+    if ui.is_null() || state.is_null() {
+        return false;
+    }
+    let (renderer, s) = unsafe { (&mut *ui, &*state) };
+    renderer.update_matrix(decode_matrix_state(s), now_ms);
+    let metrics = renderer.measure_matrix(now_ms);
+    if !out_metrics.is_null() {
+        unsafe { *out_metrics = metrics };
+    }
+    if dst_bgra.is_null() || width == 0 || height == 0 {
+        return metrics.needs_next_frame != 0;
+    }
+    let Some(total_bytes) = validate_bgra_buffer_len(width, height, stride_bytes) else {
+        return false;
+    };
+    let dst = unsafe { slice::from_raw_parts_mut(dst_bgra, total_bytes) };
+    renderer.render_matrix_bgra(now_ms, dst, width, height, stride_bytes)
+}
+
+/// # Safety
+/// `ui` 必须有效或为 NULL。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn otoha_ui_matrix_hit_test(
+    ui: *const OtohaUiRenderer,
+    logical_x: f32,
+    logical_y: f32,
+) -> OtohaUiMatrixHit {
+    if ui.is_null() {
+        return OtohaUiMatrixHit::default();
+    }
+    unsafe { (&*ui).matrix_hit_test(logical_x, logical_y).into() }
+}
+
+/// # Safety
+/// `ui` 必须有效或为 NULL。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn otoha_ui_matrix_set_hover(
+    ui: *mut OtohaUiRenderer,
+    hit: *const OtohaUiMatrixHit,
+) -> bool {
+    if ui.is_null() {
+        return false;
+    }
+    let h = if hit.is_null() {
+        MatrixHit::None
+    } else {
+        unsafe { (*hit).to_internal() }
+    };
+    unsafe { (&mut *ui).matrix_set_hover(h) }
+}
+
+/// # Safety
+/// `ui` 必须有效或为 NULL。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn otoha_ui_matrix_set_hover_at(
+    ui: *mut OtohaUiRenderer,
+    hit: *const OtohaUiMatrixHit,
+    now_ms: u64,
+) -> bool {
+    if ui.is_null() {
+        return false;
+    }
+    let h = if hit.is_null() {
+        MatrixHit::None
+    } else {
+        unsafe { (*hit).to_internal() }
+    };
+    unsafe { (&mut *ui).matrix_set_hover_at(h, now_ms) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::motion::compute_utf8_diff_span;
+    use crate::motion::{ExitReason, compute_prefix_revision, compute_utf8_diff_span};
     use std::fs::File;
     use std::io::BufWriter;
     use std::path::PathBuf;
@@ -554,6 +1362,7 @@ mod tests {
                     comment: comment.into(),
                     underline_start: 0,
                     underline_end: top1.len(),
+                    ghost_punct: None,
                 },
                 CandidateInput {
                     label: "2".into(),
@@ -561,6 +1370,7 @@ mod tests {
                     comment: String::new(),
                     underline_start: 0,
                     underline_end: 6,
+                    ghost_punct: None,
                 },
                 CandidateInput {
                     label: "3".into(),
@@ -568,6 +1378,7 @@ mod tests {
                     comment: String::new(),
                     underline_start: 0,
                     underline_end: 0,
+                    ghost_punct: None,
                 },
                 CandidateInput {
                     label: "4".into(),
@@ -575,6 +1386,7 @@ mod tests {
                     comment: String::new(),
                     underline_start: 0,
                     underline_end: 0,
+                    ghost_punct: None,
                 },
             ],
             cursor_index: Some(cursor_idx),
@@ -788,5 +1600,1072 @@ mod tests {
         assert!(r.motion.page_slide_x.value(310) > 0.0);
         // 90ms 翻页滑入 + 面板宽度弹簧在合理时间内收敛
         assert!((r.motion.page_slide_x.value(400)).abs() < 1e-3);
+    }
+
+    fn sample_matrix_snapshot(
+        focus_zone: MatrixZone,
+        focus_col_idx: usize,
+        focus_row_in_zone: usize,
+        col3_scroll: usize,
+        ghost_punct: Option<&str>,
+    ) -> MatrixSnapshot {
+        MatrixSnapshot {
+            preedit: "wo'qu'zhao'wang'ming'kai'hui".into(),
+            preedit_cursor: Some(28),
+            aux_up: String::new(),
+            ghost_punct: ghost_punct.map(str::to_string),
+            chunks: vec![
+                MatrixChunkInput {
+                    col_start: 0,
+                    col_end: 2,
+                    current_text: "我去".into(),
+                    min_margin: 1.8,
+                    pinned: true,
+                    explicit_pin: true,
+                    alt_words: vec!["握拳".into(), "我取".into()],
+                },
+                MatrixChunkInput {
+                    col_start: 2,
+                    col_end: 3,
+                    current_text: "找".into(),
+                    min_margin: 0.9,
+                    pinned: false,
+                    explicit_pin: false,
+                    alt_words: vec!["着".into()],
+                },
+                MatrixChunkInput {
+                    col_start: 3,
+                    col_end: 5,
+                    current_text: "网名".into(),
+                    min_margin: 0.12, // low margin -> subtle amber dashed underline
+                    pinned: false,
+                    explicit_pin: false,
+                    alt_words: vec!["亡命".into(), "王明".into()],
+                },
+                MatrixChunkInput {
+                    col_start: 5,
+                    col_end: 7,
+                    current_text: "开会".into(),
+                    min_margin: 1.4,
+                    pinned: false,
+                    explicit_pin: false,
+                    alt_words: vec!["开回".into(), "开汇".into()],
+                },
+            ],
+            char_cols: vec![
+                MatrixCharColInput {
+                    col_idx: 0,
+                    current_char: "我".into(),
+                    margin: 1.8,
+                    pinned: true,
+                    scroll_offset: 0,
+                    alt_chars: vec!["握".into(), "卧".into(), "沃".into(), "喔".into()],
+                },
+                MatrixCharColInput {
+                    col_idx: 1,
+                    current_char: "去".into(),
+                    margin: 1.6,
+                    pinned: true,
+                    scroll_offset: 0,
+                    alt_chars: vec!["取".into(), "区".into(), "趋".into(), "曲".into()],
+                },
+                MatrixCharColInput {
+                    col_idx: 2,
+                    current_char: "找".into(),
+                    margin: 0.9,
+                    pinned: false,
+                    scroll_offset: 0,
+                    alt_chars: vec!["照".into(), "招".into(), "赵".into(), "罩".into()],
+                },
+                MatrixCharColInput {
+                    col_idx: 3,
+                    current_char: "网".into(),
+                    margin: 0.12,
+                    pinned: false,
+                    scroll_offset: col3_scroll,
+                    alt_chars: vec![
+                        "王".into(),
+                        "往".into(),
+                        "望".into(),
+                        "汪".into(),
+                        "亡".into(),
+                        "忘".into(),
+                    ],
+                },
+                MatrixCharColInput {
+                    col_idx: 4,
+                    current_char: "明".into(),
+                    margin: 0.4,
+                    pinned: false,
+                    scroll_offset: 0,
+                    alt_chars: vec!["名".into(), "鸣".into(), "铭".into(), "冥".into()],
+                },
+                MatrixCharColInput {
+                    col_idx: 5,
+                    current_char: "开".into(),
+                    margin: 1.4,
+                    pinned: false,
+                    scroll_offset: 0,
+                    alt_chars: vec!["揩".into(), "慨".into(), "铠".into(), "凯".into()],
+                },
+                MatrixCharColInput {
+                    col_idx: 6,
+                    current_char: "会".into(),
+                    margin: 1.5,
+                    pinned: false,
+                    scroll_offset: 0,
+                    alt_chars: vec!["回".into(), "汇".into(), "绘".into(), "慧".into()],
+                },
+            ],
+            word_row_count: 2,
+            visible_char_rows: 4,
+            focus_zone,
+            focus_col_idx,
+            focus_row_in_zone,
+            low_margin_threshold: 0.35,
+            visible: true,
+        }
+    }
+
+    #[test]
+    fn matrix_column_alignment_and_zone_geometry() {
+        let mut r = OtohaUiRenderer::new();
+        r.update_matrix(sample_matrix_snapshot(MatrixZone::WordRows, 3, 0, 0, Some("。")), 100);
+        let lay = r.matrix_layout();
+
+        assert_eq!(lay.col_widths.len(), 7);
+        assert_eq!(lay.vis_col_start, 0);
+        assert_eq!(lay.vis_col_end, 7);
+        assert!(!lay.has_left_overflow && !lay.has_right_overflow);
+
+        // 验证词块跨度严格对齐下方对应单字列边界
+        let wangming_header = lay.header_chunks.iter().find(|c| c.chunk_idx == 2).unwrap();
+        let col3_left = lay.char_cols[3].cells[0].rect.x;
+        let col4_right = lay.char_cols[4].cells[0].rect.x + lay.char_cols[4].cells[0].rect.w;
+        assert!((wangming_header.rect.x - col3_left).abs() < 0.01);
+        assert!((wangming_header.rect.x + wangming_header.rect.w - col4_right).abs() < 0.01);
+
+        // Row 0 状态标志：第 0 块 pinned，第 2 块未锁且 low margin
+        assert!(lay.header_chunks[0].pinned);
+        assert!(!lay.header_chunks[0].is_low_margin);
+        assert!(!lay.header_chunks[2].pinned);
+        assert!(lay.header_chunks[2].is_low_margin);
+
+        // 垂直层级顺序：Row 0 < WordRows < divider < CharRows well
+        let word_cell = lay
+            .word_cells
+            .iter()
+            .find(|c| c.chunk_idx == 2 && c.row_in_zone == 0)
+            .unwrap();
+        assert!(lay.header_card_rect.y + lay.header_card_rect.h <= word_cell.rect.y + 0.1);
+        let div_y = lay.zone_divider_y.expect("zone divider");
+        assert!(word_cell.rect.y + word_cell.rect.h <= div_y + 0.1);
+        assert!(div_y <= lay.char_well_rect.y + 0.1);
+
+        // 空槽（第 1 块「找」仅有 1 个 alt_word，row=1 应渲染静音 `—` 而非可点击词）
+        let empty_slot = lay
+            .word_cells
+            .iter()
+            .find(|c| c.chunk_idx == 1 && c.row_in_zone == 1)
+            .unwrap();
+        assert!(empty_slot.text.is_none());
+        assert!(empty_slot.empty_dash.is_some());
+
+        // 幽灵标点就绪
+        assert!(lay.ghost_punct.is_some());
+    }
+
+    #[test]
+    fn matrix_long_sentence_horizontal_viewport_clipping() {
+        let mut r = OtohaUiRenderer::new();
+        r.set_config(RenderConfig {
+            max_logical_w: 460.0,
+            ..RenderConfig::default()
+        });
+        let n = 22usize;
+        let chunks: Vec<MatrixChunkInput> = (0..n / 2)
+            .map(|i| MatrixChunkInput {
+                col_start: i * 2,
+                col_end: i * 2 + 2,
+                current_text: "测试".into(),
+                min_margin: 1.0,
+                pinned: i < 2,
+                explicit_pin: i < 2,
+                alt_words: vec!["策士".into()],
+            })
+            .collect();
+        let char_cols: Vec<MatrixCharColInput> = (0..n)
+            .map(|i| MatrixCharColInput {
+                col_idx: i,
+                current_char: if i % 2 == 0 { "测" } else { "试" }.into(),
+                margin: 1.0,
+                pinned: i < 4,
+                scroll_offset: 0,
+                alt_chars: vec!["策".into(), "册".into(), "侧".into(), "厕".into()],
+            })
+            .collect();
+        let snap = MatrixSnapshot {
+            preedit: "ce'shi".repeat(11),
+            preedit_cursor: Some(30),
+            chunks,
+            char_cols,
+            word_row_count: 1,
+            visible_char_rows: 4,
+            focus_zone: MatrixZone::CharRows,
+            focus_col_idx: 11,
+            focus_row_in_zone: 0,
+            low_margin_threshold: 0.35,
+            visible: true,
+            ..MatrixSnapshot::default()
+        };
+        r.update_matrix(snap, 100);
+        let lay = r.matrix_layout();
+        assert!(lay.vis_col_end - lay.vis_col_start < n);
+        assert!(lay.has_left_overflow, "expected left ‹ overflow rail");
+        assert!(lay.has_right_overflow, "expected right › overflow rail");
+        assert!(lay.vis_col_start <= 11 && 11 < lay.vis_col_end);
+        assert!(lay.panel_w <= 462.0, "panel_w={} exceeded max_logical_w", lay.panel_w);
+
+        let lr = lay.left_rail_rect.expect("left rail");
+        assert_eq!(
+            r.matrix_hit_test(SHADOW_LEFT + lr.x + lr.w * 0.5, SHADOW_TOP + lr.y + lr.h * 0.5),
+            MatrixHit::ViewportPrev
+        );
+        let rr = lay.right_rail_rect.expect("right rail");
+        assert_eq!(
+            r.matrix_hit_test(SHADOW_LEFT + rr.x + rr.w * 0.5, SHADOW_TOP + rr.y + rr.h * 0.5),
+            MatrixHit::ViewportNext
+        );
+    }
+
+    #[test]
+    fn matrix_scroll_indicators_and_2d_hit_testing() {
+        let mut r = OtohaUiRenderer::new();
+        r.update_matrix(sample_matrix_snapshot(MatrixZone::CharRows, 3, 2, 1, None), 100);
+        let lay = r.matrix_layout();
+
+        // 只有第 3 列（scroll=1, len=6, visible=4）同时具备上下滚动提示
+        for col in &lay.char_cols {
+            if col.col_idx == 3 {
+                assert!(col.can_scroll_up);
+                assert!(col.can_scroll_down);
+            } else {
+                assert!(!col.can_scroll_up);
+                assert!(!col.can_scroll_down);
+            }
+        }
+
+        // HeaderRow0 命中（含多列词块内部具体 col_idx）
+        let h0 = &lay.header_chunks[0];
+        let col0_cx = lay.char_cols[0].x + lay.char_cols[0].w * 0.5;
+        let col1_cx = lay.char_cols[1].x + lay.char_cols[1].w * 0.5;
+        assert_eq!(
+            r.matrix_hit_test(SHADOW_LEFT + col0_cx, SHADOW_TOP + h0.rect.y + h0.rect.h * 0.5),
+            MatrixHit::HeaderRow0 {
+                chunk_idx: 0,
+                col_idx: 0,
+            }
+        );
+        assert_eq!(
+            r.matrix_hit_test(SHADOW_LEFT + col1_cx, SHADOW_TOP + h0.rect.y + h0.rect.h * 0.5),
+            MatrixHit::HeaderRow0 {
+                chunk_idx: 0,
+                col_idx: 1,
+            }
+        );
+
+        // WordCell 命中（有效格）与空槽忽略（返回 None）
+        let w_valid = lay
+            .word_cells
+            .iter()
+            .find(|c| c.chunk_idx == 2 && c.row_in_zone == 1)
+            .unwrap();
+        assert_eq!(
+            r.matrix_hit_test(
+                SHADOW_LEFT + w_valid.rect.x + w_valid.rect.w * 0.25,
+                SHADOW_TOP + w_valid.rect.y + w_valid.rect.h * 0.5,
+            ),
+            MatrixHit::WordCell {
+                chunk_idx: 2,
+                col_idx: 3,
+                row_in_zone: 1,
+            }
+        );
+        let w_empty = lay
+            .word_cells
+            .iter()
+            .find(|c| c.chunk_idx == 1 && c.row_in_zone == 1)
+            .unwrap();
+        assert_eq!(
+            r.matrix_hit_test(
+                SHADOW_LEFT + w_empty.rect.x + w_empty.rect.w * 0.5,
+                SHADOW_TOP + w_empty.rect.y + w_empty.rect.h * 0.5,
+            ),
+            MatrixHit::None
+        );
+
+        // CharCell 命中
+        let c_cell = &lay.char_cols[3].cells[2];
+        assert_eq!(
+            r.matrix_hit_test(
+                SHADOW_LEFT + c_cell.rect.x + c_cell.rect.w * 0.5,
+                SHADOW_TOP + c_cell.rect.y + c_cell.rect.h * 0.5,
+            ),
+            MatrixHit::CharCell {
+                col_idx: 3,
+                row_in_zone: 2,
+            }
+        );
+
+        // 单列滚动热区命中
+        let up_r = lay.char_cols[3].scroll_up_rect.expect("scroll up rect");
+        assert_eq!(
+            r.matrix_hit_test(
+                SHADOW_LEFT + up_r.x + up_r.w * 0.5,
+                SHADOW_TOP + up_r.y + up_r.h * 0.5,
+            ),
+            MatrixHit::ColScrollUp { col_idx: 3 }
+        );
+        let dn_r = lay.char_cols[3].scroll_down_rect.expect("scroll down rect");
+        assert_eq!(
+            r.matrix_hit_test(
+                SHADOW_LEFT + dn_r.x + dn_r.w * 0.5,
+                SHADOW_TOP + dn_r.y + dn_r.h * 0.5,
+            ),
+            MatrixHit::ColScrollDown { col_idx: 3 }
+        );
+    }
+
+    #[test]
+    fn matrix_spring_pill_interpolates_rect_and_respects_reduced_motion() {
+        let mut r = OtohaUiRenderer::new();
+        // 先聚焦在宽跨列词块 (chunk 2: cols 3..5)
+        r.update_matrix(sample_matrix_snapshot(MatrixZone::WordRows, 3, 0, 0, None), 0);
+        let wide_rect = r.matrix_layout().active_pill_rect.expect("wide pill");
+        assert_eq!(r.measure(0).needs_next_frame, 1);
+        assert_eq!(r.measure(250).needs_next_frame, 0);
+
+        // 切换到窄单字格 (col 3, row 0)：(x, y, w, h) 必须平滑插值而非瞬切
+        r.update_matrix(sample_matrix_snapshot(MatrixZone::CharRows, 3, 0, 0, None), 300);
+        let narrow_rect = r.matrix_layout().active_pill_rect.expect("narrow pill");
+        assert!(wide_rect.2 > narrow_rect.2 + 20.0);
+        assert!(narrow_rect.1 > wide_rect.1 + 20.0);
+
+        let mid = r.motion.matrix_pill_rect(340).expect("mid pill");
+        assert!(mid.1 > wide_rect.1 && mid.1 < narrow_rect.1, "y must interpolate");
+        assert!(mid.2 < wide_rect.2 && mid.2 > narrow_rect.2, "w must interpolate");
+        assert_eq!(r.measure(340).needs_next_frame, 1);
+        assert_eq!(r.measure(520).needs_next_frame, 0);
+
+        // reduced_motion == true：瞬切且零后续帧
+        r.set_config(RenderConfig {
+            reduced_motion: true,
+            ..RenderConfig::default()
+        });
+        r.update_matrix(sample_matrix_snapshot(MatrixZone::HeaderRow0, 0, 0, 0, None), 600);
+        let hdr_rect = r.matrix_layout().active_pill_rect.expect("header pill");
+        let snapped = r.motion.matrix_pill_rect(600).expect("snapped pill");
+        assert!((snapped.0 - hdr_rect.0).abs() < 0.01);
+        assert!((snapped.1 - hdr_rect.1).abs() < 0.01);
+        assert!((snapped.2 - hdr_rect.2).abs() < 0.01);
+        assert!((snapped.3 - hdr_rect.3).abs() < 0.01);
+        assert_eq!(r.measure(600).needs_next_frame, 0);
+
+        // 退出过渡：90ms Accelerate（ease-in）
+        r.set_config(RenderConfig {
+            reduced_motion: false,
+            ..RenderConfig::default()
+        });
+        r.update_matrix(MatrixSnapshot::default(), 700);
+        assert_eq!(r.measure(740).visible, 1);
+        assert_eq!(r.measure(800).visible, 0);
+    }
+
+    #[test]
+    fn matrix_renders_dark_and_light_themes_and_ghost_punct_safe() {
+        let mut r = OtohaUiRenderer::new();
+        r.set_config(RenderConfig {
+            theme: ThemeMode::Dark,
+            reduced_motion: true,
+            font_size_px: 17.5,
+            scale_factor: 2.0,
+            max_logical_w: DEFAULT_MAX_LOGICAL_W,
+        });
+        r.update_matrix(sample_matrix_snapshot(MatrixZone::WordRows, 3, 1, 0, Some("。")), 0);
+        let dark_pix = r.render_rgba(0).expect("dark matrix");
+        assert!(dark_pix.data().iter().skip(3).step_by(4).any(|&a| a >= 200));
+        let dark_bytes = dark_pix.data().to_vec();
+        save_pixmap_png(dark_pix, "matrix_dark.png");
+
+        r.set_config(RenderConfig {
+            theme: ThemeMode::Light,
+            reduced_motion: true,
+            font_size_px: 17.5,
+            scale_factor: 2.0,
+            max_logical_w: DEFAULT_MAX_LOGICAL_W,
+        });
+        r.update_matrix(sample_matrix_snapshot(MatrixZone::WordRows, 3, 1, 0, Some("。")), 10);
+        let light_pix = r.render_rgba(10).expect("light matrix");
+        assert!(light_pix.data().iter().skip(3).step_by(4).any(|&a| a >= 200));
+        assert_ne!(dark_bytes, light_pix.data(), "dark and light matrix frames must differ");
+        save_pixmap_png(light_pix, "matrix_light.png");
+
+        // C99 ABI ghost_punct NULL/空安全 + 单行渲染
+        unsafe {
+            let ui = otoha_ui_new();
+            otoha_ui_set_ghost_punct(ui, std::ptr::null(), 0);
+            let p = "，".as_bytes();
+            otoha_ui_set_ghost_punct(ui, p.as_ptr(), p.len());
+            let mut single = sample_snapshot("今天天气不错", "", 0);
+            single.candidates[0].ghost_punct = Some("。".into());
+            let renderer = &mut *ui;
+            renderer.update_snapshot(single, 100);
+            assert!(renderer.layout.candidates[0].ghost_punct.is_some());
+            let spix = renderer.render_rgba(100).expect("single line with ghost punct");
+            assert!(spix.data().iter().any(|&b| b > 0));
+            otoha_ui_free(ui);
+        }
+    }
+
+    #[test]
+    fn matrix_c99_ffi_round_trip() {
+        unsafe {
+            let ui = otoha_ui_new();
+            assert!(!ui.is_null());
+
+            let alt0 = [
+                OtohaUiUtf8Slice {
+                    ptr: "亡命".as_ptr(),
+                    len: "亡命".len(),
+                },
+                OtohaUiUtf8Slice {
+                    ptr: "王明".as_ptr(),
+                    len: "王明".len(),
+                },
+            ];
+            let chunks = [OtohaUiMatrixChunk {
+                col_start: 0,
+                col_end: 2,
+                current_text_ptr: "网名".as_ptr(),
+                current_text_len: "网名".len(),
+                min_margin: 0.1,
+                pinned: 0,
+                explicit_pin: 0,
+                alt_words: alt0.as_ptr(),
+                alt_word_count: alt0.len(),
+            }];
+            let c0_alts = [
+                OtohaUiUtf8Slice {
+                    ptr: "王".as_ptr(),
+                    len: "王".len(),
+                },
+                OtohaUiUtf8Slice {
+                    ptr: "往".as_ptr(),
+                    len: "往".len(),
+                },
+                OtohaUiUtf8Slice {
+                    ptr: "望".as_ptr(),
+                    len: "望".len(),
+                },
+                OtohaUiUtf8Slice {
+                    ptr: "汪".as_ptr(),
+                    len: "汪".len(),
+                },
+                OtohaUiUtf8Slice {
+                    ptr: "亡".as_ptr(),
+                    len: "亡".len(),
+                },
+            ];
+            let char_cols = [
+                OtohaUiMatrixCharCol {
+                    col_idx: 0,
+                    current_char_ptr: "网".as_ptr(),
+                    current_char_len: "网".len(),
+                    margin: 0.1,
+                    pinned: 0,
+                    scroll_offset: 0,
+                    alt_chars: c0_alts.as_ptr(),
+                    alt_char_count: c0_alts.len(),
+                },
+                OtohaUiMatrixCharCol {
+                    col_idx: 1,
+                    current_char_ptr: "名".as_ptr(),
+                    current_char_len: "名".len(),
+                    margin: 0.5,
+                    pinned: 0,
+                    scroll_offset: 0,
+                    alt_chars: std::ptr::null(),
+                    alt_char_count: 0,
+                },
+            ];
+            let state = OtohaUiMatrixState {
+                preedit_ptr: "wang'ming".as_ptr(),
+                preedit_len: "wang'ming".len(),
+                preedit_cursor: 9,
+                aux_up_ptr: std::ptr::null(),
+                aux_up_len: 0,
+                ghost_punct_ptr: "。".as_ptr(),
+                ghost_punct_len: "。".len(),
+                chunks: chunks.as_ptr(),
+                chunk_count: chunks.len(),
+                char_cols: char_cols.as_ptr(),
+                char_col_count: char_cols.len(),
+                word_row_count: 2,
+                visible_char_rows: 4,
+                focus_zone: 1,
+                focus_col_idx: 0,
+                focus_row_in_zone: 0,
+                low_margin_threshold: 0.35,
+                visible: 1,
+            };
+
+            let mut metrics = OtohaUiFrameMetrics::default();
+            let _ = otoha_ui_render_matrix(
+                ui,
+                &state,
+                100,
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+                &mut metrics,
+            );
+            assert_eq!(metrics.visible, 1);
+            assert!(metrics.buffer_w > 0 && metrics.buffer_h > 0);
+
+            let mut buf = vec![0u8; (metrics.buffer_w * metrics.buffer_h * 4) as usize];
+            let _ = otoha_ui_render_matrix_bgra(
+                ui,
+                350,
+                buf.as_mut_ptr(),
+                metrics.buffer_w,
+                metrics.buffer_h,
+                metrics.buffer_w * 4,
+            );
+            assert!(buf.iter().any(|&b| b > 0));
+
+            let hit = otoha_ui_matrix_hit_test(ui, 4.0, 4.0);
+            assert_eq!(hit.kind, OTOHA_UI_MATRIX_HIT_NONE);
+            assert!(!otoha_ui_matrix_set_hover(ui, &hit));
+
+            let cell_hit = OtohaUiMatrixHit {
+                kind: OTOHA_UI_MATRIX_HIT_CHAR_CELL,
+                chunk_idx: 0,
+                col_idx: 0,
+                row_in_zone: 1,
+            };
+            assert!(otoha_ui_matrix_set_hover(ui, &cell_hit));
+            assert!(!otoha_ui_matrix_set_hover(ui, &cell_hit));
+
+            otoha_ui_free(ui);
+        }
+    }
+
+    #[test]
+    fn bgra_ffi_rejects_overflow_under_stride_and_isize_max() {
+        assert_eq!(validate_bgra_buffer_len(0x4000_0000, 1, 0), None);
+        assert_eq!(validate_bgra_buffer_len(0x4000_0000, 1, 16), None);
+        assert_eq!(validate_bgra_buffer_len(10, 1, 39), None);
+        assert_eq!(validate_bgra_buffer_len(10, 1, 40), Some(40));
+        assert_eq!(validate_bgra_buffer_len(u32::MAX / 4, u32::MAX, u32::MAX - 3), None);
+        assert_eq!(validate_bgra_buffer_len(0x8000_0000 / 4, u32::MAX, u32::MAX), None);
+
+        unsafe {
+            let ui = otoha_ui_new();
+            let mut dummy = [0u8; 64];
+            assert!(!otoha_ui_render_bgra(ui, 0, dummy.as_mut_ptr(), 0x4000_0000, 1, 0));
+            assert!(!otoha_ui_render_bgra(ui, 0, dummy.as_mut_ptr(), 0x4000_0000, 1, 16));
+            assert!(!otoha_ui_render_matrix_bgra(ui, 0, dummy.as_mut_ptr(), 0x4000_0000, 1, 0));
+            assert!(!otoha_ui_render_matrix_bgra(ui, 0, dummy.as_mut_ptr(), 0x4000_0000, 1, 16));
+            assert!(!otoha_ui_render_matrix_bgra(
+                ui,
+                0,
+                dummy.as_mut_ptr(),
+                1000,
+                u32::MAX,
+                u32::MAX
+            ));
+
+            let col = OtohaUiMatrixCharCol {
+                col_idx: 0,
+                current_char_ptr: "网".as_ptr(),
+                current_char_len: "网".len(),
+                margin: 0.5,
+                pinned: 0,
+                scroll_offset: u32::MAX,
+                alt_chars: std::ptr::null(),
+                alt_char_count: 0,
+            };
+            let state = OtohaUiMatrixState {
+                preedit_ptr: "wang".as_ptr(),
+                preedit_len: "wang".len(),
+                preedit_cursor: 4,
+                aux_up_ptr: std::ptr::null(),
+                aux_up_len: 0,
+                ghost_punct_ptr: std::ptr::null(),
+                ghost_punct_len: 0,
+                chunks: std::ptr::null(),
+                chunk_count: 0,
+                char_cols: &col,
+                char_col_count: 1,
+                word_row_count: 0,
+                visible_char_rows: 4,
+                focus_zone: 0,
+                focus_col_idx: 0,
+                focus_row_in_zone: 0,
+                low_margin_threshold: 0.35,
+                visible: 1,
+            };
+            let mut metrics = OtohaUiFrameMetrics::default();
+            assert!(!otoha_ui_render_matrix(
+                ui,
+                &state,
+                0,
+                dummy.as_mut_ptr(),
+                0x4000_0000,
+                1,
+                0,
+                &mut metrics
+            ));
+            assert_eq!(metrics.visible, 1);
+            assert!(!otoha_ui_render_matrix(
+                ui,
+                &state,
+                0,
+                dummy.as_mut_ptr(),
+                1000,
+                u32::MAX,
+                u32::MAX,
+                &mut metrics
+            ));
+            otoha_ui_free(ui);
+        }
+    }
+
+    #[test]
+    fn matrix_scrolled_right_ghost_punct_fits_inside_panel_w() {
+        let mut r = OtohaUiRenderer::new();
+        r.set_config(RenderConfig {
+            theme: ThemeMode::Dark,
+            reduced_motion: true,
+            font_size_px: 20.0,
+            scale_factor: 1.0,
+            max_logical_w: 360.0,
+        });
+        let count = 12usize;
+        let chunks = (0..count)
+            .map(|i| MatrixChunkInput {
+                col_start: i,
+                col_end: i + 1,
+                current_text: "汉".into(),
+                min_margin: 0.8,
+                pinned: false,
+                explicit_pin: false,
+                alt_words: vec![],
+            })
+            .collect();
+        let char_cols = (0..count)
+            .map(|i| MatrixCharColInput {
+                col_idx: i,
+                current_char: "汉".into(),
+                margin: 0.8,
+                pinned: false,
+                scroll_offset: 0,
+                alt_chars: vec!["韩".into(), "寒".into()],
+            })
+            .collect();
+        let snap = MatrixSnapshot {
+            preedit: "han".into(),
+            preedit_cursor: Some(3),
+            aux_up: String::new(),
+            ghost_punct: Some("。！".into()),
+            chunks,
+            char_cols,
+            word_row_count: 0,
+            visible_char_rows: 2,
+            focus_zone: MatrixZone::HeaderRow0,
+            focus_col_idx: count - 1,
+            focus_row_in_zone: 0,
+            low_margin_threshold: 0.35,
+            visible: true,
+        };
+        r.update_matrix(snap, 0);
+        let lay = r.matrix_layout();
+        assert!(lay.has_left_overflow, "expected left overflow when focused on last col");
+        assert!(!lay.has_right_overflow, "expected no right overflow when focused on last col");
+        assert!(lay.ghost_punct.is_some(), "expected ghost punct to be laid out");
+        assert!(
+            lay.header_card_rect.x + lay.header_card_rect.w <= lay.panel_w,
+            "header_card_rect ({} + {}) must fit within panel_w ({})",
+            lay.header_card_rect.x,
+            lay.header_card_rect.w,
+            lay.panel_w
+        );
+        assert!(
+            lay.char_well_rect.x + lay.char_well_rect.w <= lay.panel_w,
+            "char_well_rect ({} + {}) must fit within panel_w ({})",
+            lay.char_well_rect.x,
+            lay.char_well_rect.w,
+            lay.panel_w
+        );
+    }
+
+    #[test]
+    fn matrix_scroll_offset_u32_max_clamps_without_overflow() {
+        let mut r = OtohaUiRenderer::new();
+        r.set_config(RenderConfig {
+            reduced_motion: true,
+            ..RenderConfig::default()
+        });
+        let mut snap = sample_matrix_snapshot(MatrixZone::CharRows, 3, 0, 0, None);
+        snap.char_cols[3].scroll_offset = usize::MAX;
+        r.update_matrix(snap, 0);
+        let lay = r.matrix_layout();
+        let col3 = lay.char_cols.iter().find(|c| c.col_idx == 3).expect("col 3");
+        assert!(col3.can_scroll_up);
+        assert!(!col3.can_scroll_down);
+        assert!(col3.cells.iter().all(|c| c.text.is_none()));
+
+        // C99 FFI path with u32::MAX
+        unsafe {
+            let ui = otoha_ui_new();
+            let alts = [OtohaUiUtf8Slice {
+                ptr: "网".as_ptr(),
+                len: "网".len(),
+            }];
+            let col = OtohaUiMatrixCharCol {
+                col_idx: 0,
+                current_char_ptr: "网".as_ptr(),
+                current_char_len: "网".len(),
+                margin: 0.2,
+                pinned: 0,
+                scroll_offset: u32::MAX,
+                alt_chars: alts.as_ptr(),
+                alt_char_count: alts.len(),
+            };
+            let state = OtohaUiMatrixState {
+                preedit_ptr: "wang".as_ptr(),
+                preedit_len: "wang".len(),
+                preedit_cursor: 4,
+                aux_up_ptr: std::ptr::null(),
+                aux_up_len: 0,
+                ghost_punct_ptr: std::ptr::null(),
+                ghost_punct_len: 0,
+                chunks: std::ptr::null(),
+                chunk_count: 0,
+                char_cols: &col,
+                char_col_count: 1,
+                word_row_count: 0,
+                visible_char_rows: 3,
+                focus_zone: 2,
+                focus_col_idx: 0,
+                focus_row_in_zone: 0,
+                low_margin_threshold: 0.35,
+                visible: 1,
+            };
+            otoha_ui_update_matrix(ui, &state, 0);
+            let renderer = &*ui;
+            assert_eq!(renderer.matrix_snapshot.char_cols[0].scroll_offset, 1);
+            assert!(!renderer.matrix_layout().char_cols[0].can_scroll_down);
+            otoha_ui_free(ui);
+        }
+    }
+
+    #[test]
+    fn matrix_expand_transition_clips_interior_geometry_to_animated_bounds() {
+        let mut r = OtohaUiRenderer::new();
+        r.set_config(RenderConfig {
+            theme: ThemeMode::Dark,
+            reduced_motion: false,
+            font_size_px: 17.5,
+            scale_factor: 1.0,
+            max_logical_w: DEFAULT_MAX_LOGICAL_W,
+        });
+        // Start with a short single-line panel so matrix expands taller.
+        r.update_snapshot(sample_snapshot("今天天气不错", "", 0), 0);
+        let single_h = r.motion.panel_h.value(0);
+        r.update_matrix(
+            sample_matrix_snapshot(MatrixZone::CharRows, 0, 0, 0, Some("。")),
+            10,
+        );
+        let target_h = r.matrix_layout().panel_h;
+        let (anim_w, anim_h) = r.motion.matrix_panel_size(10);
+        assert!(anim_h < target_h - 20.0, "expected animated height ({anim_h}) < target ({target_h}), single_h={single_h}");
+
+        let entrance_dy = r.motion.entrance_offset_y(10);
+        let pix = r.render_rgba(10).expect("expanding matrix frame");
+        let panel_bottom_y = (SHADOW_TOP + entrance_dy + anim_h).ceil() as usize;
+        // Shadow fades softly below the panel; there must be no sharp opaque interior card pixels
+        // (panel_bg / sunken_well / border) past panel_bottom_y + 1.
+        let w = pix.width() as usize;
+        let h = pix.height() as usize;
+        let check_y_start = (panel_bottom_y + 2).min(h);
+        let panel_x_start = SHADOW_LEFT.ceil() as usize;
+        let panel_x_end = (SHADOW_LEFT + anim_w).floor().min(w as f32) as usize;
+        let mut max_alpha_below = 0u8;
+        let mut non_shadow_rgb_count = 0usize;
+        for y in check_y_start..h {
+            for x in panel_x_start..panel_x_end {
+                let off = (y * w + x) * 4;
+                let (pr, pg, pb, pa) = (
+                    pix.data()[off],
+                    pix.data()[off + 1],
+                    pix.data()[off + 2],
+                    pix.data()[off + 3],
+                );
+                max_alpha_below = max_alpha_below.max(pa);
+                if pr > 0 || pg > 0 || pb > 0 {
+                    non_shadow_rgb_count += 1;
+                }
+            }
+        }
+        assert_eq!(
+            non_shadow_rgb_count, 0,
+            "unexpected unclipped non-shadow pixels below animated panel bottom (y>={check_y_start}): count={non_shadow_rgb_count}, max_alpha={max_alpha_below}"
+        );
+        assert!(
+            max_alpha_below < 140,
+            "unexpected opaque unclipped geometry below animated panel bottom (y>={check_y_start}): max alpha={max_alpha_below}"
+        );
+    }
+
+    #[test]
+    fn update_matrix_resets_single_line_hovered_hit() {
+        let mut r = OtohaUiRenderer::new();
+        r.set_config(RenderConfig {
+            reduced_motion: true,
+            ..RenderConfig::default()
+        });
+        r.update_snapshot(sample_snapshot("今天天气不错", "", 0), 0);
+        assert!(r.set_hover(2));
+        assert_eq!(r.hovered_hit, 2);
+
+        r.update_matrix(sample_matrix_snapshot(MatrixZone::HeaderRow0, 0, 0, 0, None), 10);
+        assert_eq!(r.hovered_hit, -1);
+
+        r.update_snapshot(sample_snapshot("今天天气不错", "", 0), 20);
+        assert_eq!(r.hovered_hit, -1);
+    }
+
+    #[test]
+    fn panel_asymmetric_spring_and_pill_underdamped_bounce() {
+        let mut r = OtohaUiRenderer::new();
+        r.update_snapshot(sample_snapshot("今天", "", 0), 0);
+        let w_short = r.layout.panel_w;
+        assert_eq!(r.measure(200).needs_next_frame, 0);
+
+        // 变宽采用更高刚度（快速撑开）且严格零过冲
+        let mut s_long = sample_snapshot("今天天气确实非常晴朗舒适", "", 0);
+        s_long.preedit = "jin'tian'tian'qi'que'shi'fei'chang'qing'lang'shu'shi".into();
+        s_long.preedit_cursor = Some(s_long.preedit.len());
+        r.update_snapshot(s_long.clone(), 300);
+        let w_long = r.layout.panel_w;
+        assert!(w_long > w_short + 60.0);
+        let expand_frac_30 = (r.motion.panel_w.value(330) - w_short) / (w_long - w_short);
+        for dt in (10..=260).step_by(10) {
+            assert!(
+                r.motion.panel_w.value(300 + dt) <= w_long + 0.01,
+                "panel width must never overshoot at dt={dt}"
+            );
+        }
+
+        // 等收敛后缩回短句：变窄采用较柔和刚度且零过冲
+        assert_eq!(r.measure(700).needs_next_frame, 0);
+        r.update_snapshot(sample_snapshot("今天", "", 0), 800);
+        let shrink_frac_30 = (w_long - r.motion.panel_w.value(830)) / (w_long - w_short);
+        assert!(
+            expand_frac_30 > shrink_frac_30 + 0.10,
+            "expected faster expand ({expand_frac_30:.3}) than shrink ({shrink_frac_30:.3})"
+        );
+        for dt in (10..=260).step_by(10) {
+            assert!(
+                r.motion.panel_w.value(800 + dt) >= w_short - 0.01,
+                "panel shrink must never undershoot at dt={dt}"
+            );
+        }
+
+        // 焦点胶囊切选（0 -> 2）：轻微欠阻尼带 ~1–2px 细腻回弹余韵，横移中左侧竖条微压缩，随后收敛
+        assert_eq!(r.measure(1200).needs_next_frame, 0);
+        let pill0_x = r.layout.candidates[0].rect.x;
+        let pill2_x = r.layout.candidates[2].rect.x;
+        assert!(pill2_x > pill0_x + 40.0);
+        r.update_snapshot(sample_snapshot("今天", "", 2), 1300);
+
+        let mut max_overshoot = 0.0_f32;
+        let mut min_accent_scale = 1.0_f32;
+        for dt in (5..=220).step_by(5) {
+            let x = r.motion.pill_x.value(1300 + dt);
+            max_overshoot = max_overshoot.max(x - pill2_x);
+            min_accent_scale = min_accent_scale.min(r.motion.pill_accent_height_scale(1300 + dt));
+        }
+        assert!(
+            max_overshoot > 0.3 && max_overshoot < 4.5,
+            "expected subtle ~1-2px overshoot on pill switch, got {max_overshoot:.3}px"
+        );
+        assert!(
+            min_accent_scale < 0.96,
+            "expected accent bar vertical compression during horizontal glide, got {min_accent_scale:.3}"
+        );
+        assert!((r.motion.pill_accent_height_scale(1600) - 1.0).abs() < 1e-3);
+        assert_eq!(r.measure(1600).needs_next_frame, 0);
+    }
+
+    #[test]
+    fn prefix_revision_triggers_subtle_diff_glow_without_matching_tail() {
+        // 1) 字数增长与同字数音节补全命中前文改写；支持多段独立高亮且过滤整句错位
+        let rev_near = compute_prefix_revision("我在公园", "我在公元前").unwrap();
+        assert_eq!(rev_near.active_spans().len(), 1);
+        let (s, e) = rev_near.active_spans()[0];
+        assert_eq!(&"我在公元前"[s..e], "元");
+        assert_eq!(rev_near.dist_from_end, 1);
+        assert_eq!(compute_prefix_revision("我在公园", "我在公园里"), None);
+        assert_eq!(compute_prefix_revision("我园", "你元前"), None);
+
+        let mid_dist = compute_prefix_revision("我去找网名开护", "我去找王明开会").unwrap();
+        let (ms, me) = mid_dist.active_spans()[0];
+        assert_eq!(&"我去找王明开会"[ms..me], "王明");
+        assert_eq!(mid_dist.dist_from_end, 2);
+
+        // 两处不连续改写（中间隔着未变动的「其实」）拆为 2 个独立段，不误伤中间字符
+        let multi =
+            compute_prefix_revision("这个公式其实今天非常猛列", "这个攻势其实明天非常猛烈")
+                .unwrap();
+        assert_eq!(multi.active_spans().len(), 2);
+        let (s0, e0) = multi.active_spans()[0];
+        let (s1, e1) = multi.active_spans()[1];
+        assert_eq!(&"这个攻势其实明天非常猛烈"[s0..e0], "攻势");
+        assert_eq!(&"这个攻势其实明天非常猛烈"[s1..e1], "明");
+        assert_eq!(multi.dist_from_end, 8);
+
+        // 2) 0ms 即时同步触发 + 按距离梯度缩放 + 同位置 280ms 防反复重燃
+        let mut r = OtohaUiRenderer::new();
+        let push_typing = |r: &mut OtohaUiRenderer, pre: &str, top1: &str, t: u64| {
+            let mut snap = sample_snapshot(top1, "", 0);
+            snap.preedit = pre.into();
+            snap.preedit_cursor = Some(snap.preedit.len());
+            r.update_snapshot(snap, t);
+        };
+
+        // 紧贴光标（dist == 1）：0ms 即时极淡底纹，零垂直跳动
+        push_typing(&mut r, "wo'zai'gong'yuan'qia", "我在公园洽", 0);
+        push_typing(&mut r, "wo'zai'gong'yuan'qian", "我在公元前", 200);
+        let near_diff = r.motion.diff_anim.expect("dist=1 should trigger immediately at 0ms");
+        assert_eq!(near_diff.start_ms, 200);
+        assert_eq!(near_diff.lift_px, 0.0);
+        assert_eq!(near_diff.glyph_alpha(230), 1.0);
+        assert!(near_diff.glow_peak_mul < 0.35);
+
+        // 远端翻盘（dist >= 4）：0ms 立刻清晰亮起「权力」，随后 280ms 内同一位置来回拉锯不重燃闪烁
+        push_typing(&mut r, "ve'ge'qr'li'ru'go'de", "这个圈里如果得", 600);
+        push_typing(&mut r, "ve'ge'qr'li'ru'go'de'bu", "这个权力如果得不", 680);
+        let far_diff = r.motion.diff_anim.expect("far revision must trigger immediately at 0ms");
+        assert_eq!(far_diff.start_ms, 680);
+        let (ds, de) = far_diff.active_spans()[0];
+        assert_eq!(&"这个权力如果得不"[ds..de], "权力");
+        assert!(far_diff.lift_px > 2.0);
+        assert!(far_diff.glow_peak_mul > near_diff.glow_peak_mul * 3.0);
+
+        // +80ms 后同一位置「权力 -> 权利 -> 权力」拉锯：沿用首次动效不重复闪烁重启
+        push_typing(&mut r, "ve'ge'qr'li'ru'go'de'bu'dc", "这个权利如果得不到", 760);
+        push_typing(&mut r, "ve'ge'qr'li'ru'go'de'bu'dc'yz", "这个权力如果得不到有", 840);
+        assert_eq!(
+            r.motion.diff_anim.unwrap().start_ms,
+            680,
+            "same-span oscillation within 280ms must not re-trigger flicker"
+        );
+        assert_eq!(r.measure(1020).needs_next_frame, 0);
+    }
+
+    #[test]
+    fn matrix_spring_momentum_scroll_slide_and_scratch_reuse() {
+        let mut r = OtohaUiRenderer::new();
+        r.set_config(RenderConfig {
+            theme: ThemeMode::Dark,
+            reduced_motion: false,
+            font_size_px: 17.5,
+            scale_factor: 1.0,
+            max_logical_w: DEFAULT_MAX_LOGICAL_W,
+        });
+
+        // 短单行切入较宽矩阵触发展开裁切，验证离屏 Pixmap/Mask 跨帧复用零重分配
+        let mut short_single = sample_snapshot("我去", "", 0);
+        short_single.preedit = "wo'qu".into();
+        short_single.preedit_cursor = Some(short_single.preedit.len());
+        short_single.candidates.truncate(2);
+        r.update_snapshot(short_single, 0);
+        r.update_matrix(sample_matrix_snapshot(MatrixZone::WordRows, 3, 0, 0, None), 20);
+        let _ = r.render_rgba(25).expect("expanding frame 1");
+        let layer_ptr1 = r.scratch_layer.as_ref().expect("scratch_layer").data().as_ptr();
+        let mask_ptr1 = r.scratch_mask.as_ref().expect("scratch_mask").data().as_ptr();
+        let _ = r.render_rgba(35).expect("expanding frame 2");
+        let layer_ptr2 = r.scratch_layer.as_ref().expect("scratch_layer").data().as_ptr();
+        let mask_ptr2 = r.scratch_mask.as_ref().expect("scratch_mask").data().as_ptr();
+        assert_eq!(layer_ptr1, layer_ptr2, "scratch_layer must be reused across frames");
+        assert_eq!(mask_ptr1, mask_ptr2, "scratch_mask must be reused across frames");
+
+        // 连续方向键切格：在途变向继承速度，且单列滚动触发纵向微滑
+        r.update_matrix(sample_matrix_snapshot(MatrixZone::CharRows, 3, 0, 0, None), 300);
+        let mid_v = r.motion.matrix_pill.y.velocity(325);
+        assert!(mid_v.abs() > 50.0, "expected non-zero velocity mid-flight");
+        r.update_matrix(sample_matrix_snapshot(MatrixZone::CharRows, 3, 1, 1, None), 325);
+        assert!(
+            r.motion.matrix_pill.y.velocity(325).abs() > 50.0,
+            "velocity must be preserved on mid-flight retarget"
+        );
+        assert!(
+            r.motion.matrix_col_scroll_offset_y(3, 330).abs() > 1.0,
+            "column scroll should trigger subtle vertical slide"
+        );
+        assert_eq!(r.measure(600).needs_next_frame, 0);
+
+        // 矩阵切回单行：从矩阵高度平滑折回而非瞬切或重走 35% 淡入
+        let matrix_h = r.matrix_layout().panel_h;
+        r.update_snapshot(sample_snapshot("今天天气不错", "", 0), 650);
+        let single_h = r.layout.panel_h;
+        assert!(matrix_h > single_h + 40.0);
+        assert!(
+            r.motion.panel_h.value(655) > single_h + 20.0,
+            "returning from matrix should smoothly animate height from matrix_h"
+        );
+        assert!(
+            (r.motion.entrance_alpha(650) - 1.0).abs() < 0.01,
+            "returning from matrix must stay opaque without fade flash"
+        );
+    }
+
+    #[test]
+    fn hover_crossfade_caret_pulse_and_exit_reason_semantics() {
+        let mut r = OtohaUiRenderer::new();
+        r.update_snapshot(sample_snapshot("今天天气不错", "", 0), 0);
+        assert!(r.motion.caret_pulse_intensity(30) > 0.2);
+        assert_eq!(r.motion.caret_pulse_intensity(160), 0.0);
+        assert_eq!(r.measure(200).needs_next_frame, 0);
+
+        // 悬停 85ms 交叉淡入淡出
+        assert!(r.set_hover_at(1, 300));
+        assert_eq!(r.measure(330).needs_next_frame, 1);
+        assert!(r.set_hover_at(2, 330));
+        let overlays = r.motion.hover_overlays(350);
+        assert!(overlays[0].is_some() && overlays[1].is_some(), "expected fading + active hover overlays");
+        assert_eq!(r.measure(450).needs_next_frame, 0);
+
+        // Commit 退场：65ms 轻上浮（offset_y < 0），且单次生效后自动复位为 Cancel
+        r.set_next_exit_reason(ExitReason::Commit);
+        r.update_snapshot(PanelSnapshot::default(), 500);
+        assert!(
+            r.motion.entrance_offset_y(530) < -0.1,
+            "commit exit should lift slightly upward"
+        );
+        assert_eq!(r.measure(575).visible, 0);
+
+        // 下一次默认 Cancel 退场：75ms 轻沉（offset_y > 0）
+        r.update_snapshot(sample_snapshot("今天天气不错", "", 0), 700);
+        let _ = r.measure(900);
+        r.update_snapshot(PanelSnapshot::default(), 950);
+        assert!(
+            r.motion.entrance_offset_y(985) > 0.3,
+            "cancel exit should sink slightly downward"
+        );
+        assert_eq!(r.measure(1035).visible, 0);
     }
 }

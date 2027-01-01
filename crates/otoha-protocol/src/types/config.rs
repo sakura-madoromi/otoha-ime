@@ -42,6 +42,15 @@ fn default_double_pinyin_preedit_mode() -> String {
 fn default_candidate_page_size() -> usize {
     7
 }
+fn default_chunk_grid_trigger_key() -> String {
+    "ctrl_down".to_owned()
+}
+fn default_chunk_low_margin_threshold() -> f32 {
+    0.35
+}
+fn default_auto_punct_commit_key() -> String {
+    "ctrl_enter".to_owned()
+}
 fn default_punct_auto_commit_keys() -> Vec<String> {
     vec![
         ",".into(),
@@ -68,6 +77,19 @@ pub enum BracePunctMode {
     DoubleCorner,
     /// 始终保持半角花括号 {}
     Halfwidth,
+}
+
+/// 二维多粒度词组修订矩阵内按 `Enter` 确认单元格后的重预测策略。
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts-export", ts(rename_all = "snake_case"))]
+pub enum ChunkRepredictMode {
+    /// 默认锁定 `0..=当前格右界` 并仅约束重解码右侧未锁区间
+    #[default]
+    LockLeftAuto,
+    /// 仅静态替换当前单元格，手动触发重预测
+    Explicit,
 }
 
 /// Rust 原生快捷输入工具开关。
@@ -168,6 +190,12 @@ pub struct RuntimeConfig {
     /// 是否启用全拼简码与简全混拼词图还音（仅影响全拼方案）
     #[serde(default = "default_true")]
     pub abbr_pinyin_enabled: bool,
+    /// V2.1 11-bit 模糊音掩码（bit 0..10 依次对应 z/zh, c/ch, s/sh, l/n, f/h, r/l, an/ang, en/eng, in/ing, ian/iang, uan/uang）
+    #[serde(default)]
+    pub fuzzy_pinyin_mask: u16,
+    /// V2.1 全拼 1-edit 键盘邻键容错开关（仅全拼模型生效，双拼下自动屏蔽）
+    #[serde(default)]
+    pub typo_1edit_enabled: bool,
     #[serde(default = "default_sentence_cycle_key")]
     #[cfg_attr(feature = "ts-export", ts(type = "\"tab\" | \"grave\" | \"off\""))]
     pub sentence_cycle_key: String,
@@ -209,6 +237,38 @@ pub struct RuntimeConfig {
     /// 是否为神经预测候选词绘制底线下划线标识（默认开启）
     #[serde(default = "default_true")]
     pub candidate_underline: bool,
+    /// 是否启用音节对齐的二维多粒度词组修订矩阵（默认开启）
+    #[serde(default = "default_true")]
+    pub chunk_grid_enabled: bool,
+    /// 展开二维修订矩阵的触发快捷键：`ctrl_down` | `tab` | `down` | `shift_tab` | `off`
+    #[serde(default = "default_chunk_grid_trigger_key")]
+    #[cfg_attr(
+        feature = "ts-export",
+        ts(type = "\"ctrl_down\" | \"tab\" | \"down\" | \"shift_tab\" | \"off\"")
+    )]
+    pub chunk_grid_trigger_key: String,
+    /// 二维修订矩阵内确认单元格后的重预测策略：`lock_left_auto` | `explicit`
+    #[serde(default)]
+    pub chunk_repredict_mode: ChunkRepredictMode,
+    /// 展开矩阵时视为低置信度提示/优先定位的逐字分差阈值（范围 `0.0..=5.0`，默认 `0.35`）
+    #[serde(default = "default_chunk_low_margin_threshold")]
+    pub chunk_low_margin_threshold: f32,
+    /// 预留：是否启用自动断句加标点上屏（待加载含 `auto_punct_v1` 能力的模型后生效，默认关闭）
+    #[serde(default)]
+    pub auto_punct_enabled: bool,
+    /// 预留：自动断句加标点上屏触发快捷键：`ctrl_enter` | `shift_space` | `off`
+    #[serde(default = "default_auto_punct_commit_key")]
+    #[cfg_attr(
+        feature = "ts-export",
+        ts(type = "\"ctrl_enter\" | \"shift_space\" | \"off\"")
+    )]
+    pub auto_punct_commit_key: String,
+    /// 预留：是否在候选窗预览半透明幽灵标点（默认开启，仅在自动标点激活时生效）
+    #[serde(default = "default_true")]
+    pub auto_punct_ghost_preview: bool,
+    /// 派生只读标志：当前活跃模型包是否声明并携带 `auto_punct_v1` 标点权重（随模型切换刷新）
+    #[serde(default)]
+    pub model_supports_auto_punct: bool,
     #[serde(default)]
     pub tools_enabled: ToolsConfig,
     #[serde(default = "default_true")]
@@ -285,6 +345,8 @@ impl Default for RuntimeConfig {
             max_word_candidates: default_max_words(),
             partial_completion_enabled: true,
             abbr_pinyin_enabled: true,
+            fuzzy_pinyin_mask: 0,
+            typo_1edit_enabled: false,
             sentence_cycle_key: default_sentence_cycle_key(),
             sentence_cycle_diff_badge: true,
             sentence_cycle_hint_margin: default_sentence_cycle_hint_margin(),
@@ -299,6 +361,14 @@ impl Default for RuntimeConfig {
             candidate_page_size: default_candidate_page_size(),
             double_pinyin_preedit_mode: default_double_pinyin_preedit_mode(),
             candidate_underline: true,
+            chunk_grid_enabled: true,
+            chunk_grid_trigger_key: default_chunk_grid_trigger_key(),
+            chunk_repredict_mode: ChunkRepredictMode::default(),
+            chunk_low_margin_threshold: default_chunk_low_margin_threshold(),
+            auto_punct_enabled: false,
+            auto_punct_commit_key: default_auto_punct_commit_key(),
+            auto_punct_ghost_preview: true,
+            model_supports_auto_punct: false,
             tools_enabled: ToolsConfig::default(),
             stats_enabled: true,
             learning_enabled: true,
@@ -352,6 +422,7 @@ impl RuntimeConfig {
         }
         self.second_sentence_margin = self.second_sentence_margin.clamp(0.0, 3.0);
         self.max_word_candidates = self.max_word_candidates.clamp(0, 8);
+        self.fuzzy_pinyin_mask &= 0x07FF;
         let cycle_key = self.sentence_cycle_key.trim().to_ascii_lowercase();
         self.sentence_cycle_key = match cycle_key.as_str() {
             "tab" | "grave" | "off" => cycle_key,
@@ -368,6 +439,20 @@ impl RuntimeConfig {
             _ => default_double_pinyin_preedit_mode(),
         };
         self.candidate_page_size = self.candidate_page_size.clamp(3, 9);
+        let grid_key = self.chunk_grid_trigger_key.trim().to_ascii_lowercase();
+        self.chunk_grid_trigger_key = match grid_key.as_str() {
+            "ctrl_down" | "tab" | "down" | "shift_tab" | "off" => grid_key,
+            _ => default_chunk_grid_trigger_key(),
+        };
+        if !self.chunk_low_margin_threshold.is_finite() {
+            self.chunk_low_margin_threshold = default_chunk_low_margin_threshold();
+        }
+        self.chunk_low_margin_threshold = self.chunk_low_margin_threshold.clamp(0.0, 5.0);
+        let punct_key = self.auto_punct_commit_key.trim().to_ascii_lowercase();
+        self.auto_punct_commit_key = match punct_key.as_str() {
+            "ctrl_enter" | "shift_space" | "off" => punct_key,
+            _ => default_auto_punct_commit_key(),
+        };
         let allowed_puncts = [",", ".", ";", ":", "!", "?", "\\", "^"];
         let mut kept_puncts = Vec::new();
         for k in &self.punct_auto_commit_keys {
@@ -495,6 +580,12 @@ impl RuntimeConfig {
         if let Some(v) = patch.abbr_pinyin_enabled {
             self.abbr_pinyin_enabled = v;
         }
+        if let Some(v) = patch.fuzzy_pinyin_mask {
+            self.fuzzy_pinyin_mask = v;
+        }
+        if let Some(v) = patch.typo_1edit_enabled {
+            self.typo_1edit_enabled = v;
+        }
         if let Some(v) = patch.sentence_cycle_key {
             self.sentence_cycle_key = v;
         }
@@ -536,6 +627,27 @@ impl RuntimeConfig {
         }
         if let Some(v) = patch.candidate_underline {
             self.candidate_underline = v;
+        }
+        if let Some(v) = patch.chunk_grid_enabled {
+            self.chunk_grid_enabled = v;
+        }
+        if let Some(v) = patch.chunk_grid_trigger_key {
+            self.chunk_grid_trigger_key = v;
+        }
+        if let Some(v) = patch.chunk_repredict_mode {
+            self.chunk_repredict_mode = v;
+        }
+        if let Some(v) = patch.chunk_low_margin_threshold {
+            self.chunk_low_margin_threshold = v;
+        }
+        if let Some(v) = patch.auto_punct_enabled {
+            self.auto_punct_enabled = v;
+        }
+        if let Some(v) = patch.auto_punct_commit_key {
+            self.auto_punct_commit_key = v;
+        }
+        if let Some(v) = patch.auto_punct_ghost_preview {
+            self.auto_punct_ghost_preview = v;
         }
         if let Some(v) = patch.tools_enabled {
             self.tools_enabled = v;
@@ -743,6 +855,12 @@ pub struct ConfigPatch {
     #[cfg_attr(feature = "ts-export", ts(optional))]
     pub abbr_pinyin_enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-export", ts(optional))]
+    pub fuzzy_pinyin_mask: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-export", ts(optional))]
+    pub typo_1edit_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-export", ts(optional, type = "\"tab\" | \"grave\" | \"off\""))]
     pub sentence_cycle_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -784,6 +902,36 @@ pub struct ConfigPatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-export", ts(optional))]
     pub candidate_underline: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-export", ts(optional))]
+    pub chunk_grid_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        feature = "ts-export",
+        ts(
+            optional,
+            type = "\"ctrl_down\" | \"tab\" | \"down\" | \"shift_tab\" | \"off\""
+        )
+    )]
+    pub chunk_grid_trigger_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-export", ts(optional))]
+    pub chunk_repredict_mode: Option<ChunkRepredictMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-export", ts(optional))]
+    pub chunk_low_margin_threshold: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-export", ts(optional))]
+    pub auto_punct_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        feature = "ts-export",
+        ts(optional, type = "\"ctrl_enter\" | \"shift_space\" | \"off\"")
+    )]
+    pub auto_punct_commit_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-export", ts(optional))]
+    pub auto_punct_ghost_preview: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-export", ts(optional))]
     pub tools_enabled: Option<ToolsConfig>,

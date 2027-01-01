@@ -88,6 +88,13 @@ otohactl doctor
 - **其他 Wayland 合成器（如 GNOME Wayland、Hyprland / Sway 等）**：自动回退到 Fcitx5 经典无动效界面，不影响正常打字。
 :::
 
+::: warning KDE Plasma 6 Wayland 请勿保留旧式 `QT_IM_MODULE=fcitx`
+如果你曾按旧教程在 `/etc/environment` 中写入过 `QT_IM_MODULE=fcitx`，它会覆盖 `QT_IM_MODULES=wayland;fcitx`，导致微信等 Qt6 原生 Wayland 软件强行退回 Fcitx5 D-Bus 客户端自绘白框，丢失 Fluent 2 皮肤、神经预测下划线与输入框上下文。
+
+- 推荐从 `/etc/environment` 移除 `QT_IM_MODULE=fcitx`（保留 `QT_IM_MODULES=wayland;fcitx` 与 `XMODIFIERS=@im=fcitx`）后注销重登；
+- 运行 `otohactl doctor` 可自动检测此项冲突，单应用覆写方法详见 [常见问题与排障](/guide/faq#为什么在-kde-wayland-下的微信等-qt-软件里变成简陋白框、没有神经下划线)。
+:::
+
 ## 4. 升级与卸载
 
 ### 升级程序与模型

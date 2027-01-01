@@ -680,3 +680,518 @@ pub(in crate::engine::neural::backend::native) fn apply_rope_vec(v: &mut [f32], 
     }
 }
 
+/// 向量化编码器 `x0_residual` 混合：`x[i] = lx * x[i] + l0 * x0[i]`。
+pub(in crate::engine::neural::backend::native) fn blend_x0_residual_simd(
+    arch: Arch,
+    x: &mut [f32],
+    x0: &[f32],
+    lx: f32,
+    l0: f32,
+) {
+    struct Kernel<'a> {
+        x: &'a mut [f32],
+        x0: &'a [f32],
+        lx: f32,
+        l0: f32,
+    }
+    impl WithSimd for Kernel<'_> {
+        type Output = ();
+        #[inline(always)]
+        fn with_simd<S: Simd>(self, simd: S) {
+            let lxv = simd.splat_f32s(self.lx);
+            let l0v = simd.splat_f32s(self.l0);
+            let (xv, xt) = S::as_mut_simd_f32s(self.x);
+            let (x0v, x0t) = S::as_simd_f32s(self.x0);
+            for (xi, &x0i) in xv.iter_mut().zip(x0v.iter()) {
+                *xi = simd.mul_add_e_f32s(l0v, x0i, simd.mul_f32s(lxv, *xi));
+            }
+            for (xi, &x0i) in xt.iter_mut().zip(x0t.iter()) {
+                *xi = self.lx * (*xi) + self.l0 * x0i;
+            }
+        }
+    }
+    arch.dispatch(Kernel { x, x0, lx, l0 });
+}
+
+/// 向量化原地缩放：`dst[i] *= factor`。
+pub(in crate::engine::neural::backend::native) fn scale_slice_simd(
+    arch: Arch,
+    dst: &mut [f32],
+    factor: f32,
+) {
+    struct Kernel<'a> {
+        dst: &'a mut [f32],
+        factor: f32,
+    }
+    impl WithSimd for Kernel<'_> {
+        type Output = ();
+        #[inline(always)]
+        fn with_simd<S: Simd>(self, simd: S) {
+            let fv = simd.splat_f32s(self.factor);
+            let (dv, dt) = S::as_mut_simd_f32s(self.dst);
+            for d in dv {
+                *d = simd.mul_f32s(*d, fv);
+            }
+            for d in dt {
+                *d *= self.factor;
+            }
+        }
+    }
+    arch.dispatch(Kernel { dst, factor });
+}
+
+/// 向量化逐行与固定向量点积：`out[r] = dot(mat[r], vec)`（用于 `frontier_score` 预计算）。
+pub(in crate::engine::neural::backend::native) fn dot_f32_rows_vec_simd(
+    arch: Arch,
+    mat: &[f32],
+    vec: &[f32],
+    rows: usize,
+    dim: usize,
+    out: &mut [f32],
+) {
+    struct Kernel<'a> {
+        mat: &'a [f32],
+        vec: &'a [f32],
+        rows: usize,
+        dim: usize,
+        out: &'a mut [f32],
+    }
+    impl WithSimd for Kernel<'_> {
+        type Output = ();
+        #[inline(always)]
+        fn with_simd<S: Simd>(self, simd: S) {
+            for r in 0..self.rows {
+                self.out[r] = super::dot_f32_simd(
+                    simd,
+                    &self.mat[r * self.dim..(r + 1) * self.dim],
+                    self.vec,
+                );
+            }
+        }
+    }
+    arch.dispatch(Kernel {
+        mat,
+        vec,
+        rows,
+        dim,
+        out,
+    });
+}
+
+/// 单派发 DAG 编码器 Q/K/V 拆头、`qk_norm` 与按 `topo_depth` 施加 RoPE。
+#[allow(clippy::too_many_arguments)]
+pub(in crate::engine::neural::backend::native) fn split_and_rope_dag_qkv_simd(
+    arch: Arch,
+    qkv_gate_buf: &[f32],
+    qkv_stride: usize,
+    m: usize,
+    heads: usize,
+    hd: usize,
+    qk_norm: bool,
+    rms_eps: f32,
+    rope_cos: &[f32],
+    rope_sin: &[f32],
+    topo_depth: &[u16],
+    q_heads: &mut [f32],
+    k_heads: &mut [f32],
+    v_heads: &mut [f32],
+) {
+    struct Kernel<'a> {
+        qkv_gate_buf: &'a [f32],
+        qkv_stride: usize,
+        m: usize,
+        heads: usize,
+        hd: usize,
+        qk_norm: bool,
+        rms_eps: f32,
+        rope_cos: &'a [f32],
+        rope_sin: &'a [f32],
+        topo_depth: &'a [u16],
+        q_heads: &'a mut [f32],
+        k_heads: &'a mut [f32],
+        v_heads: &'a mut [f32],
+    }
+    impl WithSimd for Kernel<'_> {
+        type Output = ();
+        #[inline(always)]
+        fn with_simd<S: Simd>(self, simd: S) {
+            let h_dim = self.heads * self.hd;
+            let hd = self.hd;
+            let half = hd / 2;
+            for t in 0..self.m {
+                let row = &self.qkv_gate_buf[t * self.qkv_stride..(t + 1) * self.qkv_stride];
+                let dpos = self.topo_depth[t] as usize;
+                let cos_r = &self.rope_cos[dpos * half..(dpos + 1) * half];
+                let sin_r = &self.rope_sin[dpos * half..(dpos + 1) * half];
+                for head in 0..self.heads {
+                    let q_dst =
+                        &mut self.q_heads[(head * self.m + t) * hd..(head * self.m + t + 1) * hd];
+                    q_dst.copy_from_slice(&row[head * hd..(head + 1) * hd]);
+                    if self.qk_norm {
+                        unit_rms_norm_simd(simd, q_dst, self.rms_eps);
+                    }
+                    apply_rope_vec(q_dst, cos_r, sin_r);
+
+                    let k_dst =
+                        &mut self.k_heads[(head * self.m + t) * hd..(head * self.m + t + 1) * hd];
+                    k_dst.copy_from_slice(&row[h_dim + head * hd..h_dim + (head + 1) * hd]);
+                    if self.qk_norm {
+                        unit_rms_norm_simd(simd, k_dst, self.rms_eps);
+                    }
+                    apply_rope_vec(k_dst, cos_r, sin_r);
+
+                    let v_dst =
+                        &mut self.v_heads[(head * self.m + t) * hd..(head * self.m + t + 1) * hd];
+                    v_dst.copy_from_slice(&row[2 * h_dim + head * hd..2 * h_dim + (head + 1) * hd]);
+                }
+            }
+        }
+    }
+    arch.dispatch(Kernel {
+        qkv_gate_buf,
+        qkv_stride,
+        m,
+        heads,
+        hd,
+        qk_norm,
+        rms_eps,
+        rope_cos,
+        rope_sin,
+        topo_depth,
+        q_heads,
+        k_heads,
+        v_heads,
+    });
+}
+
+/// 单派发 DAG 编码器跨注意力 K/V 拆头、`qk_norm` 与按 `topo_depth` 施加 RoPE。
+#[allow(clippy::too_many_arguments)]
+pub(in crate::engine::neural::backend::native) fn split_and_rope_dag_cross_kv_simd(
+    arch: Arch,
+    kv_flat: &[f32],
+    m: usize,
+    heads: usize,
+    hd: usize,
+    qk_norm: bool,
+    rms_eps: f32,
+    rope_cos: &[f32],
+    rope_sin: &[f32],
+    topo_depth: &[u16],
+    k_out: &mut [f32],
+    v_out: &mut [f32],
+) {
+    struct Kernel<'a> {
+        kv_flat: &'a [f32],
+        m: usize,
+        heads: usize,
+        hd: usize,
+        qk_norm: bool,
+        rms_eps: f32,
+        rope_cos: &'a [f32],
+        rope_sin: &'a [f32],
+        topo_depth: &'a [u16],
+        k_out: &'a mut [f32],
+        v_out: &'a mut [f32],
+    }
+    impl WithSimd for Kernel<'_> {
+        type Output = ();
+        #[inline(always)]
+        fn with_simd<S: Simd>(self, simd: S) {
+            let hidden = self.heads * self.hd;
+            let hd = self.hd;
+            let half = hd / 2;
+            for t in 0..self.m {
+                let row = &self.kv_flat[t * 2 * hidden..(t + 1) * 2 * hidden];
+                let dpos = self.topo_depth[t] as usize;
+                let cos_r = &self.rope_cos[dpos * half..(dpos + 1) * half];
+                let sin_r = &self.rope_sin[dpos * half..(dpos + 1) * half];
+                for h in 0..self.heads {
+                    let k_dst = &mut self.k_out[(h * self.m + t) * hd..(h * self.m + t + 1) * hd];
+                    k_dst.copy_from_slice(&row[h * hd..(h + 1) * hd]);
+                    if self.qk_norm {
+                        unit_rms_norm_simd(simd, k_dst, self.rms_eps);
+                    }
+                    apply_rope_vec(k_dst, cos_r, sin_r);
+
+                    let v_dst = &mut self.v_out[(h * self.m + t) * hd..(h * self.m + t + 1) * hd];
+                    v_dst.copy_from_slice(&row[hidden + h * hd..hidden + (h + 1) * hd]);
+                }
+            }
+        }
+    }
+    arch.dispatch(Kernel {
+        kv_flat,
+        m,
+        heads,
+        hd,
+        qk_norm,
+        rms_eps,
+        rope_cos,
+        rope_sin,
+        topo_depth,
+        k_out,
+        v_out,
+    });
+}
+
+/// 单派发 DAG 稀疏沿边特征聚合（CSR 邻接表）：单入度零乘加直接拷贝，多入度 SIMD FMA。
+#[allow(clippy::too_many_arguments)]
+pub(in crate::engine::neural::backend::native) fn agg_dag_sparse_simd(
+    arch: Arch,
+    offsets: &[usize],
+    edges: &[usize],
+    src: &[f32],
+    et_w: Option<[f32; 3]>,
+    edge_types: &[u8],
+    m: usize,
+    h_dim: usize,
+    dst: &mut [f32],
+) {
+    struct Kernel<'a> {
+        offsets: &'a [usize],
+        edges: &'a [usize],
+        src: &'a [f32],
+        et_w: Option<[f32; 3]>,
+        edge_types: &'a [u8],
+        m: usize,
+        h_dim: usize,
+        dst: &'a mut [f32],
+    }
+    impl WithSimd for Kernel<'_> {
+        type Output = ();
+        #[inline(always)]
+        fn with_simd<S: Simd>(self, simd: S) {
+            let h = self.h_dim;
+            for idx in 0..self.m {
+                let start = self.offsets[idx];
+                let end = self.offsets[idx + 1];
+                let deg = end - start;
+                let out_row = &mut self.dst[idx * h..(idx + 1) * h];
+                if deg == 0 {
+                    out_row.fill(0.0);
+                    continue;
+                }
+                if deg == 1 {
+                    let j = self.edges[start];
+                    out_row.copy_from_slice(&self.src[j * h..(j + 1) * h]);
+                    continue;
+                }
+                let nbrs = &self.edges[start..end];
+                let (ov, ot) = S::as_mut_simd_f32s(out_row);
+                if let Some(ew) = self.et_w {
+                    let mut w_sum = 0.0f32;
+                    for &j in nbrs {
+                        w_sum += ew[(self.edge_types[j] as usize).min(2)];
+                    }
+                    let inv = 1.0 / w_sum.max(1e-6);
+                    let j0 = nbrs[0];
+                    let w0 = ew[(self.edge_types[j0] as usize).min(2)] * inv;
+                    let w0v = simd.splat_f32s(w0);
+                    let (s0v, s0t) = S::as_simd_f32s(&self.src[j0 * h..(j0 + 1) * h]);
+                    for (o, &sv) in ov.iter_mut().zip(s0v.iter()) {
+                        *o = simd.mul_f32s(w0v, sv);
+                    }
+                    for (o, &sv) in ot.iter_mut().zip(s0t.iter()) {
+                        *o = w0 * sv;
+                    }
+                    for &j in &nbrs[1..] {
+                        let w = ew[(self.edge_types[j] as usize).min(2)] * inv;
+                        let wv = simd.splat_f32s(w);
+                        let (sv, st) = S::as_simd_f32s(&self.src[j * h..(j + 1) * h]);
+                        for (o, &s) in ov.iter_mut().zip(sv.iter()) {
+                            *o = simd.mul_add_e_f32s(wv, s, *o);
+                        }
+                        for (o, &s) in ot.iter_mut().zip(st.iter()) {
+                            *o += w * s;
+                        }
+                    }
+                } else {
+                    let inv = 1.0 / (deg as f32);
+                    let inv_v = simd.splat_f32s(inv);
+                    let j0 = nbrs[0];
+                    let (s0v, s0t) = S::as_simd_f32s(&self.src[j0 * h..(j0 + 1) * h]);
+                    for (o, &sv) in ov.iter_mut().zip(s0v.iter()) {
+                        *o = simd.mul_f32s(inv_v, sv);
+                    }
+                    for (o, &sv) in ot.iter_mut().zip(s0t.iter()) {
+                        *o = inv * sv;
+                    }
+                    for &j in &nbrs[1..] {
+                        let (sv, st) = S::as_simd_f32s(&self.src[j * h..(j + 1) * h]);
+                        for (o, &s) in ov.iter_mut().zip(sv.iter()) {
+                            *o = simd.mul_add_e_f32s(inv_v, s, *o);
+                        }
+                        for (o, &s) in ot.iter_mut().zip(st.iter()) {
+                            *o += inv * s;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    arch.dispatch(Kernel {
+        offsets,
+        edges,
+        src,
+        et_w,
+        edge_types,
+        m,
+        h_dim,
+        dst,
+    });
+}
+
+/// 单派发 5-tap DAG Graph-Conv 逐通道混合与融合 `SiLU` 激活。
+#[allow(clippy::too_many_arguments)]
+pub(in crate::engine::neural::backend::native) fn graph_conv5_mix_silu_simd(
+    arch: Arch,
+    zm2: &[f32],
+    zm1: &[f32],
+    z0: &[f32],
+    zp1: &[f32],
+    zp2: &[f32],
+    dw_w: &[f32],
+    dw_b: &[f32],
+    m: usize,
+    h_dim: usize,
+    out: &mut [f32],
+) {
+    struct Kernel<'a> {
+        zm2: &'a [f32],
+        zm1: &'a [f32],
+        z0: &'a [f32],
+        zp1: &'a [f32],
+        zp2: &'a [f32],
+        dw_w: &'a [f32],
+        dw_b: &'a [f32],
+        m: usize,
+        h_dim: usize,
+        out: &'a mut [f32],
+    }
+    impl WithSimd for Kernel<'_> {
+        type Output = ();
+        #[inline(always)]
+        fn with_simd<S: Simd>(self, simd: S) {
+            let h = self.h_dim;
+            let (w0v, w0t) = S::as_simd_f32s(&self.dw_w[0..h]);
+            let (w1v, w1t) = S::as_simd_f32s(&self.dw_w[h..2 * h]);
+            let (w2v, w2t) = S::as_simd_f32s(&self.dw_w[2 * h..3 * h]);
+            let (w3v, w3t) = S::as_simd_f32s(&self.dw_w[3 * h..4 * h]);
+            let (w4v, w4t) = S::as_simd_f32s(&self.dw_w[4 * h..5 * h]);
+            let (bv, bt) = S::as_simd_f32s(self.dw_b);
+            for idx in 0..self.m {
+                let off = idx * h;
+                let end = off + h;
+                let (m2v, m2t) = S::as_simd_f32s(&self.zm2[off..end]);
+                let (m1v, m1t) = S::as_simd_f32s(&self.zm1[off..end]);
+                let (z0v, z0t) = S::as_simd_f32s(&self.z0[off..end]);
+                let (p1v, p1t) = S::as_simd_f32s(&self.zp1[off..end]);
+                let (p2v, p2t) = S::as_simd_f32s(&self.zp2[off..end]);
+                let (ov, ot) = S::as_mut_simd_f32s(&mut self.out[off..end]);
+                for i in 0..ov.len() {
+                    let mut v = simd.mul_add_e_f32s(m2v[i], w0v[i], bv[i]);
+                    v = simd.mul_add_e_f32s(m1v[i], w1v[i], v);
+                    v = simd.mul_add_e_f32s(z0v[i], w2v[i], v);
+                    v = simd.mul_add_e_f32s(p1v[i], w3v[i], v);
+                    v = simd.mul_add_e_f32s(p2v[i], w4v[i], v);
+                    ov[i] = silu_f32s(simd, v);
+                }
+                for i in 0..ot.len() {
+                    let v = m2t[i] * w0t[i]
+                        + m1t[i] * w1t[i]
+                        + z0t[i] * w2t[i]
+                        + p1t[i] * w3t[i]
+                        + p2t[i] * w4t[i]
+                        + bt[i];
+                    ot[i] = silu(v);
+                }
+            }
+        }
+    }
+    arch.dispatch(Kernel {
+        zm2,
+        zm1,
+        z0,
+        zp1,
+        zp2,
+        dw_w,
+        dw_b,
+        m,
+        h_dim,
+        out,
+    });
+}
+
+/// 单派发 `EdgeRouterHead` 多分支束点积 + softcap + log_softmax（零堆分配，写入扁平 `lps_flat`）。
+#[allow(clippy::too_many_arguments)]
+pub(in crate::engine::neural::backend::native) fn score_dag_router_edges_simd(
+    arch: Arch,
+    router_q: &[f32],
+    router_k_scaled: &[f32],
+    branch_bis: &[usize],
+    out_edges: &[&[usize]],
+    h_dim: usize,
+    softcap: f32,
+    beam_lp_offsets: &[usize],
+    lps_flat: &mut [f32],
+) {
+    struct Kernel<'a> {
+        router_q: &'a [f32],
+        router_k_scaled: &'a [f32],
+        branch_bis: &'a [usize],
+        out_edges: &'a [&'a [usize]],
+        h_dim: usize,
+        softcap: f32,
+        beam_lp_offsets: &'a [usize],
+        lps_flat: &'a mut [f32],
+    }
+    impl WithSimd for Kernel<'_> {
+        type Output = ();
+        #[inline(always)]
+        fn with_simd<S: Simd>(self, simd: S) {
+            let h = self.h_dim;
+            let inv_cap = if self.softcap > 0.0 {
+                1.0 / self.softcap
+            } else {
+                0.0
+            };
+            for (r, &b) in self.branch_bis.iter().enumerate() {
+                let q = &self.router_q[r * h..(r + 1) * h];
+                let oe = self.out_edges[b];
+                let off = self.beam_lp_offsets[b];
+                let dst = &mut self.lps_flat[off..off + oe.len()];
+                let mut max_l = f32::NEG_INFINITY;
+                for (k_idx, &ni) in oe.iter().enumerate() {
+                    let k = &self.router_k_scaled[ni * h..(ni + 1) * h];
+                    let mut z = super::dot_f32_simd(simd, q, k);
+                    if self.softcap > 0.0 {
+                        z = self.softcap * (z * inv_cap).tanh();
+                    }
+                    if z > max_l {
+                        max_l = z;
+                    }
+                    dst[k_idx] = z;
+                }
+                let mut sum_e = 0.0f32;
+                for &z in dst.iter() {
+                    sum_e += (z - max_l).exp();
+                }
+                let lse = max_l + sum_e.ln();
+                for z in dst.iter_mut() {
+                    *z -= lse;
+                }
+            }
+        }
+    }
+    arch.dispatch(Kernel {
+        router_q,
+        router_k_scaled,
+        branch_bis,
+        out_edges,
+        h_dim,
+        softcap,
+        beam_lp_offsets,
+        lps_flat,
+    });
+}
+

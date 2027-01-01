@@ -193,6 +193,8 @@ mod tests {
             client_config_version: 0,
             context_before_cursor: None,
             trace_context: None,
+            want_matrix: false,
+            pinned_spans: Vec::new(),
         };
         assert!(crate::messages::validate_compose(&bad_req).is_err());
     }
@@ -272,6 +274,52 @@ mod tests {
         );
     }
 
+    #[test]
+    fn chunk_grid_and_auto_punct_config_defaults_validate_and_protect_readonly_flag() {
+        let legacy: RuntimeConfig = serde_json::from_str("{}").unwrap();
+        assert!(legacy.chunk_grid_enabled);
+        assert_eq!(legacy.chunk_grid_trigger_key, "ctrl_down");
+        assert_eq!(legacy.chunk_repredict_mode, ChunkRepredictMode::LockLeftAuto);
+        assert!((legacy.chunk_low_margin_threshold - 0.35).abs() < 1e-6);
+        assert!(!legacy.auto_punct_enabled);
+        assert_eq!(legacy.auto_punct_commit_key, "ctrl_enter");
+        assert!(legacy.auto_punct_ghost_preview);
+        assert!(!legacy.model_supports_auto_punct);
+
+        let mut cfg = RuntimeConfig::default();
+        let patch: ConfigPatch = serde_json::from_str(
+            r#"{
+                "chunk_grid_enabled": false,
+                "chunk_grid_trigger_key": " SHIFT_TAB ",
+                "chunk_repredict_mode": "explicit",
+                "chunk_low_margin_threshold": 9.9,
+                "auto_punct_enabled": true,
+                "auto_punct_commit_key": " SHIFT_SPACE ",
+                "auto_punct_ghost_preview": false,
+                "model_supports_auto_punct": true
+            }"#,
+        )
+        .unwrap();
+        cfg.apply_patch(patch);
+        assert!(!cfg.chunk_grid_enabled);
+        assert_eq!(cfg.chunk_grid_trigger_key, "shift_tab");
+        assert_eq!(cfg.chunk_repredict_mode, ChunkRepredictMode::Explicit);
+        assert!((cfg.chunk_low_margin_threshold - 5.0).abs() < 1e-6);
+        assert!(cfg.auto_punct_enabled);
+        assert_eq!(cfg.auto_punct_commit_key, "shift_space");
+        assert!(!cfg.auto_punct_ghost_preview);
+        // 只读派生标志不能被外部 ConfigPatch 覆盖
+        assert!(!cfg.model_supports_auto_punct);
+
+        cfg.chunk_grid_trigger_key = "invalid_key".into();
+        cfg.auto_punct_commit_key = "invalid_key".into();
+        cfg.chunk_low_margin_threshold = f32::NAN;
+        cfg.sanitize();
+        assert_eq!(cfg.chunk_grid_trigger_key, "ctrl_down");
+        assert_eq!(cfg.auto_punct_commit_key, "ctrl_enter");
+        assert!((cfg.chunk_low_margin_threshold - 0.35).abs() < 1e-6);
+    }
+
     /// 将 `otoha-protocol` 的跨端共享类型确定性导出至 `apps/studio/src/types/generated.ts`。
     ///
     /// 运行方式：`cargo test -p otoha-protocol --features ts-export export_studio_ts_types`
@@ -283,6 +331,7 @@ mod tests {
 
         let decls = [
             BracePunctMode::decl(),
+            ChunkRepredictMode::decl(),
             ToolsConfig::decl(),
             UpdaterConfig::decl(),
             UpdaterConfigPatch::decl(),

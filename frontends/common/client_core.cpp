@@ -4,10 +4,13 @@
 
 #include "client_core.h"
 
+#include "ipc_client.h"
 #include "otoha_session.h"
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
+#include <vector>
 
 namespace otoha {
 
@@ -72,6 +75,44 @@ namespace {
 bool get_bool_or(const nlohmann::json& obj, const char* key, bool fallback) {
   auto it = obj.find(key);
   if (it != obj.end() && it->is_boolean()) return it->get<bool>();
+  return fallback;
+}
+
+bool try_get_size(const nlohmann::json& v, size_t& out) {
+  if (v.is_number_unsigned()) {
+    out = v.get<size_t>();
+    return true;
+  }
+  if (v.is_number_integer()) {
+    const int64_t iv = v.get<int64_t>();
+    if (iv >= 0) {
+      out = static_cast<size_t>(iv);
+      return true;
+    }
+  }
+  return false;
+}
+
+size_t get_size_or(const nlohmann::json& obj, const char* key, size_t fallback) {
+  auto it = obj.find(key);
+  size_t out = fallback;
+  if (it != obj.end() && try_get_size(*it, out)) return out;
+  return fallback;
+}
+
+float get_float_or(const nlohmann::json& obj, const char* key, float fallback) {
+  auto it = obj.find(key);
+  if (it != obj.end() && it->is_number()) {
+    const float v = it->get<float>();
+    if (std::isfinite(v)) return v;
+  }
+  return fallback;
+}
+
+std::string get_string_or(const nlohmann::json& obj, const char* key,
+                          const std::string& fallback = {}) {
+  auto it = obj.find(key);
+  if (it != obj.end() && it->is_string()) return it->get<std::string>();
   return fallback;
 }
 
@@ -175,6 +216,37 @@ void apply_config_json(LiveConfig& cfg, uint64_t* config_version, const nlohmann
     cfg.candidate_page_size = static_cast<int>(std::clamp<int64_t>(v, 3, 9));
   }
   cfg.candidate_underline = get_bool_or(c, "candidate_underline", cfg.candidate_underline);
+  cfg.chunk_grid_enabled = get_bool_or(c, "chunk_grid_enabled", cfg.chunk_grid_enabled);
+  if (c.contains("chunk_grid_trigger_key") && c["chunk_grid_trigger_key"].is_string()) {
+    const std::string tk = c["chunk_grid_trigger_key"].get<std::string>();
+    if (tk == "ctrl_down" || tk == "tab" || tk == "down" || tk == "shift_tab" || tk == "off") {
+      cfg.chunk_grid_trigger_key = tk;
+    }
+  }
+  if (c.contains("chunk_repredict_mode") && c["chunk_repredict_mode"].is_string()) {
+    const std::string rm = c["chunk_repredict_mode"].get<std::string>();
+    if (rm == "lock_left_auto" || rm == "explicit") {
+      cfg.chunk_repredict_mode = rm;
+    }
+  }
+  if (c.contains("chunk_low_margin_threshold") && c["chunk_low_margin_threshold"].is_number()) {
+    const float thr = c["chunk_low_margin_threshold"].get<float>();
+    if (std::isfinite(thr)) {
+      cfg.chunk_low_margin_threshold = std::clamp(thr, 0.0f, 5.0f);
+    }
+  }
+  // TODO(auto-punct-v1): 同步自动标点预留配置与模型能力标识
+  cfg.auto_punct_enabled = get_bool_or(c, "auto_punct_enabled", cfg.auto_punct_enabled);
+  if (c.contains("auto_punct_commit_key") && c["auto_punct_commit_key"].is_string()) {
+    const std::string ak = c["auto_punct_commit_key"].get<std::string>();
+    if (ak == "ctrl_enter" || ak == "shift_space" || ak == "off") {
+      cfg.auto_punct_commit_key = ak;
+    }
+  }
+  cfg.auto_punct_ghost_preview =
+      get_bool_or(c, "auto_punct_ghost_preview", cfg.auto_punct_ghost_preview);
+  cfg.model_supports_auto_punct =
+      get_bool_or(c, "model_supports_auto_punct", cfg.model_supports_auto_punct);
   if (c.contains("tools_enabled") && c["tools_enabled"].is_object()) {
     const auto& t = c["tools_enabled"];
     const bool calc = get_bool_or(t, "calculator", cfg.tools_calculator);
@@ -228,6 +300,230 @@ void apply_config_json(LiveConfig& cfg, uint64_t* config_version, const nlohmann
   if (config_version != nullptr && ver > 0) {
     *config_version = ver;
   }
+}
+
+OtohaMatrixConfig to_matrix_config(const LiveConfig& cfg) {
+  OtohaMatrixConfig mcfg{};
+  mcfg.chunk_grid_enabled = cfg.chunk_grid_enabled;
+  if (cfg.chunk_grid_trigger_key == "tab") {
+    mcfg.chunk_grid_trigger_key = OTOHA_MATRIX_TRIGGER_TAB;
+  } else if (cfg.chunk_grid_trigger_key == "down") {
+    mcfg.chunk_grid_trigger_key = OTOHA_MATRIX_TRIGGER_DOWN;
+  } else if (cfg.chunk_grid_trigger_key == "shift_tab") {
+    mcfg.chunk_grid_trigger_key = OTOHA_MATRIX_TRIGGER_SHIFT_TAB;
+  } else if (cfg.chunk_grid_trigger_key == "off") {
+    mcfg.chunk_grid_trigger_key = OTOHA_MATRIX_TRIGGER_OFF;
+  } else {
+    mcfg.chunk_grid_trigger_key = OTOHA_MATRIX_TRIGGER_CTRL_DOWN;
+  }
+  mcfg.chunk_repredict_mode = (cfg.chunk_repredict_mode == "explicit")
+                                  ? OTOHA_MATRIX_REPREDICT_EXPLICIT
+                                  : OTOHA_MATRIX_REPREDICT_LOCK_LEFT_AUTO;
+  // TODO(auto-punct-v1): 自动标点热键与开关同步（同时受模型能力门控）
+  mcfg.auto_punct_enabled = cfg.auto_punct_enabled && cfg.model_supports_auto_punct;
+  if (cfg.auto_punct_commit_key == "shift_space") {
+    mcfg.auto_punct_commit_key = OTOHA_AUTO_PUNCT_KEY_SHIFT_SPACE;
+  } else if (cfg.auto_punct_commit_key == "off") {
+    mcfg.auto_punct_commit_key = OTOHA_AUTO_PUNCT_KEY_OFF;
+  } else {
+    mcfg.auto_punct_commit_key = OTOHA_AUTO_PUNCT_KEY_CTRL_ENTER;
+  }
+  return mcfg;
+}
+
+void append_matrix_compose_request_fields(nlohmann::json& msg, const OtohaSessionFsm* fsm) {
+  if (!fsm) return;
+  if (otoha_session_want_matrix(fsm)) {
+    msg["want_matrix"] = true;
+  }
+  const size_t pin_count = otoha_session_matrix_pinned_count(fsm);
+  if (pin_count > 0) {
+    nlohmann::json spans = nlohmann::json::array();
+    for (size_t i = 0; i < pin_count; ++i) {
+      OtohaMatrixPinnedSpanView sp{};
+      if (!otoha_session_matrix_pinned_at(fsm, i, &sp)) continue;
+      spans.push_back({
+          {"rel_start", sp.rel_start},
+          {"rel_end", sp.rel_end},
+          {"text", (sp.text.ptr && sp.text.len > 0) ? std::string(sp.text.ptr, sp.text.len)
+                                                    : std::string{}},
+          {"explicit_pin", sp.explicit_pin},
+      });
+    }
+    if (!spans.empty()) {
+      msg["pinned_spans"] = std::move(spans);
+    }
+  }
+}
+
+bool apply_matrix_payload_json(OtohaSessionFsm* fsm, const nlohmann::json& res) {
+  if (!fsm || !res.is_object()) return false;
+  auto it = res.find("matrix");
+  if (it == res.end() || !it->is_object()) return false;
+  const auto& m = *it;
+
+  const size_t word_row_count = get_size_or(m, "word_row_count", 0);
+  uint8_t init_zone = OTOHA_MATRIX_ZONE_WORD_ROWS;
+  size_t init_col_idx = 0;
+  size_t init_row_in_zone = 0;
+  if (auto fit = m.find("initial_focus"); fit != m.end() && fit->is_array() && fit->size() >= 3) {
+    size_t v = 0;
+    if (try_get_size((*fit)[0], v)) {
+      init_zone = static_cast<uint8_t>(std::min<size_t>(v, 2u));
+    }
+    if (try_get_size((*fit)[1], v)) {
+      init_col_idx = v;
+    }
+    if (try_get_size((*fit)[2], v)) {
+      init_row_in_zone = v;
+    }
+  }
+
+  struct OwnedChunk {
+    size_t col_start = 0;
+    size_t col_end = 0;
+    size_t rel_start = 0;
+    size_t rel_end = 0;
+    std::string current_text;
+    float min_margin = 0.0f;
+    bool pinned = false;
+    bool explicit_pin = false;
+    std::vector<std::string> alt_words;
+    std::vector<OtohaStrView> alt_views;
+  };
+  struct OwnedCol {
+    size_t col_idx = 0;
+    size_t rel_start = 0;
+    size_t rel_end = 0;
+    std::string current_char;
+    float margin = 0.0f;
+    bool pinned = false;
+    std::vector<std::string> alt_chars;
+    std::vector<OtohaStrView> alt_views;
+  };
+
+  std::vector<OwnedChunk> chunks_owned;
+  std::vector<OtohaMatrixChunkInput> chunks_in;
+  if (auto cit = m.find("word_chunks"); cit != m.end() && cit->is_array()) {
+    chunks_owned.reserve(cit->size());
+    for (const auto& item : *cit) {
+      if (!item.is_object()) continue;
+      OwnedChunk oc;
+      oc.col_start = get_size_or(item, "col_start", 0);
+      oc.col_end = get_size_or(item, "col_end", 0);
+      oc.rel_start = get_size_or(item, "rel_start", 0);
+      oc.rel_end = get_size_or(item, "rel_end", 0);
+      oc.current_text = get_string_or(item, "current_text");
+      oc.min_margin = get_float_or(item, "min_margin", 0.0f);
+      oc.pinned = get_bool_or(item, "pinned", false);
+      oc.explicit_pin = get_bool_or(item, "explicit_pin", false);
+      if (auto ait = item.find("alt_words"); ait != item.end() && ait->is_array()) {
+        oc.alt_words.reserve(ait->size());
+        for (const auto& w : *ait) {
+          if (w.is_string()) oc.alt_words.push_back(w.get<std::string>());
+        }
+      }
+      chunks_owned.push_back(std::move(oc));
+    }
+    chunks_in.reserve(chunks_owned.size());
+    for (auto& oc : chunks_owned) {
+      oc.alt_views.reserve(oc.alt_words.size());
+      for (const auto& w : oc.alt_words) {
+        oc.alt_views.push_back(OtohaStrView{w.data(), w.size()});
+      }
+      OtohaMatrixChunkInput ci{};
+      ci.col_start = oc.col_start;
+      ci.col_end = oc.col_end;
+      ci.rel_start = oc.rel_start;
+      ci.rel_end = oc.rel_end;
+      ci.current_text = oc.current_text.data();
+      ci.current_text_len = oc.current_text.size();
+      ci.min_margin = oc.min_margin;
+      ci.pinned = oc.pinned;
+      ci.explicit_pin = oc.explicit_pin;
+      ci.alt_words = oc.alt_views.empty() ? nullptr : oc.alt_views.data();
+      ci.alt_words_len = oc.alt_views.size();
+      chunks_in.push_back(ci);
+    }
+  }
+
+  std::vector<OwnedCol> cols_owned;
+  std::vector<OtohaMatrixColInput> cols_in;
+  if (auto lit = m.find("char_columns"); lit != m.end() && lit->is_array()) {
+    cols_owned.reserve(lit->size());
+    for (const auto& item : *lit) {
+      if (!item.is_object()) continue;
+      OwnedCol ol;
+      ol.col_idx = get_size_or(item, "col_idx", 0);
+      ol.rel_start = get_size_or(item, "rel_start", 0);
+      ol.rel_end = get_size_or(item, "rel_end", 0);
+      ol.current_char = get_string_or(item, "current_char");
+      ol.margin = get_float_or(item, "margin", 0.0f);
+      ol.pinned = get_bool_or(item, "pinned", false);
+      if (auto ait = item.find("alt_chars"); ait != item.end() && ait->is_array()) {
+        ol.alt_chars.reserve(ait->size());
+        for (const auto& ch : *ait) {
+          if (ch.is_string()) ol.alt_chars.push_back(ch.get<std::string>());
+        }
+      }
+      cols_owned.push_back(std::move(ol));
+    }
+    cols_in.reserve(cols_owned.size());
+    for (auto& ol : cols_owned) {
+      ol.alt_views.reserve(ol.alt_chars.size());
+      for (const auto& ch : ol.alt_chars) {
+        ol.alt_views.push_back(OtohaStrView{ch.data(), ch.size()});
+      }
+      OtohaMatrixColInput ci{};
+      ci.col_idx = ol.col_idx;
+      ci.rel_start = ol.rel_start;
+      ci.rel_end = ol.rel_end;
+      ci.current_char = ol.current_char.data();
+      ci.current_char_len = ol.current_char.size();
+      ci.margin = ol.margin;
+      ci.pinned = ol.pinned;
+      ci.alt_chars = ol.alt_views.empty() ? nullptr : ol.alt_views.data();
+      ci.alt_chars_len = ol.alt_views.size();
+      cols_in.push_back(ci);
+    }
+  }
+
+  const bool ok = otoha_session_matrix_apply_payload(
+      fsm, word_row_count, chunks_in.empty() ? nullptr : chunks_in.data(), chunks_in.size(),
+      cols_in.empty() ? nullptr : cols_in.data(), cols_in.size(), init_zone, init_col_idx,
+      init_row_in_zone);
+
+  for (auto& oc : chunks_owned) {
+    zeroize_string(oc.current_text);
+    for (auto& w : oc.alt_words) zeroize_string(w);
+  }
+  for (auto& ol : cols_owned) {
+    zeroize_string(ol.current_char);
+    for (auto& ch : ol.alt_chars) zeroize_string(ch);
+  }
+  return ok;
+}
+
+bool apply_candidate_punctuated_text_json(OtohaSessionFsm* fsm, size_t idx,
+                                          const nlohmann::json& item) {
+  // TODO(auto-punct-v1): 解析可选自动标点候选文本并写入会话状态机
+  if (!fsm || !item.is_object()) return false;
+  auto it = item.find("punctuated_text");
+  if (it == item.end() || !it->is_string()) return false;
+  std::string punct_text = it->get<std::string>();
+  const bool ok =
+      otoha_session_set_candidate_punctuated_text(fsm, idx, punct_text.data(), punct_text.size());
+  zeroize_string(punct_text);
+  return ok;
+}
+
+void append_commit_flags_stats_json(nlohmann::json& ev, const OtohaSessionFsm* fsm) {
+  if (!fsm) return;
+  OtohaFsmCommitFlags flags{};
+  if (!otoha_session_last_commit_flags(fsm, &flags)) return;
+  ev["chunk_grid_used"] = flags.chunk_grid_used;
+  // TODO(auto-punct-v1): 上报自动标点上屏统计标志（零明文布尔位）
+  ev["auto_punct_commit"] = flags.auto_punct_commit;
 }
 
 }  // namespace otoha

@@ -13,6 +13,7 @@
 #include <fcitx/candidatelist.h>
 #include <fcitx/inputpanel.h>
 #include <fcitx/text.h>
+#include <fcitx/userinterfacemanager.h>
 
 #include <dlfcn.h>
 
@@ -85,6 +86,45 @@ class OtohaCandidateWord final : public fcitx::CandidateWord {
 
   OtohaEngine* engine_;
   size_t index_;
+};
+
+/// ClassicUI / KIMPanel 优雅降级态下的二维矩阵备选词条（点击直接调用矩阵确认）。
+class OtohaMatrixFallbackWord final : public fcitx::CandidateWord {
+ public:
+  OtohaMatrixFallbackWord(OtohaEngine* engine, uint8_t zone, size_t col_idx, size_t row_in_zone,
+                          const std::string& text, const std::string& comment)
+      : fcitx::CandidateWord(fcitx::Text(text)),
+        engine_(engine),
+        zone_(zone),
+        col_idx_(col_idx),
+        row_in_zone_(row_in_zone) {
+    attachComment(comment);
+  }
+
+  void select(fcitx::InputContext* ic) const override {
+    if (engine_ && ic) {
+      (void)engine_->bridgeMatrixClickCell(ic, zone_, col_idx_, row_in_zone_, false);
+    }
+  }
+
+ private:
+  template <typename Base = fcitx::CandidateWord>
+  void attachComment(const std::string& comment) {
+    if (comment.empty()) return;
+    if constexpr (std::is_constructible_v<fcitx::DisplayOnlyCandidateWord, fcitx::Text,
+                                          fcitx::Text>) {
+      this->Base::setComment(fcitx::Text(comment));
+    } else if (!trySetCandidateCommentRuntime(this, comment)) {
+      fcitx::Text merged = this->text();
+      merged.append(" " + comment, fcitx::TextFormatFlag::NoFlag);
+      this->setText(std::move(merged));
+    }
+  }
+
+  OtohaEngine* engine_;
+  uint8_t zone_;
+  size_t col_idx_;
+  size_t row_in_zone_;
 };
 
 }  // namespace
@@ -160,6 +200,108 @@ void OtohaEngine::renderPanel(fcitx::InputContext* ic, OtohaState* st) {
   preedit.setCursor(static_cast<int>(confirmed.size() + tail_cursor));
   // 统一在候选窗顶部显示预编辑串，不再支持将预编辑注入原输入框（clientPreedit）
   panel.setPreedit(preedit);
+
+  // 二维多粒度词组修订矩阵激活态：
+  // - 当 `otohaui` 可用时，原生 UI 插件通过同进程 dlsym 桥接直接零拷贝渲染二维网格；
+  // - 当 `otohaui` 禁用或不可用（ClassicUI / KIMPanel）时，优雅降级为 auxUp 整句条 + 竖排备选列表。
+  if (!sum.readonly_notice && otoha_session_is_matrix_active(st->fsm_)) {
+    OtohaMatrixInfo mi{};
+    if (otoha_session_matrix_info(st->fsm_, &mi) && mi.active && mi.col_count > 0) {
+      if (instance_->userInterfaceManager().currentUI() != "otohaui") {
+        fcitx::Text aux_up;
+        size_t active_chunk_idx = mi.chunk_count;
+        for (size_t i = 0; i < mi.chunk_count; ++i) {
+          OtohaMatrixChunkView ch{};
+          if (!otoha_session_matrix_chunk_at(st->fsm_, i, &ch)) continue;
+          if (i > 0) {
+            aux_up.append(" ", fcitx::TextFormatFlag::NoFlag);
+          }
+          const bool is_active = (mi.col_idx >= ch.col_start && mi.col_idx < ch.col_end);
+          if (is_active) active_chunk_idx = i;
+          std::string label = viewToString(ch.current_text);
+          if (ch.pinned) {
+            label += "🔒";
+          } else if (ch.min_margin < cfg_.chunk_low_margin_threshold) {
+            label += "﹏";
+          }
+          if (is_active) {
+            aux_up.append("[" + label + "]", fcitx::TextFormatFlag::HighLight);
+          } else {
+            aux_up.append(label, fcitx::TextFormatFlag::NoFlag);
+          }
+        }
+        panel.setAuxUp(aux_up);
+
+        auto clist = std::make_unique<fcitx::CommonCandidateList>();
+        clist->setLayoutHint(fcitx::CandidateLayoutHint::Vertical);
+        clist->setCursorPositionAfterPaging(fcitx::CursorPositionAfterPaging::ResetToFirst);
+
+        int focused_idx = -1;
+        // 1) 当前词块的多字替换备选词
+        if (active_chunk_idx < mi.chunk_count) {
+          OtohaMatrixChunkView ch{};
+          if (otoha_session_matrix_chunk_at(st->fsm_, active_chunk_idx, &ch)) {
+            for (size_t r = 0; r < ch.alt_words_len; ++r) {
+              const std::string alt =
+                  viewToString(otoha_session_matrix_chunk_alt_at(st->fsm_, active_chunk_idx, r));
+              if (alt.empty()) continue;
+              if (mi.zone == OTOHA_MATRIX_ZONE_WORD_ROWS && mi.row_in_zone == r) {
+                focused_idx = clist->totalSize();
+              }
+              clist->append<OtohaMatrixFallbackWord>(this, OTOHA_MATRIX_ZONE_WORD_ROWS,
+                                                     ch.col_start, r, alt, "词");
+            }
+          }
+        }
+        // 2) 当前音节列可视 4 行单字替换备选
+        OtohaMatrixColView col{};
+        if (otoha_session_matrix_col_at(st->fsm_, mi.col_idx, &col)) {
+          const size_t vis_count =
+              (col.alt_chars_len > col.scroll_offset)
+                  ? std::min<size_t>(OTOHA_MATRIX_VISIBLE_CHAR_ROWS,
+                                     col.alt_chars_len - col.scroll_offset)
+                  : 0;
+          const bool more_above = (col.scroll_offset > 0);
+          const bool more_below =
+              (col.scroll_offset + OTOHA_MATRIX_VISIBLE_CHAR_ROWS < col.alt_chars_len);
+          for (size_t vr = 0; vr < vis_count; ++vr) {
+            const size_t abs_idx = col.scroll_offset + vr;
+            const std::string alt =
+                viewToString(otoha_session_matrix_col_alt_at(st->fsm_, mi.col_idx, abs_idx));
+            if (alt.empty()) continue;
+            std::string comment = "字";
+            if (vr == 0 && more_above) comment += "▴";
+            if (vr + 1 == vis_count && more_below) comment += "▾";
+            if (mi.zone == OTOHA_MATRIX_ZONE_CHAR_ROWS && mi.row_in_zone == vr) {
+              focused_idx = clist->totalSize();
+            }
+            clist->append<OtohaMatrixFallbackWord>(this, OTOHA_MATRIX_ZONE_CHAR_ROWS, mi.col_idx,
+                                                   vr, alt, comment);
+          }
+        }
+
+        const int total = clist->totalSize();
+        if (total > 0) {
+          clist->setPageSize(total);
+          // 矩阵界面零数字序号噪点
+          clist->setLabels(std::vector<std::string>(static_cast<size_t>(total), ""));
+          clist->setPage(0);
+          if (focused_idx >= 0 && focused_idx < total) {
+            clist->setGlobalCursorIndex(focused_idx);
+          }
+          panel.setCandidateList(std::move(clist));
+        }
+
+        fcitx::Text aux_down;
+        aux_down.append("↑↓ 移动 · ←→ 换列 · Enter 锁左刷右 · Space 选定上屏 · Esc 收起",
+                        fcitx::TextFormatFlag::NoFlag);
+        panel.setAuxDown(aux_down);
+      }
+      ic->updatePreedit();
+      ic->updateUserInterface(fcitx::UserInterfaceComponent::InputPanel);
+      return;
+    }
+  }
 
   auto clist = std::make_unique<fcitx::CommonCandidateList>();
   const int page_size = std::clamp(cfg_.candidate_page_size, 3, 9);

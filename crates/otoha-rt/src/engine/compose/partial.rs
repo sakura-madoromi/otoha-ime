@@ -23,11 +23,11 @@ use crate::{
 };
 use std::{
     collections::HashSet,
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 /// 按完整前缀音节与未完尾音节候选 ID 集合查询已毕业自学习词条（按偏好分降序去重）。
-fn collect_double_pinyin_learned_tail(
+pub(super) fn collect_double_pinyin_learned_tail(
     prefix_syls: &[String],
     tail_ids: &[u16],
     lex: LexiconQueryEngine<'_>,
@@ -107,6 +107,7 @@ pub(super) fn compose_empty_paths(
                     canonical_text: None,
                     learned_pinyin_key: None,
                     learned_word: None,
+                    punctuated_text: None,
                 });
             }
         }
@@ -126,6 +127,7 @@ pub(super) fn compose_empty_paths(
                             canonical_text: None,
                             learned_pinyin_key: None,
                             learned_word: None,
+                            punctuated_text: None,
                         });
                     }
                     if out.candidates.len() >= 30 {
@@ -156,6 +158,7 @@ pub(super) fn compose_empty_paths(
                                 canonical_text: None,
                                 learned_pinyin_key: None,
                                 learned_word: None,
+                                punctuated_text: None,
                             });
                         }
                         if out.candidates.len() >= 30 {
@@ -185,6 +188,7 @@ pub(super) fn compose_empty_paths(
                             canonical_text: None,
                             learned_pinyin_key: None,
                             learned_word: None,
+                            punctuated_text: None,
                         });
                     }
                     if out.candidates.len() >= 24 {
@@ -209,6 +213,7 @@ pub(super) fn compose_empty_paths(
                 canonical_text: None,
                 learned_pinyin_key: None,
                 learned_word: None,
+                punctuated_text: None,
             });
         }
         apply_s2t_if_enabled(&mut out.candidates, cfg, lex);
@@ -234,6 +239,7 @@ pub(super) fn compose_single_syllable_classic(
     received_at: Instant,
     is_cancelled: &impl Fn() -> bool,
     start: Instant,
+    capture_eval_telemetry: bool,
     out: &mut ComposeOutcome,
 ) {
         let mut seen = HashSet::new();
@@ -271,7 +277,7 @@ pub(super) fn compose_single_syllable_classic(
                 ctx_hash,
                 &parsed.paths[0],
                 None,
-                Duration::from_millis(80),
+                super::decode::aux_decode_budget(),
                 no_cache,
                 model,
                 None,
@@ -298,9 +304,10 @@ pub(super) fn compose_single_syllable_classic(
                         canonical_text: None,
                         learned_pinyin_key: None,
                         learned_word: None,
+                        punctuated_text: None,
                     });
                 }
-                if cfg.trace_capture_active() && !private {
+                if (cfg.trace_capture_active() && !private) || capture_eval_telemetry {
                     out.neural_hypotheses = Some(hyps);
                 }
             }
@@ -332,6 +339,7 @@ pub(super) fn compose_single_syllable_classic(
                     canonical_text: None,
                     learned_pinyin_key: None,
                     learned_word: None,
+                    punctuated_text: None,
                 });
             }
         }
@@ -347,6 +355,7 @@ pub(super) fn compose_single_syllable_classic(
                 canonical_text: None,
                 learned_pinyin_key: None,
                 learned_word: None,
+                punctuated_text: None,
             });
         }
         apply_s2t_if_enabled(&mut out.candidates, cfg, lex);
@@ -428,6 +437,7 @@ pub(super) fn compose_partial_tail(
                                 canonical_text: None,
                                 learned_pinyin_key: None,
                                 learned_word: None,
+                                punctuated_text: None,
                             });
                         }
                     }
@@ -453,6 +463,7 @@ pub(super) fn compose_partial_tail(
                                     canonical_text: None,
                                     learned_pinyin_key: Some(lpy),
                                     learned_word: Some(lw),
+                                    punctuated_text: None,
                                 });
                             }
                         }
@@ -483,6 +494,7 @@ pub(super) fn compose_partial_tail(
                                 canonical_text: None,
                                 learned_pinyin_key: None,
                                 learned_word: None,
+                                punctuated_text: None,
                             });
                             added += 1;
                             if added >= 6 {
@@ -515,6 +527,7 @@ pub(super) fn compose_partial_tail(
                                     canonical_text: None,
                                     learned_pinyin_key: Some(lpy),
                                     learned_word: Some(lw),
+                                    punctuated_text: None,
                                 });
                             }
                         }
@@ -646,6 +659,7 @@ pub(super) fn compose_partial_tail(
                         canonical_text: None,
                         learned_pinyin_key: None,
                         learned_word: None,
+                        punctuated_text: None,
                     });
                 }
                 if let Some(idx) = learning {
@@ -669,6 +683,7 @@ pub(super) fn compose_partial_tail(
                             canonical_text: None,
                             learned_pinyin_key: Some(lpy),
                             learned_word: Some(lw),
+                            punctuated_text: None,
                         });
                     }
                 }
@@ -703,6 +718,7 @@ pub(super) fn compose_partial_tail(
                         canonical_text: None,
                         learned_pinyin_key: Some(lpy),
                         learned_word: Some(lw),
+                        punctuated_text: None,
                     });
                 }
             }
@@ -733,6 +749,7 @@ pub(super) fn compose_partial_tail(
                     canonical_text: None,
                     learned_pinyin_key: None,
                     learned_word: None,
+                    punctuated_text: None,
                 });
             }
         }
@@ -758,6 +775,7 @@ pub(super) fn compose_partial_tail(
                 canonical_text: None,
                 learned_pinyin_key: None,
                 learned_word: None,
+                punctuated_text: None,
             });
         }
         annotate_neural_learned_candidates(&mut out.candidates, learning);

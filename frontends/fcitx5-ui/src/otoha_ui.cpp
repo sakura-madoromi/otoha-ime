@@ -2,6 +2,8 @@
 // 许可证：GPL-3.0-or-later
 #include "otoha_ui.h"
 
+#include "otoha_matrix_bridge.h"
+
 #ifdef OTOHA_UI_ENABLE_WAYLAND
 #include "wayland_backend.h"
 #endif
@@ -19,11 +21,13 @@
 #include <fcitx/userinterfacemanager.h>
 
 #include <dlfcn.h>
+#include <link.h>
 #include <sys/stat.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <nlohmann/json.hpp>
 #include <vector>
@@ -65,6 +69,25 @@ std::string resolveStudioUiPrefsPath() {
   return {};
 }
 
+/// 在进程已加载的共享库中定位 `libotoha.so` 路径（兼容 RTLD_LOCAL 插件加载隔离）。
+std::string findLoadedOtohaEnginePath() {
+  std::string found;
+  ::dl_iterate_phdr(
+      [](dl_phdr_info* info, size_t, void* data) -> int {
+        if (!info || !info->dlpi_name || !info->dlpi_name[0]) return 0;
+        const char* path = info->dlpi_name;
+        const char* slash = std::strrchr(path, '/');
+        const char* base = slash ? (slash + 1) : path;
+        if (std::strcmp(base, "libotoha.so") == 0) {
+          *static_cast<std::string*>(data) = path;
+          return 1;
+        }
+        return 0;
+      },
+      &found);
+  return found;
+}
+
 /// 展平 fcitx::Text 并提取第一段带 Underline 标记的 UTF-8 字节区间（用于绘制神经预测下划线）。
 void flattenTextWithUnderline(const fcitx::Text& text, std::string& out_str,
                               size_t& out_ul_start, size_t& out_ul_end) {
@@ -90,8 +113,31 @@ void flattenTextWithUnderline(const fcitx::Text& text, std::string& out_str,
 
 }  // namespace
 
+struct OtohaUI::MatrixBridgeState {
+  OtohaBridgeIsActiveFn is_active = nullptr;
+  OtohaBridgeInfoFn info = nullptr;
+  OtohaBridgeChunkAtFn chunk_at = nullptr;
+  OtohaBridgeChunkAltAtFn chunk_alt_at = nullptr;
+  OtohaBridgeColAtFn col_at = nullptr;
+  OtohaBridgeColAltAtFn col_alt_at = nullptr;
+  OtohaBridgeClickCellFn click_cell = nullptr;
+  OtohaBridgeScrollColFn scroll_col = nullptr;
+  OtohaBridgeMoveColFn move_col = nullptr;
+  OtohaBridgeGhostPunctFn ghost_punct = nullptr;
+  void* dl_handle = nullptr;
+  bool resolved = false;
+
+  ~MatrixBridgeState() {
+    if (dl_handle) {
+      ::dlclose(dl_handle);
+      dl_handle = nullptr;
+    }
+  }
+};
+
 OtohaUI::OtohaUI(fcitx::Instance* instance)
-    : instance_(instance),
+    : bridge_(std::make_unique<MatrixBridgeState>()),
+      instance_(instance),
       renderer_(otoha_ui_new()),
       studio_prefs_path_(resolveStudioUiPrefsPath()) {
   reloadStudioPrefsIfChanged(true);
@@ -259,6 +305,7 @@ void OtohaUI::resume() {
 
 void OtohaUI::suspend() {
   suspended_ = true;
+  matrix_mode_active_ = false;
   last_ic_.unwatch();
   last_display_.clear();
   if (renderer_) {
@@ -293,6 +340,46 @@ void OtohaUI::applyRendererConfig(float scale_factor, uint32_t max_logical_w) {
   otoha_ui_set_config(renderer_, &cfg);
 }
 
+bool OtohaUI::resolveMatrixBridge() {
+  if (!bridge_) return false;
+  if (bridge_->resolved) return true;
+
+  auto lookup = [this](const char* sym) -> void* {
+    if (void* p = ::dlsym(RTLD_DEFAULT, sym)) {
+      return p;
+    }
+    if (!bridge_->dl_handle) {
+      const std::string path = findLoadedOtohaEnginePath();
+      if (!path.empty()) {
+        bridge_->dl_handle = ::dlopen(path.c_str(), RTLD_NOLOAD | RTLD_LAZY);
+      }
+    }
+    return bridge_->dl_handle ? ::dlsym(bridge_->dl_handle, sym) : nullptr;
+  };
+
+  bridge_->is_active = reinterpret_cast<OtohaBridgeIsActiveFn>(lookup(OTOHA_BRIDGE_SYM_IS_ACTIVE));
+  bridge_->info = reinterpret_cast<OtohaBridgeInfoFn>(lookup(OTOHA_BRIDGE_SYM_INFO));
+  bridge_->chunk_at = reinterpret_cast<OtohaBridgeChunkAtFn>(lookup(OTOHA_BRIDGE_SYM_CHUNK_AT));
+  bridge_->chunk_alt_at =
+      reinterpret_cast<OtohaBridgeChunkAltAtFn>(lookup(OTOHA_BRIDGE_SYM_CHUNK_ALT_AT));
+  bridge_->col_at = reinterpret_cast<OtohaBridgeColAtFn>(lookup(OTOHA_BRIDGE_SYM_COL_AT));
+  bridge_->col_alt_at =
+      reinterpret_cast<OtohaBridgeColAltAtFn>(lookup(OTOHA_BRIDGE_SYM_COL_ALT_AT));
+  bridge_->click_cell =
+      reinterpret_cast<OtohaBridgeClickCellFn>(lookup(OTOHA_BRIDGE_SYM_CLICK_CELL));
+  bridge_->scroll_col =
+      reinterpret_cast<OtohaBridgeScrollColFn>(lookup(OTOHA_BRIDGE_SYM_SCROLL_COL));
+  bridge_->move_col = reinterpret_cast<OtohaBridgeMoveColFn>(lookup(OTOHA_BRIDGE_SYM_MOVE_COL));
+  // TODO(auto-punct-v1): 可选幽灵标点查询符号
+  bridge_->ghost_punct =
+      reinterpret_cast<OtohaBridgeGhostPunctFn>(lookup(OTOHA_BRIDGE_SYM_GHOST_PUNCT));
+
+  bridge_->resolved = (bridge_->is_active && bridge_->info && bridge_->chunk_at &&
+                       bridge_->chunk_alt_at && bridge_->col_at && bridge_->col_alt_at &&
+                       bridge_->click_cell && bridge_->scroll_col);
+  return bridge_->resolved;
+}
+
 bool OtohaUI::pushSnapshotFromInputContext(fcitx::InputContext* ic, float scale_factor,
                                            uint32_t max_logical_w, bool& out_has_content) {
   out_has_content = false;
@@ -300,6 +387,15 @@ bool OtohaUI::pushSnapshotFromInputContext(fcitx::InputContext* ic, float scale_
   const uint64_t now_ms = monotonicNowMs();
 
   if (!ic) {
+    if (matrix_mode_active_) {
+      OtohaUiMatrixState empty_m{};
+      empty_m.preedit_cursor = -1;
+      empty_m.visible = 0;
+      otoha_ui_update_matrix(renderer_, &empty_m, now_ms);
+      const bool vis = otoha_ui_measure_matrix(renderer_, now_ms).visible != 0;
+      if (!vis) matrix_mode_active_ = false;
+      return vis;
+    }
     OtohaUiSnapshotInput empty{};
     empty.cursor_index = -1;
     empty.page_index = -1;
@@ -313,6 +409,103 @@ bool OtohaUI::pushSnapshotFromInputContext(fcitx::InputContext* ic, float scale_
   const int32_t preedit_cursor = panel.preedit().cursor();
   const std::string aux_up_str = panel.auxUp().toString();
   const std::string aux_down_str = panel.auxDown().toString();
+
+  // 二维多粒度词组修订矩阵激活态：通过同进程 dlsym 零拷贝读取 OtohaEngine 状态送入渲染器
+  const bool is_otoha_im = (instance_ && instance_->inputMethod(ic) == "otoha");
+  if (is_otoha_im && resolveMatrixBridge() && bridge_->is_active(ic)) {
+    OtohaBridgeMatrixInfo mi{};
+    if (bridge_->info(ic, &mi) && mi.active && mi.col_count > 0) {
+      std::vector<std::vector<OtohaUiUtf8Slice>> chunk_alts(mi.chunk_count);
+      std::vector<OtohaUiMatrixChunk> ffi_chunks;
+      ffi_chunks.reserve(mi.chunk_count);
+      for (size_t i = 0; i < mi.chunk_count; ++i) {
+        OtohaBridgeMatrixChunk ch{};
+        if (!bridge_->chunk_at(ic, i, &ch)) continue;
+        chunk_alts[i].reserve(ch.alt_words_len);
+        for (size_t r = 0; r < ch.alt_words_len; ++r) {
+          const OtohaBridgeStrView alt = bridge_->chunk_alt_at(ic, i, r);
+          chunk_alts[i].push_back(OtohaUiUtf8Slice{alt.ptr, alt.len});
+        }
+        OtohaUiMatrixChunk item{};
+        item.col_start = static_cast<uint32_t>(ch.col_start);
+        item.col_end = static_cast<uint32_t>(ch.col_end);
+        item.current_text_ptr = ch.current_text.ptr;
+        item.current_text_len = ch.current_text.len;
+        item.min_margin = ch.min_margin;
+        item.pinned = ch.pinned ? 1 : 0;
+        item.explicit_pin = ch.explicit_pin ? 1 : 0;
+        item.alt_words = chunk_alts[i].empty() ? nullptr : chunk_alts[i].data();
+        item.alt_word_count = chunk_alts[i].size();
+        ffi_chunks.push_back(item);
+      }
+
+      std::vector<std::vector<OtohaUiUtf8Slice>> col_alts(mi.col_count);
+      std::vector<OtohaUiMatrixCharCol> ffi_cols;
+      ffi_cols.reserve(mi.col_count);
+      for (size_t c = 0; c < mi.col_count; ++c) {
+        OtohaBridgeMatrixCol col{};
+        if (!bridge_->col_at(ic, c, &col)) continue;
+        col_alts[c].reserve(col.alt_chars_len);
+        for (size_t r = 0; r < col.alt_chars_len; ++r) {
+          const OtohaBridgeStrView alt = bridge_->col_alt_at(ic, c, r);
+          col_alts[c].push_back(OtohaUiUtf8Slice{alt.ptr, alt.len});
+        }
+        OtohaUiMatrixCharCol item{};
+        item.col_idx = static_cast<uint32_t>(col.col_idx);
+        item.current_char_ptr = col.current_char.ptr;
+        item.current_char_len = col.current_char.len;
+        item.margin = col.margin;
+        item.pinned = col.pinned ? 1 : 0;
+        item.scroll_offset = static_cast<uint32_t>(col.scroll_offset);
+        item.alt_chars = col_alts[c].empty() ? nullptr : col_alts[c].data();
+        item.alt_char_count = col_alts[c].size();
+        ffi_cols.push_back(item);
+      }
+
+      // TODO(auto-punct-v1): 可选句末幽灵标点 UTF-8 覆盖
+      OtohaBridgeStrView ghost{nullptr, 0};
+      if (mi.auto_punct_ghost_enabled && bridge_->ghost_punct) {
+        ghost = bridge_->ghost_punct(ic);
+      }
+
+      applyRendererConfig(scale_factor, max_logical_w);
+      if (!matrix_mode_active_) {
+        otoha_ui_set_hover_at(renderer_, -1, now_ms);
+      }
+
+      OtohaUiMatrixState mstate{};
+      mstate.preedit_ptr = preedit_str.data();
+      mstate.preedit_len = preedit_str.size();
+      mstate.preedit_cursor = preedit_str.empty() ? -1 : preedit_cursor;
+      mstate.aux_up_ptr = aux_up_str.data();
+      mstate.aux_up_len = aux_up_str.size();
+      mstate.ghost_punct_ptr = (ghost.ptr && ghost.len > 0) ? ghost.ptr : nullptr;
+      mstate.ghost_punct_len = (ghost.ptr && ghost.len > 0) ? ghost.len : 0;
+      mstate.chunks = ffi_chunks.empty() ? nullptr : ffi_chunks.data();
+      mstate.chunk_count = ffi_chunks.size();
+      mstate.char_cols = ffi_cols.empty() ? nullptr : ffi_cols.data();
+      mstate.char_col_count = ffi_cols.size();
+      mstate.word_row_count = static_cast<uint32_t>(mi.word_row_count);
+      mstate.visible_char_rows = 4u;
+      mstate.focus_zone = mi.zone;
+      mstate.focus_col_idx = static_cast<uint32_t>(mi.col_idx);
+      mstate.focus_row_in_zone = static_cast<uint32_t>(mi.row_in_zone);
+      mstate.low_margin_threshold = mi.low_margin_threshold;
+      mstate.visible = 1;
+
+      out_has_content = true;
+      matrix_mode_active_ = true;
+      otoha_ui_update_matrix(renderer_, &mstate, now_ms);
+      return otoha_ui_measure_matrix(renderer_, now_ms).visible != 0;
+    }
+  }
+
+  // 从矩阵态平滑切回单行候选框：清空矩阵悬停态并直接推送单行快照
+  if (matrix_mode_active_) {
+    OtohaUiMatrixHit empty_hit{};
+    otoha_ui_matrix_set_hover_at(renderer_, &empty_hit, now_ms);
+    matrix_mode_active_ = false;
+  }
 
   auto clist = panel.candidateList();
   bool has_prev = false;
@@ -385,6 +578,14 @@ bool OtohaUI::pushSnapshotFromInputContext(fcitx::InputContext* ic, float scale_
   snap.has_next_page = has_next ? 1 : 0;
   snap.visible = visible ? 1 : 0;
 
+  // TODO(auto-punct-v1): 单行态可选句末幽灵标点覆盖
+  if (is_otoha_im && resolveMatrixBridge() && bridge_->ghost_punct) {
+    const OtohaBridgeStrView ghost = bridge_->ghost_punct(ic);
+    otoha_ui_set_ghost_punct(renderer_, ghost.ptr, ghost.len);
+  } else {
+    otoha_ui_set_ghost_punct(renderer_, nullptr, 0);
+  }
+
   otoha_ui_update_snapshot(renderer_, &snap, now_ms);
   return otoha_ui_measure(renderer_, now_ms).visible != 0;
 }
@@ -396,6 +597,7 @@ void OtohaUI::update(fcitx::UserInterfaceComponent component, fcitx::InputContex
 
   reloadStudioPrefsIfChanged(false);
   if (!settings_.enabled) {
+    matrix_mode_active_ = false;
     if (renderer_) otoha_ui_reset_immediate(renderer_);
     hideAllBackends();
     notifyAvailabilityChanged();
@@ -447,6 +649,7 @@ void OtohaUI::update(fcitx::UserInterfaceComponent component, fcitx::InputContex
       // 此时跳过淡出立刻隐去，彻底消除上屏位置割裂；跨窗口或 Esc/退格清空等场景照常淡出。
       if (last_commit_ms_ > 0 && last_commit_ic_.isValid() && last_commit_ic_.get() == ic &&
           now_ms - last_commit_ms_ <= 120ULL) {
+        matrix_mode_active_ = false;
         if (renderer_) otoha_ui_reset_immediate(renderer_);
         still_drawing = false;
       }
@@ -463,6 +666,13 @@ void OtohaUI::update(fcitx::UserInterfaceComponent component, fcitx::InputContex
 #endif
     const float scale = xcb_->scaleFactorForDisplay(display);
     const uint32_t max_w = xcb_->maxLogicalWidthForDisplay(display);
+    const uint64_t now_ms = monotonicNowMs();
+    // 若同一 InputContext 刚刚发生上屏（<=120ms），标记本次可能触发的退场为 Commit 确认语义（极轻上浮）；
+    // 若本次仍有新内容，渲染器会自动重置为默认 Cancel 语义。
+    if (renderer_ && last_commit_ms_ > 0 && last_commit_ic_.isValid() &&
+        last_commit_ic_.get() == ic && now_ms - last_commit_ms_ <= 120ULL) {
+      otoha_ui_set_next_exit_reason(renderer_, OTOHA_UI_EXIT_COMMIT);
+    }
     bool has_content = false;
     const bool still_drawing = pushSnapshotFromInputContext(ic, scale, max_w, has_content);
     // XCB 退场期间冻结窗口坐标，保证上屏后始终在原输入框位置原地淡出
@@ -503,6 +713,108 @@ void OtohaUI::handlePointerScroll(bool page_next) {
     pageable->prev();
     ic->updateUserInterface(fcitx::UserInterfaceComponent::InputPanel);
   }
+}
+
+OtohaUiFrameMetrics OtohaUI::measureCurrent(uint64_t now_ms) const {
+  if (!renderer_) return OtohaUiFrameMetrics{};
+  return matrix_mode_active_ ? otoha_ui_measure_matrix(renderer_, now_ms)
+                             : otoha_ui_measure(renderer_, now_ms);
+}
+
+bool OtohaUI::renderCurrentBgra(uint64_t now_ms, uint8_t* dst_bgra, uint32_t width,
+                                uint32_t height, uint32_t stride_bytes) const {
+  if (!renderer_) return false;
+  return matrix_mode_active_
+             ? otoha_ui_render_matrix_bgra(renderer_, now_ms, dst_bgra, width, height, stride_bytes)
+             : otoha_ui_render_bgra(renderer_, now_ms, dst_bgra, width, height, stride_bytes);
+}
+
+bool OtohaUI::handlePointerMotion(float logical_x, float logical_y) {
+  if (!renderer_) return false;
+  const uint64_t now_ms = monotonicNowMs();
+  if (matrix_mode_active_) {
+    const OtohaUiMatrixHit hit = otoha_ui_matrix_hit_test(renderer_, logical_x, logical_y);
+    return otoha_ui_matrix_set_hover_at(renderer_, &hit, now_ms);
+  }
+  const int32_t hit = otoha_ui_hit_test(renderer_, logical_x, logical_y);
+  return otoha_ui_set_hover_at(renderer_, hit, now_ms);
+}
+
+bool OtohaUI::handlePointerLeave() {
+  if (!renderer_) return false;
+  const uint64_t now_ms = monotonicNowMs();
+  if (matrix_mode_active_) {
+    OtohaUiMatrixHit empty{};
+    return otoha_ui_matrix_set_hover_at(renderer_, &empty, now_ms);
+  }
+  return otoha_ui_set_hover_at(renderer_, -1, now_ms);
+}
+
+void OtohaUI::handlePointerClick(float logical_x, float logical_y, bool shift_held) {
+  if (!renderer_) return;
+  if (matrix_mode_active_) {
+    auto* ic = last_ic_.get();
+    if (!ic || !resolveMatrixBridge()) return;
+    const OtohaUiMatrixHit hit = otoha_ui_matrix_hit_test(renderer_, logical_x, logical_y);
+    switch (hit.kind) {
+      case OTOHA_UI_MATRIX_HIT_HEADER_ROW0:
+        (void)bridge_->click_cell(ic, OTOHA_UI_MATRIX_ZONE_HEADER_ROW0, hit.col_idx, 0,
+                                  shift_held);
+        break;
+      case OTOHA_UI_MATRIX_HIT_WORD_CELL:
+        (void)bridge_->click_cell(ic, OTOHA_UI_MATRIX_ZONE_WORD_ROWS, hit.col_idx,
+                                  hit.row_in_zone, shift_held);
+        break;
+      case OTOHA_UI_MATRIX_HIT_CHAR_CELL:
+        (void)bridge_->click_cell(ic, OTOHA_UI_MATRIX_ZONE_CHAR_ROWS, hit.col_idx,
+                                  hit.row_in_zone, shift_held);
+        break;
+      case OTOHA_UI_MATRIX_HIT_COL_SCROLL_UP:
+        (void)bridge_->scroll_col(ic, hit.col_idx, -1);
+        break;
+      case OTOHA_UI_MATRIX_HIT_COL_SCROLL_DOWN:
+        (void)bridge_->scroll_col(ic, hit.col_idx, 1);
+        break;
+      case OTOHA_UI_MATRIX_HIT_VIEWPORT_PREV:
+        if (bridge_->move_col) {
+          (void)bridge_->move_col(ic, -1);
+        }
+        break;
+      case OTOHA_UI_MATRIX_HIT_VIEWPORT_NEXT:
+        if (bridge_->move_col) {
+          (void)bridge_->move_col(ic, 1);
+        }
+        break;
+      default:
+        break;
+    }
+    return;
+  }
+  const int32_t hit = otoha_ui_hit_test(renderer_, logical_x, logical_y);
+  if (hit != -1) {
+    handlePointerHit(hit);
+  }
+}
+
+void OtohaUI::handlePointerWheel(float logical_x, float logical_y, bool scroll_down) {
+  if (!renderer_) return;
+  if (matrix_mode_active_) {
+    auto* ic = last_ic_.get();
+    if (!ic || !resolveMatrixBridge()) return;
+    const OtohaUiMatrixHit hit = otoha_ui_matrix_hit_test(renderer_, logical_x, logical_y);
+    if (hit.kind == OTOHA_UI_MATRIX_HIT_CHAR_CELL ||
+        hit.kind == OTOHA_UI_MATRIX_HIT_COL_SCROLL_UP ||
+        hit.kind == OTOHA_UI_MATRIX_HIT_COL_SCROLL_DOWN) {
+      (void)bridge_->scroll_col(ic, hit.col_idx, scroll_down ? 1 : -1);
+    }
+    return;
+  }
+  handlePointerScroll(scroll_down);
+}
+
+void OtohaUI::onBackendHidden() {
+  (void)handlePointerLeave();
+  matrix_mode_active_ = false;
 }
 
 }  // namespace otoha::fcitx5_ui

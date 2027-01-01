@@ -38,6 +38,9 @@ using J = nlohmann::json;
 
 namespace {
 
+/// 同进程 `dlsym` 桥接使用的当前活跃引擎实例指针（Fcitx5 主事件循环单线程访问）。
+OtohaEngine* g_active_engine = nullptr;
+
 /// 运行时动态探测 libFcitx5Core 是否导出 GlobalConfig::modifierOnlyKeyTimeout（Fcitx5 5.1.12+）。
 /// 保证在 Ubuntu 24.04（5.1.7 头文件）编译的通用二进制包在 Arch/Fedora 等新宿主上仍跟随用户配置。
 [[maybe_unused]] int resolveModifierOnlyTimeoutRuntime(const fcitx::GlobalConfig& gcfg) {
@@ -169,6 +172,7 @@ OtohaEngine::OtohaEngine(fcitx::Instance* instance)
     : instance_(instance),
       factory_([this](fcitx::InputContext&) { return new OtohaState(next_wire_id_++); }),
       ctx_store_(otoha_ctx_store_new()) {
+  g_active_engine = this;
   instance_->inputContextManager().registerProperty("otohaState", &factory_);
 #ifdef OTOHA_BUILD_VERSION
   FCITX_INFO() << "otoha: Fcitx5 engine loaded (v" << OTOHA_BUILD_VERSION << ")";
@@ -298,6 +302,9 @@ OtohaEngine::OtohaEngine(fcitx::Instance* instance)
 }
 
 OtohaEngine::~OtohaEngine() {
+  if (g_active_engine == this) {
+    g_active_engine = nullptr;
+  }
   watchers_.clear();
   connections_.clear();
   if (ctx_store_) {
@@ -524,11 +531,29 @@ void OtohaEngine::sendContextWarmup(fcitx::InputContext* ic, OtohaState* st) {
   otoha::zeroize_string(payload);
 }
 
+void OtohaEngine::syncMatrixConfig(OtohaState* st) const {
+  if (!st || !st->fsm_) return;
+  const OtohaMatrixConfig mcfg = otoha::to_matrix_config(cfg_);
+  otoha_session_set_matrix_config(st->fsm_, &mcfg);
+}
+
+void OtohaEngine::syncAllMatrixConfigs() {
+  if (!instance_) return;
+  const OtohaMatrixConfig mcfg = otoha::to_matrix_config(cfg_);
+  instance_->inputContextManager().foreach([this, &mcfg](fcitx::InputContext* ic) {
+    if (auto* st = ic->propertyFor(&factory_); st && st->fsm_) {
+      otoha_session_set_matrix_config(st->fsm_, &mcfg);
+    }
+    return true;
+  });
+}
+
 void OtohaEngine::applyConfigJson(const void* json_obj, uint64_t ver) {
   const bool prev_priv = cfg_.privacy_mode;
   const bool prev_ctx = cfg_.context_disambiguation_enabled;
   otoha::apply_config_json(cfg_, &config_version_, *static_cast<const J*>(json_obj), ver);
   has_config_snapshot_ = true;
+  syncAllMatrixConfigs();
   if (ctx_store_ &&
       ((cfg_.privacy_mode && !prev_priv) || (!cfg_.context_disambiguation_enabled && prev_ctx))) {
     otoha_ctx_store_clear_all(ctx_store_);
@@ -930,6 +955,7 @@ void OtohaEngine::activate(const fcitx::InputMethodEntry&, fcitx::InputContextEv
                      reason == fcitx::InputMethodSwitchedReason::Other);
   }
   if (auto* st = ic->propertyFor(&factory_)) {
+    syncMatrixConfig(st);
     const bool pwd = isPassword(ic);
     const bool sens = isSensitive(ic);
     const bool excl = cfg_.is_app_excluded(ic->program());
@@ -1028,6 +1054,7 @@ void OtohaEngine::composeAndRender(fcitx::InputContext* ic, OtohaState* st,
     return;
   }
 
+  syncMatrixConfig(st);
   OtohaFsmStateSummary sum{};
   (void)otoha_fsm_state_summary(st->fsm_, &sum);
   const OtohaFsmConfig fcfg = buildFsmConfig();
@@ -1047,6 +1074,7 @@ void OtohaEngine::composeAndRender(fcitx::InputContext* ic, OtohaState* st,
            {"cycle_index", creq.cycle_index},
            {"allow_hint", creq.allow_hint},
            {"client_config_version", config_version_}};
+  otoha::append_matrix_compose_request_fields(msg, st->fsm_);
   if (!ic->program().empty()) {
     msg["app"] = ic->program();
   }
@@ -1137,6 +1165,9 @@ void OtohaEngine::composeAndRender(fcitx::InputContext* ic, OtohaState* st,
         (void)otoha_fsm_apply_compose_response(st->fsm_, false, nullptr, 0, false, 0, nullptr, 0, 0,
                                                false, empty_cfg.hint_delay_ms, is_cycle_or_hint,
                                                &empty_cfg);
+        if (otoha_session_want_matrix(st->fsm_) || otoha_session_is_matrix_active(st->fsm_)) {
+          otoha_session_matrix_collapse(st->fsm_);
+        }
         renderPanel(ic, st);
       }
       return;
@@ -1160,6 +1191,7 @@ void OtohaEngine::composeAndRender(fcitx::InputContext* ic, OtohaState* st,
       size_t underline_bytes = 0;
       std::string learned_pinyin_key;
       std::string learned_word;
+      std::string punctuated_text;
     };
     std::vector<OwnedCand> owned;
     std::vector<OtohaFsmCandidateInput> inputs;
@@ -1185,6 +1217,10 @@ void OtohaEngine::composeAndRender(fcitx::InputContext* ic, OtohaState* st,
         }
         if (item.contains("learned_word") && item["learned_word"].is_string()) {
           oc.learned_word = item["learned_word"].get<std::string>();
+        }
+        // TODO(auto-punct-v1): 解析可选自动标点文本，待加载标点模型后用于预览与上屏
+        if (item.contains("punctuated_text") && item["punctuated_text"].is_string()) {
+          oc.punctuated_text = item["punctuated_text"].get<std::string>();
         }
         owned.push_back(std::move(oc));
       }
@@ -1222,6 +1258,20 @@ void OtohaEngine::composeAndRender(fcitx::InputContext* ic, OtohaState* st,
         inputs.empty() ? nullptr : inputs.data(), inputs.size(), sentence_count, hint_eligible,
         hint_delay_ms, is_cycle_or_hint, &after_cfg);
 
+    // TODO(auto-punct-v1): 写入可选候选自动标点文本
+    for (size_t i = 0; i < owned.size(); ++i) {
+      if (!owned[i].punctuated_text.empty()) {
+        (void)otoha_session_set_candidate_punctuated_text(
+            st->fsm_, i, owned[i].punctuated_text.data(), owned[i].punctuated_text.size());
+      }
+    }
+
+    // 仅当响应包含二维修订矩阵载荷时更新矩阵快照与焦点；
+    // 若当前请求期望矩阵但响应缺失或非法，收起矩阵以免按键被空矩阵吞噬。
+    if (!otoha::apply_matrix_payload_json(st->fsm_, res) && otoha_session_want_matrix(st->fsm_)) {
+      otoha_session_matrix_collapse(st->fsm_);
+    }
+
     for (auto& oc : owned) {
       otoha::zeroize_string(oc.text);
       otoha::zeroize_string(oc.canonical_text);
@@ -1229,6 +1279,7 @@ void OtohaEngine::composeAndRender(fcitx::InputContext* ic, OtohaState* st,
       otoha::zeroize_string(oc.preedit);
       otoha::zeroize_string(oc.learned_pinyin_key);
       otoha::zeroize_string(oc.learned_word);
+      otoha::zeroize_string(oc.punctuated_text);
     }
 
     renderPanel(ic, st);
@@ -1388,6 +1439,7 @@ void OtohaEngine::commitFromFsm(fcitx::InputContext* ic, OtohaState* st) {
             {"tab_cycles", cv.tab_cycles},
             {"tab_rescued", cv.tab_cycles > 0 && primary_source == "otoha_alt"},
             {"hint_shown", cv.saw_hint_shown}};
+    otoha::append_commit_flags_stats_json(ev, st->fsm_);
     if (!ic->program().empty()) ev["app"] = ic->program();
     J msg = {{"type", "commit_stats"}, {"event", std::move(ev)}};
     if (!ipc_.send_only(msg.dump())) {
@@ -1503,7 +1555,223 @@ bool OtohaEngine::forgetCandidateByIndex(fcitx::InputContext* ic, OtohaState* st
   return succeeded;
 }
 
+bool OtohaEngine::bridgeMatrixIsActive(fcitx::InputContext* ic) const {
+  if (!ic) return false;
+  auto* st = ic->propertyFor(&factory_);
+  if (!st || !st->fsm_ || !otoha_session_is_matrix_active(st->fsm_)) return false;
+  OtohaFsmStateSummary sum{};
+  return otoha_fsm_state_summary(st->fsm_, &sum) && !sum.readonly_notice;
+}
+
+bool OtohaEngine::bridgeMatrixInfo(fcitx::InputContext* ic, OtohaBridgeMatrixInfo* out) const {
+  if (!ic || !out) return false;
+  auto* st = ic->propertyFor(&factory_);
+  if (!st || !st->fsm_) return false;
+  OtohaMatrixInfo mi{};
+  if (!otoha_session_matrix_info(st->fsm_, &mi)) return false;
+  out->active = mi.active;
+  out->zone = mi.zone;
+  out->col_idx = mi.col_idx;
+  out->row_in_zone = mi.row_in_zone;
+  out->word_row_count = mi.word_row_count;
+  out->chunk_count = mi.chunk_count;
+  out->col_count = mi.col_count;
+  out->low_margin_threshold = cfg_.chunk_low_margin_threshold;
+  // TODO(auto-punct-v1): 仅在启用自动标点、启用幽灵预览且模型支持时打开标志
+  out->auto_punct_ghost_enabled =
+      cfg_.auto_punct_enabled && cfg_.auto_punct_ghost_preview && cfg_.model_supports_auto_punct;
+  return true;
+}
+
+bool OtohaEngine::bridgeMatrixChunkAt(fcitx::InputContext* ic, size_t chunk_idx,
+                                      OtohaBridgeMatrixChunk* out) const {
+  if (!ic || !out) return false;
+  auto* st = ic->propertyFor(&factory_);
+  if (!st || !st->fsm_) return false;
+  OtohaMatrixChunkView v{};
+  if (!otoha_session_matrix_chunk_at(st->fsm_, chunk_idx, &v)) return false;
+  out->col_start = v.col_start;
+  out->col_end = v.col_end;
+  out->current_text = OtohaBridgeStrView{v.current_text.ptr, v.current_text.len};
+  out->min_margin = v.min_margin;
+  out->pinned = v.pinned;
+  out->explicit_pin = v.explicit_pin;
+  out->alt_words_len = v.alt_words_len;
+  return true;
+}
+
+OtohaBridgeStrView OtohaEngine::bridgeMatrixChunkAltAt(fcitx::InputContext* ic, size_t chunk_idx,
+                                                     size_t alt_idx) const {
+  if (!ic) return OtohaBridgeStrView{nullptr, 0};
+  auto* st = ic->propertyFor(&factory_);
+  if (!st || !st->fsm_) return OtohaBridgeStrView{nullptr, 0};
+  const OtohaStrView v = otoha_session_matrix_chunk_alt_at(st->fsm_, chunk_idx, alt_idx);
+  return OtohaBridgeStrView{v.ptr, v.len};
+}
+
+bool OtohaEngine::bridgeMatrixColAt(fcitx::InputContext* ic, size_t col_idx,
+                                    OtohaBridgeMatrixCol* out) const {
+  if (!ic || !out) return false;
+  auto* st = ic->propertyFor(&factory_);
+  if (!st || !st->fsm_) return false;
+  OtohaMatrixColView v{};
+  if (!otoha_session_matrix_col_at(st->fsm_, col_idx, &v)) return false;
+  out->col_idx = v.col_idx;
+  out->current_char = OtohaBridgeStrView{v.current_char.ptr, v.current_char.len};
+  out->margin = v.margin;
+  out->pinned = v.pinned;
+  out->scroll_offset = v.scroll_offset;
+  out->alt_chars_len = v.alt_chars_len;
+  return true;
+}
+
+OtohaBridgeStrView OtohaEngine::bridgeMatrixColAltAt(fcitx::InputContext* ic, size_t col_idx,
+                                                   size_t alt_idx) const {
+  if (!ic) return OtohaBridgeStrView{nullptr, 0};
+  auto* st = ic->propertyFor(&factory_);
+  if (!st || !st->fsm_) return OtohaBridgeStrView{nullptr, 0};
+  const OtohaStrView v = otoha_session_matrix_col_alt_at(st->fsm_, col_idx, alt_idx);
+  return OtohaBridgeStrView{v.ptr, v.len};
+}
+
+bool OtohaEngine::bridgeMatrixClickCell(fcitx::InputContext* ic, uint8_t zone, size_t col_idx,
+                                        size_t row_in_zone, bool shift_held) {
+  if (!ic) return false;
+  auto* st = ic->propertyFor(&factory_);
+  if (!st || !st->fsm_) return false;
+  syncMatrixConfig(st);
+  const OtohaFsmOutcome out =
+      otoha_session_matrix_click_cell(st->fsm_, zone, col_idx, row_in_zone, shift_held);
+  handleFsmOutcome(ic, st, out);
+  return out.consumed;
+}
+
+bool OtohaEngine::bridgeMatrixScrollCol(fcitx::InputContext* ic, size_t col_idx, int32_t delta) {
+  if (!ic) return false;
+  auto* st = ic->propertyFor(&factory_);
+  if (!st || !st->fsm_) return false;
+  if (!otoha_session_matrix_scroll_col(st->fsm_, col_idx, delta)) {
+    return false;
+  }
+  renderPanel(ic, st);
+  return true;
+}
+
+bool OtohaEngine::bridgeMatrixMoveCol(fcitx::InputContext* ic, int32_t delta) {
+  if (!ic || delta == 0) return false;
+  auto* st = ic->propertyFor(&factory_);
+  if (!st || !st->fsm_ || !otoha_session_is_matrix_active(st->fsm_)) return false;
+  OtohaFsmStateSummary sum{};
+  if (!otoha_fsm_state_summary(st->fsm_, &sum) || sum.readonly_notice) return false;
+  OtohaMatrixInfo mi{};
+  if (!otoha_session_matrix_info(st->fsm_, &mi) || !mi.active || mi.col_count == 0) {
+    return false;
+  }
+  const OtohaFsmConfig fsm_cfg = buildFsmConfig();
+  const bool move_right = (delta > 0);
+  const int64_t abs_delta = delta < 0 ? -static_cast<int64_t>(delta) : static_cast<int64_t>(delta);
+  const int64_t steps = std::min<int64_t>(abs_delta, static_cast<int64_t>(mi.col_count));
+  bool changed = false;
+  for (int64_t i = 0; i < steps; ++i) {
+    OtohaFsmKeyEvent ev{};
+    ev.key = move_right ? OTOHA_FSM_KEY_RIGHT : OTOHA_FSM_KEY_LEFT;
+    ev.mods = 0;
+    ev.now_us = otoha::monotonic_us();
+    const OtohaFsmOutcome out = otoha_fsm_on_key(st->fsm_, ev, &fsm_cfg);
+    if (!out.panel_changed) break;
+    changed = true;
+  }
+  if (changed) {
+    renderPanel(ic, st);
+  }
+  return changed;
+}
+
+OtohaBridgeStrView OtohaEngine::bridgeGhostPunct(fcitx::InputContext* ic) const {
+  // TODO(auto-punct-v1): 待加载含 auto_punct_v1 的模型权重并导出候选标点视图后，返回首选句末幽灵标点
+  (void)ic;
+  return OtohaBridgeStrView{nullptr, 0};
+}
+
 }  // namespace otoha::fcitx5_addon
+
+extern "C" {
+
+#define OTOHA_BRIDGE_EXPORT __attribute__((visibility("default")))
+
+OTOHA_BRIDGE_EXPORT bool otoha_bridge_matrix_is_active(void* ic) {
+  using otoha::fcitx5_addon::g_active_engine;
+  return g_active_engine &&
+         g_active_engine->bridgeMatrixIsActive(static_cast<fcitx::InputContext*>(ic));
+}
+
+OTOHA_BRIDGE_EXPORT bool otoha_bridge_matrix_info(void* ic, OtohaBridgeMatrixInfo* out) {
+  using otoha::fcitx5_addon::g_active_engine;
+  return g_active_engine &&
+         g_active_engine->bridgeMatrixInfo(static_cast<fcitx::InputContext*>(ic), out);
+}
+
+OTOHA_BRIDGE_EXPORT bool otoha_bridge_matrix_chunk_at(void* ic, size_t chunk_idx,
+                                                      OtohaBridgeMatrixChunk* out) {
+  using otoha::fcitx5_addon::g_active_engine;
+  return g_active_engine &&
+         g_active_engine->bridgeMatrixChunkAt(static_cast<fcitx::InputContext*>(ic), chunk_idx,
+                                              out);
+}
+
+OTOHA_BRIDGE_EXPORT OtohaBridgeStrView otoha_bridge_matrix_chunk_alt_at(void* ic, size_t chunk_idx,
+                                                                        size_t alt_idx) {
+  using otoha::fcitx5_addon::g_active_engine;
+  if (!g_active_engine) return OtohaBridgeStrView{nullptr, 0};
+  return g_active_engine->bridgeMatrixChunkAltAt(static_cast<fcitx::InputContext*>(ic), chunk_idx,
+                                                   alt_idx);
+}
+
+OTOHA_BRIDGE_EXPORT bool otoha_bridge_matrix_col_at(void* ic, size_t col_idx,
+                                                    OtohaBridgeMatrixCol* out) {
+  using otoha::fcitx5_addon::g_active_engine;
+  return g_active_engine &&
+         g_active_engine->bridgeMatrixColAt(static_cast<fcitx::InputContext*>(ic), col_idx, out);
+}
+
+OTOHA_BRIDGE_EXPORT OtohaBridgeStrView otoha_bridge_matrix_col_alt_at(void* ic, size_t col_idx,
+                                                                      size_t alt_idx) {
+  using otoha::fcitx5_addon::g_active_engine;
+  if (!g_active_engine) return OtohaBridgeStrView{nullptr, 0};
+  return g_active_engine->bridgeMatrixColAltAt(static_cast<fcitx::InputContext*>(ic), col_idx,
+                                                 alt_idx);
+}
+
+OTOHA_BRIDGE_EXPORT bool otoha_bridge_matrix_click_cell(void* ic, uint8_t zone, size_t col_idx,
+                                                        size_t row_in_zone, bool shift_held) {
+  using otoha::fcitx5_addon::g_active_engine;
+  return g_active_engine &&
+         g_active_engine->bridgeMatrixClickCell(static_cast<fcitx::InputContext*>(ic), zone,
+                                                col_idx, row_in_zone, shift_held);
+}
+
+OTOHA_BRIDGE_EXPORT bool otoha_bridge_matrix_scroll_col(void* ic, size_t col_idx, int32_t delta) {
+  using otoha::fcitx5_addon::g_active_engine;
+  return g_active_engine &&
+         g_active_engine->bridgeMatrixScrollCol(static_cast<fcitx::InputContext*>(ic), col_idx,
+                                                delta);
+}
+
+OTOHA_BRIDGE_EXPORT bool otoha_bridge_matrix_move_col(void* ic, int32_t delta) {
+  using otoha::fcitx5_addon::g_active_engine;
+  return g_active_engine &&
+         g_active_engine->bridgeMatrixMoveCol(static_cast<fcitx::InputContext*>(ic), delta);
+}
+
+OTOHA_BRIDGE_EXPORT OtohaBridgeStrView otoha_bridge_ghost_punct(void* ic) {
+  using otoha::fcitx5_addon::g_active_engine;
+  if (!g_active_engine) return OtohaBridgeStrView{nullptr, 0};
+  return g_active_engine->bridgeGhostPunct(static_cast<fcitx::InputContext*>(ic));
+}
+
+#undef OTOHA_BRIDGE_EXPORT
+
+}  // extern "C"
 
 #ifdef FCITX_ADDON_FACTORY_V2_BACKWARDS
 FCITX_ADDON_FACTORY_V2_BACKWARDS(otoha, otoha::fcitx5_addon::OtohaEngineFactory)

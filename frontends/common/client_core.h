@@ -51,6 +51,16 @@ struct LiveConfig {
   bool select_char_brackets = true;
   int candidate_page_size = 7;
   bool candidate_underline = true;
+  // 二维多粒度词组修订矩阵与自动标点预留配置（与 RuntimeConfig 热同步）
+  bool chunk_grid_enabled = true;
+  std::string chunk_grid_trigger_key = "ctrl_down";
+  std::string chunk_repredict_mode = "lock_left_auto";
+  float chunk_low_margin_threshold = 0.35f;
+  // TODO(auto-punct-v1): 自动断句加标点上屏预留开关、热键与模型能力位
+  bool auto_punct_enabled = false;
+  std::string auto_punct_commit_key = "ctrl_enter";
+  bool auto_punct_ghost_preview = true;
+  bool model_supports_auto_punct = false;
   bool tools_calculator = true;
   bool tools_unicode = true;
   bool stats_enabled = true;
@@ -111,5 +121,22 @@ std::string scheme_display_name(const std::string& id);
 /// 将 `otoha-runtime` 下发的 JSON 配置对象原地合入 `LiveConfig` 并更新版本号。
 void apply_config_json(LiveConfig& cfg, uint64_t* config_version, const nlohmann::json& c,
                        uint64_t ver);
+
+/// 将 `LiveConfig` 中的二维矩阵与自动标点预留字段转换为 `OtohaMatrixConfig`。
+OtohaMatrixConfig to_matrix_config(const LiveConfig& cfg);
+
+/// 向 `ComposeRequest` JSON 追加 `want_matrix` 与 `pinned_spans`（从 `otoha-session` 读取）。
+void append_matrix_compose_request_fields(nlohmann::json& msg, const OtohaSessionFsm* fsm);
+
+/// 解析 `ComposeResult.matrix` JSON 并写入 `otoha-session`（零化临时明文缓冲）。
+/// 返回 `true` 表示响应包含有效矩阵对象并已成功应用。
+bool apply_matrix_payload_json(OtohaSessionFsm* fsm, const nlohmann::json& res);
+
+/// TODO(auto-punct-v1): 解析可选 `punctuated_text` 字段并写入指定下标候选。
+bool apply_candidate_punctuated_text_json(OtohaSessionFsm* fsm, size_t idx,
+                                          const nlohmann::json& item);
+
+/// 向 `CommitStatsEvent` JSON 追加零明文统计标志 `chunk_grid_used` 与 `auto_punct_commit`。
+void append_commit_flags_stats_json(nlohmann::json& ev, const OtohaSessionFsm* fsm);
 
 }  // namespace otoha

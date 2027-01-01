@@ -328,6 +328,7 @@ pub(super) fn rank_neural_candidates(
         canonical_text: None,
         learned_pinyin_key: None,
         learned_word: None,
+        punctuated_text: None,
     });
     seen.insert(primary.text.clone());
 
@@ -356,6 +357,7 @@ pub(super) fn rank_neural_candidates(
                 canonical_text: None,
                 learned_pinyin_key: None,
                 learned_word: None,
+                punctuated_text: None,
             });
             if items.len() >= 2 {
                 break;
@@ -430,6 +432,7 @@ pub(super) fn rank_neural_candidates(
                         canonical_text: None,
                         learned_pinyin_key: None,
                         learned_word: None,
+                        punctuated_text: None,
                     });
                     if hi == 0 {
                         top1_had_multi_word = true;
@@ -456,6 +459,7 @@ pub(super) fn rank_neural_candidates(
                     canonical_text: None,
                     learned_pinyin_key: None,
                     learned_word: None,
+                    punctuated_text: None,
                 });
             }
         }
@@ -654,6 +658,7 @@ pub(super) fn append_classic_candidates(
                         canonical_text: None,
                         learned_pinyin_key: None,
                         learned_word: None,
+                        punctuated_text: None,
                     });
                 }
                 continue;
@@ -673,6 +678,7 @@ pub(super) fn append_classic_candidates(
                         canonical_text: None,
                         learned_pinyin_key: None,
                         learned_word: None,
+                        punctuated_text: None,
                     });
                 } else {
                     static_rows.push((entry.text, weight));
@@ -705,6 +711,7 @@ pub(super) fn append_classic_candidates(
                     canonical_text: None,
                     learned_pinyin_key: lpy,
                     learned_word: lword,
+                    punctuated_text: None,
                 });
             }
         }
@@ -731,6 +738,7 @@ pub(super) fn append_classic_candidates(
                         canonical_text: None,
                         learned_pinyin_key: None,
                         learned_word: None,
+                        punctuated_text: None,
                     };
                     if entry.pin_top_hint && entry.source_role != OlpRole::Base {
                         olp_pinned.push(cand);
@@ -766,6 +774,7 @@ pub(super) fn append_classic_candidates(
                         canonical_text: None,
                         learned_pinyin_key: Some(rec.pinyin_key.clone()),
                         learned_word: Some(rec.word.clone()),
+                        punctuated_text: None,
                     });
                 }
             }
@@ -811,6 +820,7 @@ pub(super) fn append_classic_candidates(
                         canonical_text: None,
                         learned_pinyin_key: lpy,
                         learned_word: lword,
+                        punctuated_text: None,
                     });
                 }
             }
@@ -837,6 +847,7 @@ pub(super) fn append_classic_candidates(
                 canonical_text: None,
                 learned_pinyin_key: None,
                 learned_word: None,
+                punctuated_text: None,
             };
             if path.len() == 1 && e.pin_top_hint && e.source_role != OlpRole::Base {
                 olp_pinned.push(cand);
@@ -894,6 +905,7 @@ pub(super) fn append_rule_boost_candidates(
                 canonical_text: None,
                 learned_pinyin_key: None,
                 learned_word: None,
+                punctuated_text: None,
             });
         }
     }

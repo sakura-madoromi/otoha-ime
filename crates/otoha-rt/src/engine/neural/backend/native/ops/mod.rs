@@ -11,14 +11,16 @@ mod quant;
 mod sdpa;
 
 pub(super) use norm_act::{
-    apply_rope_vec, blend_v_residual_heads, depthwise_conv1d_silu,
-    fused_dual_engram_gate_add_rows, fused_engram_gate_add_rows, gather_engram_row_into, glu_rows,
-    layer_norm_rows, mul_sigmoid_strided_inplace, unit_rms_norm_inplace,
-    weighted_sum_layers_simd,
+    agg_dag_sparse_simd, apply_rope_vec, blend_v_residual_heads, blend_x0_residual_simd,
+    depthwise_conv1d_silu, dot_f32_rows_vec_simd, fused_dual_engram_gate_add_rows,
+    fused_engram_gate_add_rows, gather_engram_row_into, glu_rows, graph_conv5_mix_silu_simd,
+    layer_norm_rows, mul_sigmoid_strided_inplace, scale_slice_simd, score_dag_router_edges_simd,
+    split_and_rope_dag_cross_kv_simd, split_and_rope_dag_qkv_simd, swiglu_rows,
+    unit_rms_norm_inplace, weighted_sum_layers_simd,
 };
 pub(super) use sdpa::{
-    sdpa_causal_multihead, sdpa_decoder_ca_all_heads, sdpa_decoder_self_all_heads,
-    sdpa_multihead_shared_kv,
+    sdpa_causal_multihead, sdpa_dag_decoder_ca_all_heads, sdpa_dag_self_multihead,
+    sdpa_decoder_ca_all_heads, sdpa_decoder_self_all_heads, sdpa_multihead_shared_kv,
 };
 
 use super::w4a8::W4Scratch;
@@ -1166,6 +1168,240 @@ mod tests {
                     let b = out_mt[m * n_out + ch];
                     assert!((a - b).abs() < 1e-4, "W4G32 ST vs MT mismatch ({rows},{k},{n_out})");
                     assert!((a - want).abs() < 0.25, "W4G32 vs FP32 ref mismatch ({rows},{k},{n_out}): {a} vs {want}");
+                }
+            }
+        }
+
+        // 4. V2.1 DAG 自注意力（4Q/3Q/2Q 共享 KV + rel_bias + key_edge_bias）与标量参考精确一致
+        for &(m, hd) in &[(2usize, 64), (3, 64), (5, 64), (9, 64), (7, 73)] {
+            let heads = 4usize;
+            let scale = 1.0 / (hd as f32).sqrt();
+            let q = deterministic_inputs(heads * m * hd, (m * 31 + hd) as u64);
+            let k = deterministic_inputs(heads * m * hd, (m * 53 + hd) as u64);
+            let v = deterministic_inputs(heads * m * hd, (m * 79 + hd) as u64);
+            let rel_ids: Vec<u8> = (0..m * m).map(|idx| ((idx * 5 + 1) % 8) as u8).collect();
+            let rel_bias = deterministic_inputs(8 * heads, 911);
+            let edge_types: Vec<u8> = (0..m).map(|idx| (idx % 3) as u8).collect();
+            let key_edge_bias = deterministic_inputs(3 * heads, 977);
+            let mut bias_buf = vec![0.0f32; 4 * m];
+            let mut scores_buf = vec![0.0f32; 4 * m];
+            let mut got = vec![0.0f32; m * heads * hd];
+            sdpa_dag_self_multihead(
+                arch,
+                &q,
+                &k,
+                &v,
+                heads,
+                m,
+                hd,
+                scale,
+                &rel_ids,
+                &rel_bias,
+                &edge_types,
+                Some(&key_edge_bias),
+                &mut bias_buf,
+                &mut scores_buf,
+                &mut got,
+            );
+            for h in 0..heads {
+                for qi in 0..m {
+                    let q_row = &q[(h * m + qi) * hd..(h * m + qi + 1) * hd];
+                    let mut sc = vec![0.0f32; m];
+                    let mut mx = f32::NEG_INFINITY;
+                    for j in 0..m {
+                        let k_row = &k[(h * m + j) * hd..(h * m + j + 1) * hd];
+                        let rb = rel_bias[rel_ids[qi * m + j] as usize * heads + h];
+                        let eb = key_edge_bias[edge_types[j] as usize * heads + h];
+                        let s: f32 =
+                            q_row.iter().zip(k_row).map(|(a, b)| a * b).sum::<f32>() * scale
+                                + rb
+                                + eb;
+                        sc[j] = s;
+                        mx = mx.max(s);
+                    }
+                    let exps: Vec<f32> = sc.iter().map(|&s| (s - mx).exp()).collect();
+                    let inv = 1.0 / exps.iter().sum::<f32>();
+                    for d in 0..hd {
+                        let want: f32 = (0..m)
+                            .map(|j| exps[j] * inv * v[(h * m + j) * hd + d])
+                            .sum();
+                        let actual = got[qi * heads * hd + h * hd + d];
+                        assert!(
+                            (actual - want).abs() < 2e-4,
+                            "dag self sdpa mismatch m={m} hd={hd} h={h} qi={qi} d={d}: {actual} vs {want}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 5. V2.1 DAG 解码器跨注意力（同游标/多游标 2Q/3Q/4Q/6Q 共享 KV）与标量参考精确一致
+        for &(width, same_cursor) in &[(2usize, true), (3, false), (4, true), (6, false)] {
+            let heads = 4usize;
+            let hd = 64usize;
+            let h_dim = heads * hd;
+            let m = 9usize;
+            let scale = 1.0 / (hd as f32).sqrt();
+            let ca_q = deterministic_inputs(width * h_dim, (width * 41) as u64);
+            let mk = deterministic_inputs(heads * m * hd, 421);
+            let mv = deterministic_inputs(heads * m * hd, 433);
+            let (cos_t, sin_t) =
+                crate::engine::neural::backend::native::safetensors::build_rope_tables(hd, 10000.0, 16);
+            let q_positions: Vec<usize> = (0..width).map(|b| b % 5).collect();
+            let cursor_positions: Vec<usize> = if same_cursor {
+                vec![4; width]
+            } else {
+                (0..width).map(|b| (b * 2) % 8).collect()
+            };
+            let starts: Vec<u16> = vec![0, 0, 2, 2, 4, 4, 6, 7, 8];
+            let ends: Vec<u16> = vec![2, 4, 4, 6, 6, 7, 8, 9, 10];
+            let cursor_bias = deterministic_inputs(4 * heads, 509);
+            let mut bias_buf = vec![0.0f32; 4 * m];
+            let mut scores_buf = vec![0.0f32; width.max(4) * m];
+            let mut got = vec![0.0f32; width * h_dim];
+            sdpa_dag_decoder_ca_all_heads(
+                arch,
+                &ca_q,
+                h_dim,
+                width,
+                &mk,
+                &mv,
+                heads,
+                m,
+                hd,
+                scale,
+                true,
+                1e-6,
+                &cos_t,
+                &sin_t,
+                &q_positions,
+                &cursor_positions,
+                &starts,
+                &ends,
+                Some(&cursor_bias),
+                &mut bias_buf,
+                &mut scores_buf,
+                &mut got,
+            );
+            let half = hd / 2;
+            for h in 0..heads {
+                for b in 0..width {
+                    let mut q_ref = ca_q[b * h_dim + h * hd..b * h_dim + (h + 1) * hd].to_vec();
+                    unit_rms_norm_inplace(&mut q_ref, 1e-6);
+                    let qp = q_positions[b];
+                    apply_rope_vec(
+                        &mut q_ref,
+                        &cos_t[qp * half..(qp + 1) * half],
+                        &sin_t[qp * half..(qp + 1) * half],
+                    );
+                    let c = cursor_positions[b] as u16;
+                    let mut sc = vec![0.0f32; m];
+                    let mut mx = f32::NEG_INFINITY;
+                    for j in 0..m {
+                        let k_row = &mk[(h * m + j) * hd..(h * m + j + 1) * hd];
+                        let bucket = if starts[j] == c {
+                            1
+                        } else if starts[j] < c && ends[j] > c {
+                            3
+                        } else if ends[j] <= c {
+                            0
+                        } else {
+                            2
+                        };
+                        let s: f32 =
+                            q_ref.iter().zip(k_row).map(|(a, b)| a * b).sum::<f32>() * scale
+                                + cursor_bias[bucket * heads + h];
+                        sc[j] = s;
+                        mx = mx.max(s);
+                    }
+                    let exps: Vec<f32> = sc.iter().map(|&s| (s - mx).exp()).collect();
+                    let inv = 1.0 / exps.iter().sum::<f32>();
+                    for d in 0..hd {
+                        let want: f32 = (0..m)
+                            .map(|j| exps[j] * inv * mv[(h * m + j) * hd + d])
+                            .sum();
+                        let actual = got[b * h_dim + h * hd + d];
+                        assert!(
+                            (actual - want).abs() < 2e-4,
+                            "dag ca sdpa mismatch width={width} same={same_cursor} h={h} b={b} d={d}: {actual} vs {want}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 6. V2.1 Graph-Conv5 稀疏聚合 + 5-tap SiLU SIMD 与标量参考精确一致
+        {
+            let m = 6usize;
+            let h_dim = 256usize;
+            let offsets = [0usize, 0, 1, 3, 4, 6, 7];
+            let edges = [0usize, 0, 1, 2, 2, 3, 4];
+            let edge_types = [0u8, 1, 0, 2, 0, 1];
+            let et_w = [1.0f32, 0.7, 0.4];
+            let src = deterministic_inputs(m * h_dim, 613);
+            let mut agg_got = vec![0.0f32; m * h_dim];
+            agg_dag_sparse_simd(
+                arch,
+                &offsets,
+                &edges,
+                &src,
+                Some(et_w),
+                &edge_types,
+                m,
+                h_dim,
+                &mut agg_got,
+            );
+            for i in 0..m {
+                let nbrs = &edges[offsets[i]..offsets[i + 1]];
+                let w_sum: f32 = nbrs.iter().map(|&j| et_w[edge_types[j] as usize]).sum();
+                for c in 0..h_dim {
+                    let want: f32 = if nbrs.is_empty() {
+                        0.0
+                    } else {
+                        nbrs.iter()
+                            .map(|&j| (et_w[edge_types[j] as usize] / w_sum) * src[j * h_dim + c])
+                            .sum()
+                    };
+                    assert!(
+                        (agg_got[i * h_dim + c] - want).abs() < 1e-5,
+                        "agg_dag_sparse mismatch i={i} c={c}"
+                    );
+                }
+            }
+            let zm2 = deterministic_inputs(m * h_dim, 701);
+            let zm1 = deterministic_inputs(m * h_dim, 709);
+            let zp1 = deterministic_inputs(m * h_dim, 719);
+            let zp2 = deterministic_inputs(m * h_dim, 727);
+            let dw_w = deterministic_inputs(5 * h_dim, 733);
+            let dw_b = deterministic_inputs(h_dim, 739);
+            let mut conv_got = vec![0.0f32; m * h_dim];
+            graph_conv5_mix_silu_simd(
+                arch,
+                &zm2,
+                &zm1,
+                &src,
+                &zp1,
+                &zp2,
+                &dw_w,
+                &dw_b,
+                m,
+                h_dim,
+                &mut conv_got,
+            );
+            for i in 0..m {
+                for c in 0..h_dim {
+                    let v = zm2[i * h_dim + c] * dw_w[c]
+                        + zm1[i * h_dim + c] * dw_w[h_dim + c]
+                        + src[i * h_dim + c] * dw_w[2 * h_dim + c]
+                        + zp1[i * h_dim + c] * dw_w[3 * h_dim + c]
+                        + zp2[i * h_dim + c] * dw_w[4 * h_dim + c]
+                        + dw_b[c];
+                    let want = silu(v);
+                    assert!(
+                        (conv_got[i * h_dim + c] - want).abs() < 2e-4,
+                        "graph_conv5_mix_silu mismatch i={i} c={c}: {} vs {want}",
+                        conv_got[i * h_dim + c]
+                    );
                 }
             }
         }

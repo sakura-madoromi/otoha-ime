@@ -9,6 +9,10 @@
 use crate::{
     clock::volatile_zero_bytes,
     en_turn::{OtohaEnTurnKeyKind, OtohaEnTurnState, flush_en_turn, on_en_turn_key},
+    matrix_state::{
+        AutoPunctCommitKey, ComposeMatrixPayload, MatrixConfig, MatrixRepredictMode,
+        MatrixTriggerKey, MatrixUiState, MatrixZone, PinnedChunkSpan, VISIBLE_CHAR_ROWS,
+    },
     punct::{
         OtohaBracePunctMode, OtohaQuoteState, is_auto_commit_punct_key, is_protocol_colon_prefix,
         map_cn_punctuation_with_brace_mode, record_recent_ascii_tail,
@@ -247,6 +251,8 @@ pub struct FsmCandidate {
     pub underline_bytes: usize,
     pub learned_pinyin_key: String,
     pub learned_word: String,
+    /// 预留（`TODO(auto-punct-v1)`）：自动断句加标点后的候选预览文本。
+    pub punctuated_text: String,
 }
 
 impl FsmCandidate {
@@ -258,6 +264,7 @@ impl FsmCandidate {
         zeroize_string(&mut self.source);
         zeroize_string(&mut self.learned_pinyin_key);
         zeroize_string(&mut self.learned_word);
+        zeroize_string(&mut self.punctuated_text);
         self.start = 0;
         self.end = 0;
         self.underline_bytes = 0;
@@ -315,6 +322,8 @@ pub struct FsmCommitRecord {
     pub backspaces: u64,
     pub tab_cycles: u64,
     pub saw_hint_shown: bool,
+    pub chunk_grid_used: bool,
+    pub auto_punct_commit: bool,
     pub pieces: Vec<FsmConfirmedPiece>,
     pub picked: Option<FsmCandidate>,
 }
@@ -343,10 +352,12 @@ impl FsmCommitRecord {
         self.backspaces = 0;
         self.tab_cycles = 0;
         self.saw_hint_shown = false;
+        self.chunk_grid_used = false;
+        self.auto_punct_commit = false;
     }
 }
 
-fn zeroize_string(s: &mut String) {
+pub(crate) fn zeroize_string(s: &mut String) {
     // SAFETY: 擦除前先将字节清零再清空长度，确保释放后仍为合法空 UTF-8 字符串。
     unsafe {
         let v = s.as_mut_vec();
@@ -493,6 +504,10 @@ pub struct SessionFsm {
     last_abort_keystrokes: u64,
     last_abort_backspaces: u64,
 
+    // 二维多粒度词组修订矩阵配置与交互状态
+    matrix_cfg: MatrixConfig,
+    matrix: MatrixUiState,
+
     // 最近一次上屏快照
     last_commit: FsmCommitRecord,
 }
@@ -544,6 +559,8 @@ impl SessionFsm {
             saw_hint_shown: false,
             last_abort_keystrokes: 0,
             last_abort_backspaces: 0,
+            matrix_cfg: MatrixConfig::default(),
+            matrix: MatrixUiState::new(),
             last_commit: FsmCommitRecord::default(),
         }
     }
@@ -659,6 +676,90 @@ impl SessionFsm {
         &self.recent_ascii_tail
     }
 
+    pub fn matrix_config(&self) -> MatrixConfig {
+        self.matrix_cfg
+    }
+
+    pub fn set_matrix_config(&mut self, cfg: MatrixConfig) {
+        self.matrix_cfg = cfg;
+    }
+
+    pub fn matrix_state(&self) -> &MatrixUiState {
+        &self.matrix
+    }
+
+    pub fn is_matrix_active(&self) -> bool {
+        self.matrix.active
+    }
+
+    pub fn want_matrix(&self) -> bool {
+        self.matrix.want_matrix
+    }
+
+    pub fn pinned_spans(&self) -> &[PinnedChunkSpan] {
+        &self.matrix.pinned_spans
+    }
+
+    /// 灌入后端返回的二维矩阵载荷，重置各列滚动偏移并吸附游标至 `initial_focus`。
+    pub fn apply_matrix_payload(&mut self, payload: ComposeMatrixPayload) {
+        self.matrix.apply_payload(payload);
+    }
+
+    /// 收起二维矩阵视图回到单行候选条，不丢失 `raw` 与 `pinned_spans`。
+    pub fn matrix_collapse(&mut self) {
+        self.matrix.collapse();
+    }
+
+    /// 预留（`TODO(auto-punct-v1)`）：为指定候选写入自动标点预览文本。
+    pub fn set_candidate_punctuated_text(&mut self, idx: usize, text: String) -> bool {
+        let Some(c) = self.candidates.get_mut(idx) else {
+            return false;
+        };
+        zeroize_string(&mut c.punctuated_text);
+        c.punctuated_text = text;
+        true
+    }
+
+    /// 鼠标点击二维矩阵单元格（`zone`/`col_idx`/`row_in_zone`）。
+    pub fn matrix_click_cell(
+        &mut self,
+        zone: MatrixZone,
+        col_idx: usize,
+        row_in_zone: usize,
+        shift_held: bool,
+    ) -> FsmOutcome {
+        self.last_commit.wipe();
+        if !self.matrix.active || self.readonly_notice {
+            return FsmOutcome::default();
+        }
+        let res = self.matrix.click_cell(
+            zone,
+            col_idx,
+            row_in_zone,
+            self.matrix_cfg.chunk_repredict_mode,
+            shift_held,
+        );
+        if res.text_changed
+            && let Some(c0) = self.candidates.first_mut()
+        {
+            zeroize_string(&mut c0.punctuated_text);
+        }
+        FsmOutcome {
+            consumed: true,
+            panel_changed: res.changed,
+            need_compose: res.need_compose,
+            ..FsmOutcome::default()
+        }
+    }
+
+    /// 独立滚动二维矩阵单字列（仅影响 `col_idx`）。
+    pub fn matrix_scroll_col(&mut self, col_idx: usize, delta: i32) -> bool {
+        if !self.matrix.active {
+            return false;
+        }
+        self.matrix.scroll_col(col_idx, delta)
+    }
+
     // --- 生命周期与模式控制 ---
 
     /// 清空并物理擦除当前组句与候选缓冲（不改变中英文态与引号配对态）。
@@ -687,6 +788,7 @@ impl SessionFsm {
         self.backspaces = 0;
         self.tab_cycles = 0;
         self.saw_hint_shown = false;
+        self.matrix.clear();
     }
 
     /// 清除编码与最近 ASCII 尾部及数字标志（与前端 `clearSession` 对齐）。
@@ -759,6 +861,8 @@ impl SessionFsm {
                 backspaces: self.backspaces,
                 tab_cycles: self.tab_cycles,
                 saw_hint_shown: self.saw_hint_shown,
+                chunk_grid_used: self.matrix.used_in_session,
+                auto_punct_commit: false,
                 pieces: std::mem::take(&mut self.confirmed_pieces),
                 picked: None,
             };
@@ -809,6 +913,9 @@ impl SessionFsm {
             self.cycle_index = 0;
             self.hint_revealed = false;
         }
+        if !self.matrix.active {
+            self.matrix.want_matrix = false;
+        }
         let allow_hint = self.hint_revealed || cfg.hint_delay_ms == 0;
         (self.cycle_index, allow_hint)
     }
@@ -848,6 +955,9 @@ impl SessionFsm {
             self.hint_eligible = false;
             self.hint_revealed = false;
         }
+        if !self.matrix.active {
+            self.matrix.stale = true;
+        }
         self.should_schedule_hint_timer()
     }
 
@@ -881,6 +991,7 @@ impl SessionFsm {
         self.hint_eligible = false;
         self.hint_revealed = false;
         self.readonly_notice = true;
+        self.matrix.collapse();
         self.selected_idx = 0;
         let tail = self.tail().to_string();
         zeroize_string(&mut self.display_preedit);
@@ -897,6 +1008,7 @@ impl SessionFsm {
             underline_bytes: 0,
             learned_pinyin_key: String::new(),
             learned_word: String::new(),
+            punctuated_text: String::new(),
         });
     }
 
@@ -1010,6 +1122,7 @@ impl SessionFsm {
             && self.raw.is_char_boundary(picked.end)
             && trailing_punct.is_empty()
         {
+            let delta = picked.end.saturating_sub(self.seg_start);
             self.confirmed_pieces.push(FsmConfirmedPiece {
                 text: picked.text.clone(),
                 canonical_text: picked.canonical_text.clone(),
@@ -1024,6 +1137,8 @@ impl SessionFsm {
             self.cursor = self.raw.len();
             self.cycle_index = 0;
             self.sentence_count = 0;
+            self.matrix.collapse();
+            self.matrix.rebase_pins_by_delta(delta);
             out.consumed = true;
             out.need_compose = true;
             return out;
@@ -1079,6 +1194,7 @@ impl SessionFsm {
         let backspaces = self.backspaces;
         let tab_cycles = self.tab_cycles;
         let saw_hint_shown = self.saw_hint_shown;
+        let chunk_grid_used = self.matrix.used_in_session;
 
         self.clear_session();
         self.last_commit = FsmCommitRecord {
@@ -1096,6 +1212,8 @@ impl SessionFsm {
             backspaces,
             tab_cycles,
             saw_hint_shown,
+            chunk_grid_used,
+            auto_punct_commit: false,
             pieces,
             picked: Some(picked),
         };
@@ -1143,6 +1261,8 @@ impl SessionFsm {
                     backspaces: self.backspaces,
                     tab_cycles: self.tab_cycles,
                     saw_hint_shown: self.saw_hint_shown,
+                    chunk_grid_used: self.matrix.used_in_session,
+                    auto_punct_commit: false,
                     pieces: std::mem::take(&mut self.confirmed_pieces),
                     picked: None,
                 };
@@ -1213,7 +1333,7 @@ impl SessionFsm {
             return out;
         }
 
-        // 4. 修饰组合键分流（组句态允许 Ctrl+BackSpace、Ctrl+Delete、Ctrl+Left/Right/Home/End）。
+        // 4. 修饰组合键分流（组句态允许 Ctrl+BackSpace、Ctrl+Delete、Ctrl+Left/Right/Home/End、矩阵热键与已启用的 Ctrl+Enter）。
         let ctrl_only = ev.is_ctrl_only();
         let ctrl_only_bs =
             !self.raw.is_empty() && ev.key == FsmKeyCode::BackSpace && ev.has_ctrl() && !ev.has_alt_super();
@@ -1225,7 +1345,25 @@ impl SessionFsm {
                 ev.key,
                 FsmKeyCode::Left | FsmKeyCode::Right | FsmKeyCode::Home | FsmKeyCode::End
             );
-        if ev.has_cas() && !ctrl_only_bs && !ctrl_only_del && !ctrl_only_cursor {
+        let ctrl_only_matrix = !self.raw.is_empty()
+            && ctrl_only
+            && ((ev.key == FsmKeyCode::Down
+                && self.matrix_cfg.chunk_grid_enabled
+                && self.matrix_cfg.chunk_grid_trigger_key == MatrixTriggerKey::CtrlDown)
+                || (ev.key == FsmKeyCode::Up && self.matrix.active));
+        let ctrl_only_auto_punct = !self.raw.is_empty()
+            && !self.readonly_notice
+            && ctrl_only
+            && self.matrix_cfg.auto_punct_enabled
+            && self.matrix_cfg.auto_punct_commit_key == AutoPunctCommitKey::CtrlEnter
+            && ev.key == FsmKeyCode::Return;
+        if ev.has_cas()
+            && !ctrl_only_bs
+            && !ctrl_only_del
+            && !ctrl_only_cursor
+            && !ctrl_only_matrix
+            && !ctrl_only_auto_punct
+        {
             if self.raw.is_empty() {
                 let (act, ch) = self.classify_direct_context_key(ev);
                 out.direct_ctx_action = act;
@@ -1239,6 +1377,32 @@ impl SessionFsm {
         // 5. 空输入态。
         if self.raw.is_empty() {
             return self.on_key_empty(ev, cfg);
+        }
+
+        // 5.5 预留：自动断句加标点上屏热键（单行态与二维矩阵态均适用；关闭时原样放行给宿主应用）。
+        if !self.readonly_notice && self.matches_auto_punct_key(ev) {
+            if !self.matrix_cfg.auto_punct_enabled {
+                return out;
+            }
+            return self.handle_auto_punct_commit();
+        }
+
+        // 5.6 二维矩阵激活态：优先交由矩阵游标状态机接管。
+        if self.matrix.active {
+            return self.on_key_matrix(ev, ctrl_only, ctrl_only_bs);
+        }
+
+        // 5.7 展开二维修订矩阵热键（组句态、非只读提示、非工具模式、且已收到候选响应）。
+        if !self.readonly_notice
+            && !self.in_tool_mode(cfg)
+            && !self.candidates.is_empty()
+            && self.matches_matrix_trigger(ev, cfg)
+        {
+            let need_fetch = self.matrix.enter();
+            out.consumed = true;
+            out.panel_changed = true;
+            out.need_compose = need_fetch;
+            return out;
         }
 
         // 6. 组句中：Escape / BackSpace / Delete / Return。
@@ -1266,6 +1430,7 @@ impl SessionFsm {
                 out.forget_candidate_idx = self.selected_idx;
                 return out;
             }
+            self.prune_pins_for_backspace(ctrl_only_bs);
             return self.handle_backspace(ctrl_only_bs);
         }
 
@@ -1282,6 +1447,7 @@ impl SessionFsm {
                 }
                 return out;
             }
+            self.prune_pins_for_delete();
             return self.handle_forward_delete();
         }
 
@@ -1314,6 +1480,7 @@ impl SessionFsm {
             // 前导未分隔字符数为奇数时，本次 `;` 落在双拼第二键（韵母位），如 `k;` -> `king`/`ting`；
             // 为偶数时（如 `jb` 或 `k;` 之后），`;` 落在下一音节声母位，放行给标点一键顶屏（输出 `；`）。
             if since_quote.len() % 2 == 1 {
+                self.prune_pins_for_insert_at_cursor();
                 self.insert_at_cursor(';');
                 self.keystrokes = self.keystrokes.saturating_add(1);
                 out.consumed = true;
@@ -1325,6 +1492,7 @@ impl SessionFsm {
             && !ev.has_shift()
             && (ev.ascii_ch.is_ascii_lowercase() || (!in_tool_mode && ev.ascii_ch == b'\''))
         {
+            self.prune_pins_for_insert_at_cursor();
             self.insert_at_cursor(ev.ascii_ch as char);
             self.keystrokes = self.keystrokes.saturating_add(1);
             out.consumed = true;
@@ -1470,9 +1638,378 @@ impl SessionFsm {
             backspaces: 0,
             tab_cycles: 0,
             saw_hint_shown: false,
+            chunk_grid_used: false,
+            auto_punct_commit: false,
             pieces: Vec::new(),
             picked: None,
         };
+    }
+
+    /// 判断按键是否匹配矩阵展开热键。
+    ///
+    /// - `Tab` / `ShiftTab` 被显式设为触发键时优先于 `FsmCycleKey::Tab` 整句轮换。
+    /// - `Down` 仅在横排候选条（`cfg.horizontal_nav == true`）下展开矩阵，避免在竖排模式下静默破坏上下导航。
+    fn matches_matrix_trigger(&self, ev: FsmKeyEvent, cfg: &FsmConfig) -> bool {
+        if !self.matrix_cfg.chunk_grid_enabled {
+            return false;
+        }
+        match self.matrix_cfg.chunk_grid_trigger_key {
+            MatrixTriggerKey::CtrlDown => ev.key == FsmKeyCode::Down && ev.is_ctrl_only(),
+            MatrixTriggerKey::Tab => {
+                ev.key == FsmKeyCode::Tab && !ev.has_cas() && !ev.has_shift()
+            }
+            MatrixTriggerKey::Down => {
+                cfg.horizontal_nav && ev.key == FsmKeyCode::Down && !ev.has_cas() && !ev.has_shift()
+            }
+            MatrixTriggerKey::ShiftTab => {
+                !ev.has_cas()
+                    && (ev.key == FsmKeyCode::IsoLeftTab
+                        || (ev.key == FsmKeyCode::Tab && ev.has_shift()))
+            }
+            MatrixTriggerKey::Off => false,
+        }
+    }
+
+    fn matches_auto_punct_key(&self, ev: FsmKeyEvent) -> bool {
+        match self.matrix_cfg.auto_punct_commit_key {
+            AutoPunctCommitKey::CtrlEnter => ev.key == FsmKeyCode::Return && ev.is_ctrl_only(),
+            AutoPunctCommitKey::ShiftSpace => {
+                ev.key == FsmKeyCode::Space && !ev.has_cas() && ev.has_shift()
+            }
+            AutoPunctCommitKey::Off => false,
+        }
+    }
+
+    fn prune_pins_for_insert_at_cursor(&mut self) {
+        let seg_start = self.seg_start.min(self.raw.len());
+        let cur = self.cursor.clamp(seg_start, self.raw.len());
+        let rel = cur - seg_start;
+        self.matrix.prune_pins_from_rel_byte(rel);
+    }
+
+    fn prune_pins_for_backspace(&mut self, ctrl_only_bs: bool) {
+        let seg_start = self.seg_start.min(self.raw.len());
+        let cur = self.cursor.clamp(seg_start, self.raw.len());
+        if cur > seg_start {
+            let rel_del_start = if ctrl_only_bs && cur == self.raw.len() {
+                let tail_len = self.raw.len() - seg_start;
+                match self.prev_syllable_cut {
+                    Some(cut) if cut < tail_len => cut,
+                    _ => tail_len.saturating_sub(1),
+                }
+            } else {
+                cur - 1 - seg_start
+            };
+            self.matrix.prune_pins_from_rel_byte(rel_del_start);
+        } else if !self.confirmed_pieces.is_empty() {
+            self.matrix.clear_pins();
+        }
+    }
+
+    fn prune_pins_for_delete(&mut self) {
+        let seg_start = self.seg_start.min(self.raw.len());
+        let cur = self.cursor.clamp(seg_start, self.raw.len());
+        if cur < self.raw.len() {
+            self.matrix.prune_pins_from_rel_byte(cur - seg_start);
+        }
+    }
+
+    fn commit_matrix_row0(&mut self, auto_punct_applied: bool, punct_override: Option<String>) -> FsmOutcome {
+        let row0 = self
+            .matrix
+            .matrix
+            .as_ref()
+            .map(ComposeMatrixPayload::row0_text)
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.candidates.first().map(|c| c.text.clone()))
+            .unwrap_or_default();
+        let body = punct_override.unwrap_or(row0);
+        let mut commit_text = String::with_capacity(self.confirmed.len() + body.len());
+        commit_text.push_str(&self.confirmed);
+        commit_text.push_str(&body);
+        let mut canonical_text = self.build_confirmed_canonical_prefix();
+        canonical_text.push_str(&body);
+        let primary_source =
+            classify_primary_source(&self.confirmed_pieces, "otoha").to_string();
+        let pieces = std::mem::take(&mut self.confirmed_pieces);
+        let keystrokes = self.keystrokes;
+        let backspaces = self.backspaces;
+        let tab_cycles = self.tab_cycles;
+        let saw_hint_shown = self.saw_hint_shown;
+
+        self.clear_session();
+        self.last_commit = FsmCommitRecord {
+            kind: FsmCommitKind::Candidate,
+            body_text: commit_text.clone(),
+            commit_text,
+            canonical_text,
+            trailing_punct: String::new(),
+            primary_source,
+            candidate_index: Some(0),
+            was_top1: false,
+            punct_auto_commit: false,
+            pure_raw_ascii: false,
+            keystrokes,
+            backspaces,
+            tab_cycles,
+            saw_hint_shown,
+            chunk_grid_used: true,
+            auto_punct_commit: auto_punct_applied,
+            pieces,
+            picked: None,
+        };
+        FsmOutcome {
+            consumed: true,
+            commit_kind: FsmCommitKind::Candidate,
+            need_clear_panel: true,
+            need_notify_session_clear: true,
+            ..FsmOutcome::default()
+        }
+    }
+
+    fn handle_auto_punct_commit(&mut self) -> FsmOutcome {
+        // TODO(auto-punct-v1): when the loaded OMP v2.0 model carries `auto_punct_v1`
+        // weights (`punct.safetensors`), apply model-predicted punctuation from `punctuated_text`.
+        if self.matrix.active {
+            if matches!(self.matrix.zone, MatrixZone::WordRows | MatrixZone::CharRows) {
+                let res = self
+                    .matrix
+                    .confirm_current(MatrixRepredictMode::Explicit, true);
+                if res.text_changed
+                    && let Some(c0) = self.candidates.first_mut()
+                {
+                    zeroize_string(&mut c0.punctuated_text);
+                }
+            }
+            let row0 = self
+                .matrix
+                .matrix
+                .as_ref()
+                .map(ComposeMatrixPayload::row0_text)
+                .filter(|s| !s.is_empty());
+            let punct_text = self.candidates.first().and_then(|c| {
+                if c.punctuated_text.is_empty() {
+                    return None;
+                }
+                let row0_matches = match row0.as_deref() {
+                    Some(r) => r == c.text,
+                    None => true,
+                };
+                (row0_matches && !self.matrix.want_matrix_repredict)
+                    .then(|| c.punctuated_text.clone())
+            });
+            let applied = punct_text.is_some();
+            return self.commit_matrix_row0(applied, punct_text);
+        }
+        if self.candidates.is_empty() {
+            return FsmOutcome {
+                consumed: true,
+                ..FsmOutcome::default()
+            };
+        }
+        let cur_global = self.selected_idx.min(self.candidates.len() - 1);
+        let punct_text = {
+            let c = &self.candidates[cur_global];
+            (!c.punctuated_text.is_empty()).then(|| c.punctuated_text.clone())
+        };
+        if let Some(pt) = punct_text {
+            let mut picked = self.candidates[cur_global].clone();
+            picked.text = pt.clone();
+            let mut commit_text = String::with_capacity(self.confirmed.len() + pt.len());
+            commit_text.push_str(&self.confirmed);
+            commit_text.push_str(&pt);
+            let mut canonical_text = self.build_confirmed_canonical_prefix();
+            if picked.canonical_text.is_empty() {
+                canonical_text.push_str(&pt);
+            } else {
+                canonical_text.push_str(&picked.canonical_text);
+            }
+            let primary_source =
+                classify_primary_source(&self.confirmed_pieces, &picked.source).to_string();
+            let pieces = std::mem::take(&mut self.confirmed_pieces);
+            let keystrokes = self.keystrokes;
+            let backspaces = self.backspaces;
+            let tab_cycles = self.tab_cycles;
+            let saw_hint_shown = self.saw_hint_shown;
+            let chunk_grid_used = self.matrix.used_in_session;
+
+            self.clear_session();
+            self.last_commit = FsmCommitRecord {
+                kind: FsmCommitKind::Candidate,
+                body_text: commit_text.clone(),
+                commit_text,
+                canonical_text,
+                trailing_punct: String::new(),
+                primary_source,
+                candidate_index: Some(cur_global),
+                was_top1: false,
+                punct_auto_commit: false,
+                pure_raw_ascii: false,
+                keystrokes,
+                backspaces,
+                tab_cycles,
+                saw_hint_shown,
+                chunk_grid_used,
+                auto_punct_commit: true,
+                pieces,
+                picked: Some(picked),
+            };
+            return FsmOutcome {
+                consumed: true,
+                commit_kind: FsmCommitKind::Candidate,
+                need_clear_panel: true,
+                need_notify_session_clear: true,
+                ..FsmOutcome::default()
+            };
+        }
+        self.select_candidate(cur_global, "", false)
+    }
+
+    fn on_key_matrix(
+        &mut self,
+        ev: FsmKeyEvent,
+        ctrl_only: bool,
+        ctrl_only_bs: bool,
+    ) -> FsmOutcome {
+        let mut out = FsmOutcome {
+            consumed: true,
+            ..FsmOutcome::default()
+        };
+
+        // Esc 或 Ctrl+Up：收起矩阵退回单行条，不丢失 raw 与 pinned_spans；若存在静态本地编辑则同步 candidates[0] 并请求重算。
+        if ev.key == FsmKeyCode::Escape || (ctrl_only && ev.key == FsmKeyCode::Up) {
+            let was_dirty = self.matrix.dirty_static_edit;
+            let row0 = was_dirty
+                .then(|| {
+                    self.matrix
+                        .matrix
+                        .as_ref()
+                        .map(ComposeMatrixPayload::row0_text)
+                        .filter(|s| !s.is_empty())
+                })
+                .flatten();
+            self.matrix.collapse();
+            if was_dirty {
+                self.matrix.dirty_static_edit = false;
+                if let (Some(text), Some(c0)) = (row0, self.candidates.first_mut()) {
+                    zeroize_string(&mut c0.text);
+                    c0.text = text;
+                    zeroize_string(&mut c0.canonical_text);
+                    zeroize_string(&mut c0.punctuated_text);
+                }
+                out.need_compose = true;
+            }
+            out.panel_changed = true;
+            return out;
+        }
+
+        // Space：若焦点位于词组备选区或单字分裂区，先选定当前高亮词/字写入第 0 行，再立即整句上屏（记录 chunk_grid_used = true）。
+        if ev.key == FsmKeyCode::Space {
+            if matches!(self.matrix.zone, MatrixZone::WordRows | MatrixZone::CharRows) {
+                let res = self
+                    .matrix
+                    .confirm_current(MatrixRepredictMode::Explicit, true);
+                if res.text_changed
+                    && let Some(c0) = self.candidates.first_mut()
+                {
+                    zeroize_string(&mut c0.punctuated_text);
+                }
+            }
+            return self.commit_matrix_row0(false, None);
+        }
+
+        // Enter / Shift+Enter：确认当前单元格（HeaderRow0 切锁、WordRows/CharRows 选词/选字）。
+        if ev.key == FsmKeyCode::Return && !ev.has_cas() {
+            let res = self
+                .matrix
+                .confirm_current(self.matrix_cfg.chunk_repredict_mode, ev.has_shift());
+            if res.text_changed
+                && let Some(c0) = self.candidates.first_mut()
+            {
+                zeroize_string(&mut c0.punctuated_text);
+            }
+            out.panel_changed = res.changed;
+            out.need_compose = res.need_compose;
+            return out;
+        }
+
+        // 二维游标导航与单列独立滚动。
+        if !ev.has_cas() {
+            match ev.key {
+                FsmKeyCode::Left => {
+                    out.panel_changed = self.matrix.move_left();
+                    return out;
+                }
+                FsmKeyCode::Right => {
+                    out.panel_changed = self.matrix.move_right();
+                    return out;
+                }
+                FsmKeyCode::Up => {
+                    out.panel_changed = self.matrix.move_up();
+                    return out;
+                }
+                FsmKeyCode::Down => {
+                    out.panel_changed = self.matrix.move_down();
+                    return out;
+                }
+                FsmKeyCode::Home => {
+                    out.panel_changed = self.matrix.move_home();
+                    return out;
+                }
+                FsmKeyCode::End => {
+                    out.panel_changed = self.matrix.move_end();
+                    return out;
+                }
+                FsmKeyCode::PageDown => {
+                    if self.matrix.zone == MatrixZone::CharRows {
+                        out.panel_changed = self
+                            .matrix
+                            .scroll_col(self.matrix.col_idx, VISIBLE_CHAR_ROWS as i32);
+                    }
+                    return out;
+                }
+                FsmKeyCode::PageUp => {
+                    if self.matrix.zone == MatrixZone::CharRows {
+                        out.panel_changed = self
+                            .matrix
+                            .scroll_col(self.matrix.col_idx, -(VISIBLE_CHAR_ROWS as i32));
+                    }
+                    return out;
+                }
+                FsmKeyCode::Ascii if !ev.has_shift() && ev.ascii_ch == b'=' => {
+                    if self.matrix.zone == MatrixZone::CharRows {
+                        out.panel_changed = self
+                            .matrix
+                            .scroll_col(self.matrix.col_idx, VISIBLE_CHAR_ROWS as i32);
+                    }
+                    return out;
+                }
+                FsmKeyCode::Ascii if !ev.has_shift() && ev.ascii_ch == b'-' => {
+                    if self.matrix.zone == MatrixZone::CharRows {
+                        out.panel_changed = self
+                            .matrix
+                            .scroll_col(self.matrix.col_idx, -(VISIBLE_CHAR_ROWS as i32));
+                    }
+                    return out;
+                }
+                _ => {}
+            }
+        }
+
+        // BackSpace / Delete：收起矩阵、仅裁剪受波及 pinned_spans，并正常继续编辑拼音。
+        if ev.key == FsmKeyCode::BackSpace {
+            self.matrix.collapse();
+            self.prune_pins_for_backspace(ctrl_only_bs);
+            return self.handle_backspace(ctrl_only_bs);
+        }
+        if ev.key == FsmKeyCode::Delete {
+            self.matrix.collapse();
+            self.prune_pins_for_delete();
+            return self.handle_forward_delete();
+        }
+
+        // 矩阵激活态下忽略字母、撇号与双拼韵母位分号等编码输入，避免误改原编码或意外退出矩阵。
+        out
     }
 
     fn pop_last_confirmed_piece(&mut self, cursor_to_piece_end: bool) {
@@ -1599,6 +2136,8 @@ impl SessionFsm {
             backspaces,
             tab_cycles,
             saw_hint_shown,
+            chunk_grid_used: self.matrix.used_in_session,
+            auto_punct_commit: false,
             pieces,
             picked: None,
         };
@@ -1958,6 +2497,7 @@ impl SessionFsm {
                 let backspaces = self.backspaces;
                 let tab_cycles = self.tab_cycles;
                 let saw_hint_shown = self.saw_hint_shown;
+                let chunk_grid_used = self.matrix.used_in_session;
                 self.clear_session();
                 self.last_commit = FsmCommitRecord {
                     kind: FsmCommitKind::SelectChar,
@@ -1974,6 +2514,8 @@ impl SessionFsm {
                     backspaces,
                     tab_cycles,
                     saw_hint_shown,
+                    chunk_grid_used,
+                    auto_punct_commit: false,
                     pieces,
                     picked: Some(picked),
                 };
@@ -2127,6 +2669,7 @@ mod tests {
             underline_bytes: text.len(),
             learned_pinyin_key: String::new(),
             learned_word: String::new(),
+            punctuated_text: String::new(),
         }
     }
 
@@ -3832,5 +4375,956 @@ mod tests {
         let pick = fsm.on_key(FsmKeyEvent::new(FsmKeyCode::Ascii, b'2', 0, 0), &cfg);
         assert!(pick.consumed && pick.commit_kind == FsmCommitKind::Candidate);
         assert_eq!(fsm.last_commit().commit_text, "≤");
+    }
+
+    // --- 二维多粒度词组修订矩阵与自动标点预留热键单元测试 ---
+
+    fn mk_sample_matrix() -> ComposeMatrixPayload {
+        // 4 个音节列，对应 "woquwangming" (rel: 0..2, 2..4, 4..8, 8..12)
+        // 词块 0: [0..2) "我去" (alt: ["握拳", "我取"])
+        // 词块 1: [2..3) "网"   (alt: [] -> 无多字替换词，验证平滑吸附到单字区)
+        // 词块 2: [3..4) "名"   (alt: ["明"])
+        use crate::matrix_state::{MatrixCharColumn, MatrixWordChunk};
+        ComposeMatrixPayload {
+            word_row_count: 2,
+            word_chunks: vec![
+                MatrixWordChunk {
+                    col_start: 0,
+                    col_end: 2,
+                    rel_start: 0,
+                    rel_end: 4,
+                    current_text: "我去".into(),
+                    min_margin: 0.9,
+                    pinned: false,
+                    explicit_pin: false,
+                    alt_words: vec!["握拳".into(), "我取".into()],
+                },
+                MatrixWordChunk {
+                    col_start: 2,
+                    col_end: 3,
+                    rel_start: 4,
+                    rel_end: 8,
+                    current_text: "网".into(),
+                    min_margin: 0.1,
+                    pinned: false,
+                    explicit_pin: false,
+                    alt_words: vec![],
+                },
+                MatrixWordChunk {
+                    col_start: 3,
+                    col_end: 4,
+                    rel_start: 8,
+                    rel_end: 12,
+                    current_text: "名".into(),
+                    min_margin: 0.4,
+                    pinned: false,
+                    explicit_pin: false,
+                    alt_words: vec!["明".into()],
+                },
+            ],
+            char_columns: vec![
+                MatrixCharColumn {
+                    col_idx: 0,
+                    rel_start: 0,
+                    rel_end: 2,
+                    current_char: "我".into(),
+                    margin: 0.9,
+                    pinned: false,
+                    alt_chars: vec!["握".into(), "卧".into(), "沃".into(), "斡".into(), "涡".into(), "蜗".into()],
+                },
+                MatrixCharColumn {
+                    col_idx: 1,
+                    rel_start: 2,
+                    rel_end: 4,
+                    current_char: "去".into(),
+                    margin: 0.95,
+                    pinned: false,
+                    alt_chars: vec!["取".into(), "区".into()],
+                },
+                MatrixCharColumn {
+                    col_idx: 2,
+                    rel_start: 4,
+                    rel_end: 8,
+                    current_char: "网".into(),
+                    margin: 0.1,
+                    pinned: false,
+                    alt_chars: vec![
+                        "王".into(),
+                        "往".into(),
+                        "望".into(),
+                        "汪".into(),
+                        "亡".into(),
+                        "忘".into(),
+                        "妄".into(),
+                        "旺".into(),
+                        "枉".into(),
+                    ],
+                },
+                MatrixCharColumn {
+                    col_idx: 3,
+                    rel_start: 8,
+                    rel_end: 12,
+                    current_char: "名".into(),
+                    margin: 0.4,
+                    pinned: false,
+                    alt_chars: vec!["明".into(), "鸣".into()],
+                },
+            ],
+            initial_focus: (1, 0, 0),
+        }
+    }
+
+    fn setup_composing_matrix(fsm: &mut SessionFsm, cfg: &FsmConfig) {
+        type_letters(fsm, "woquwangming", cfg);
+        fsm.apply_compose_response(
+            Some("wo'qu'wang'ming".into()),
+            Some(8),
+            vec![mk_cand("我去网名", "otoha", 0, 12)],
+            2,
+            true,
+            400,
+            false,
+            cfg,
+        );
+        let trig = fsm.on_key(
+            FsmKeyEvent::new(FsmKeyCode::Down, 0, FSM_MOD_CTRL, 0),
+            cfg,
+        );
+        assert!(trig.consumed && trig.need_compose && fsm.is_matrix_active() && fsm.want_matrix());
+        fsm.apply_matrix_payload(mk_sample_matrix());
+        assert!(!fsm.want_matrix());
+    }
+
+    #[test]
+    fn matrix_trigger_modes_and_off() {
+        let cfg = FsmConfig::default();
+
+        // Tab trigger
+        let mut fsm = SessionFsm::new();
+        fsm.set_matrix_config(MatrixConfig {
+            chunk_grid_trigger_key: MatrixTriggerKey::Tab,
+            ..MatrixConfig::default()
+        });
+        type_letters(&mut fsm, "nihao", &cfg);
+        fsm.apply_compose_response(
+            Some("ni'hao".into()),
+            None,
+            vec![mk_cand("你好", "otoha", 0, 5)],
+            2,
+            true,
+            400,
+            false,
+            &cfg,
+        );
+        let out = fsm.on_key(FsmKeyEvent::new(FsmKeyCode::Tab, 0, 0, 0), &cfg);
+        assert!(out.consumed && out.need_compose && fsm.is_matrix_active() && fsm.want_matrix());
+
+        // Down trigger
+        let mut fsm2 = SessionFsm::new();
+        fsm2.set_matrix_config(MatrixConfig {
+            chunk_grid_trigger_key: MatrixTriggerKey::Down,
+            ..MatrixConfig::default()
+        });
+        type_letters(&mut fsm2, "nihao", &cfg);
+        fsm2.apply_compose_response(
+            Some("ni'hao".into()),
+            None,
+            vec![mk_cand("你好", "otoha", 0, 5)],
+            1,
+            false,
+            400,
+            false,
+            &cfg,
+        );
+        let out2 = fsm2.on_key(FsmKeyEvent::new(FsmKeyCode::Down, 0, 0, 0), &cfg);
+        assert!(out2.consumed && out2.need_compose && fsm2.is_matrix_active());
+
+        // Shift+Tab trigger (both IsoLeftTab and Tab+Shift)
+        let mut fsm3 = SessionFsm::new();
+        fsm3.set_matrix_config(MatrixConfig {
+            chunk_grid_trigger_key: MatrixTriggerKey::ShiftTab,
+            ..MatrixConfig::default()
+        });
+        type_letters(&mut fsm3, "nihao", &cfg);
+        fsm3.apply_compose_response(
+            Some("ni'hao".into()),
+            None,
+            vec![mk_cand("你好", "otoha", 0, 5)],
+            2,
+            false,
+            400,
+            false,
+            &cfg,
+        );
+        let out3 = fsm3.on_key(FsmKeyEvent::new(FsmKeyCode::IsoLeftTab, 0, 0, 0), &cfg);
+        assert!(out3.consumed && out3.need_compose && fsm3.is_matrix_active());
+
+        // Disabled via Off
+        let mut fsm4 = SessionFsm::new();
+        fsm4.set_matrix_config(MatrixConfig {
+            chunk_grid_trigger_key: MatrixTriggerKey::Off,
+            ..MatrixConfig::default()
+        });
+        type_letters(&mut fsm4, "nihao", &cfg);
+        let out4 = fsm4.on_key(FsmKeyEvent::new(FsmKeyCode::Down, 0, FSM_MOD_CTRL, 0), &cfg);
+        assert!(!out4.consumed && !fsm4.is_matrix_active());
+
+        // Disabled via chunk_grid_enabled = false
+        let mut fsm5 = SessionFsm::new();
+        fsm5.set_matrix_config(MatrixConfig {
+            chunk_grid_enabled: false,
+            ..MatrixConfig::default()
+        });
+        type_letters(&mut fsm5, "nihao", &cfg);
+        let out5 = fsm5.on_key(FsmKeyEvent::new(FsmKeyCode::Down, 0, FSM_MOD_CTRL, 0), &cfg);
+        assert!(!out5.consumed && !fsm5.is_matrix_active());
+    }
+
+    #[test]
+    fn matrix_2d_navigation_and_col_memory() {
+        let mut fsm = SessionFsm::new();
+        let cfg = FsmConfig::default();
+        setup_composing_matrix(&mut fsm, &cfg);
+
+        // Initial focus: WordRows (col 0, row 0)
+        assert_eq!(fsm.matrix_state().zone, MatrixZone::WordRows);
+        assert_eq!(fsm.matrix_state().col_idx, 0);
+        assert_eq!(fsm.matrix_state().row_in_zone, 0);
+
+        // Down -> row 1 in WordRows (chunk 0 has 2 alt words)
+        fsm.on_key(FsmKeyEvent::new(FsmKeyCode::Down, 0, 0, 0), &cfg);
+        assert_eq!((fsm.matrix_state().zone, fsm.matrix_state().col_idx, fsm.matrix_state().row_in_zone), (MatrixZone::WordRows, 0, 1));
+
+        // Down -> CharRows (col 0, row 0)
+        fsm.on_key(FsmKeyEvent::new(FsmKeyCode::Down, 0, 0, 0), &cfg);
+        assert_eq!((fsm.matrix_state().zone, fsm.matrix_state().col_idx, fsm.matrix_state().row_in_zone), (MatrixZone::CharRows, 0, 0));
+
+        // Right in CharRows -> col 1 (preserves row 0), then Down to row 1
+        fsm.on_key(FsmKeyEvent::new(FsmKeyCode::Right, 0, 0, 0), &cfg);
+        fsm.on_key(FsmKeyEvent::new(FsmKeyCode::Down, 0, 0, 0), &cfg);
+        assert_eq!((fsm.matrix_state().zone, fsm.matrix_state().col_idx, fsm.matrix_state().row_in_zone), (MatrixZone::CharRows, 1, 1));
+
+        // Up from col 1 row 1 -> col 1 row 0 -> WordRows col 1 row 1 (bottom-most of chunk 0!)
+        fsm.on_key(FsmKeyEvent::new(FsmKeyCode::Up, 0, 0, 0), &cfg);
+        fsm.on_key(FsmKeyEvent::new(FsmKeyCode::Up, 0, 0, 0), &cfg);
+        assert_eq!((fsm.matrix_state().zone, fsm.matrix_state().col_idx, fsm.matrix_state().row_in_zone), (MatrixZone::WordRows, 1, 1));
+
+        // Right from chunk 0 (alt_words len=2) -> chunk 1 (alt_words empty) snaps smoothly to CharRows (col 2, row 0)
+        fsm.on_key(FsmKeyEvent::new(FsmKeyCode::Right, 0, 0, 0), &cfg);
+        assert_eq!((fsm.matrix_state().zone, fsm.matrix_state().col_idx, fsm.matrix_state().row_in_zone), (MatrixZone::CharRows, 2, 0));
+
+        // Up from col 2 CharRows row 0 (chunk 1 has no alt_words) -> HeaderRow0 col 2
+        fsm.on_key(FsmKeyEvent::new(FsmKeyCode::Up, 0, 0, 0), &cfg);
+        assert_eq!((fsm.matrix_state().zone, fsm.matrix_state().col_idx, fsm.matrix_state().row_in_zone), (MatrixZone::HeaderRow0, 2, 0));
+
+        // Down from HeaderRow0 col 2 -> CharRows col 2 (since no alt_words)
+        fsm.on_key(FsmKeyEvent::new(FsmKeyCode::Down, 0, 0, 0), &cfg);
+        assert_eq!((fsm.matrix_state().zone, fsm.matrix_state().col_idx, fsm.matrix_state().row_in_zone), (MatrixZone::CharRows, 2, 0));
+
+        // HeaderRow0 chunk jump: Right -> chunk 2 (col 3), Left -> chunk 1 (col 2), Left -> chunk 0 (col 0)
+        fsm.on_key(FsmKeyEvent::new(FsmKeyCode::Up, 0, 0, 0), &cfg);
+        fsm.on_key(FsmKeyEvent::new(FsmKeyCode::Right, 0, 0, 0), &cfg);
+        assert_eq!(fsm.matrix_state().col_idx, 3);
+        fsm.on_key(FsmKeyEvent::new(FsmKeyCode::Left, 0, 0, 0), &cfg);
+        assert_eq!(fsm.matrix_state().col_idx, 2);
+        fsm.on_key(FsmKeyEvent::new(FsmKeyCode::Left, 0, 0, 0), &cfg);
+        assert_eq!(fsm.matrix_state().col_idx, 0);
+
+        // WordRows clamping: row 1 on chunk 0 -> Right (chunk 1 empty -> CharRows col 2) -> back to WordRows col 3 (only 1 alt word)
+        fsm.on_key(FsmKeyEvent::new(FsmKeyCode::Down, 0, 0, 0), &cfg); // WordRows col 0 row 0
+        fsm.on_key(FsmKeyEvent::new(FsmKeyCode::Down, 0, 0, 0), &cfg); // WordRows col 0 row 1
+        fsm.on_key(FsmKeyEvent::new(FsmKeyCode::Right, 0, 0, 0), &cfg); // snaps to CharRows col 2 row 0
+        fsm.on_key(FsmKeyEvent::new(FsmKeyCode::Right, 0, 0, 0), &cfg); // CharRows col 3 row 0
+        fsm.on_key(FsmKeyEvent::new(FsmKeyCode::Up, 0, 0, 0), &cfg); // WordRows col 3 row 0
+        assert_eq!((fsm.matrix_state().zone, fsm.matrix_state().col_idx, fsm.matrix_state().row_in_zone), (MatrixZone::WordRows, 3, 0));
+    }
+
+    #[test]
+    fn matrix_single_column_independent_scroll() {
+        let mut fsm = SessionFsm::new();
+        let cfg = FsmConfig::default();
+        setup_composing_matrix(&mut fsm, &cfg);
+
+        // Jump to CharRows col 2 (9 alt chars)
+        fsm.on_key(FsmKeyEvent::new(FsmKeyCode::Right, 0, 0, 0), &cfg); // snaps to CharRows col 2 row 0
+        assert_eq!((fsm.matrix_state().zone, fsm.matrix_state().col_idx), (MatrixZone::CharRows, 2));
+
+        // Down x3 reaches bottom visible row (row 3) with scroll still 0
+        for r in 1..=3 {
+            fsm.on_key(FsmKeyEvent::new(FsmKeyCode::Down, 0, 0, 0), &cfg);
+            assert_eq!(fsm.matrix_state().row_in_zone, r);
+            assert_eq!(fsm.matrix_state().col_scroll(2), 0);
+        }
+
+        // Next Down scrolls ONLY col 2 to 1; cols 0, 1, 3 stay at 0!
+        fsm.on_key(FsmKeyEvent::new(FsmKeyCode::Down, 0, 0, 0), &cfg);
+        assert_eq!(fsm.matrix_state().col_scroll(2), 1);
+        assert_eq!(fsm.matrix_state().row_in_zone, 3);
+        assert_eq!(fsm.matrix_state().col_scroll(0), 0);
+        assert_eq!(fsm.matrix_state().col_scroll(1), 0);
+        assert_eq!(fsm.matrix_state().col_scroll(3), 0);
+
+        // PageDown / '=' advances col 2 by 4 (1 -> 5, max = 9 - 4 = 5)
+        fsm.on_key(FsmKeyEvent::new(FsmKeyCode::PageDown, 0, 0, 0), &cfg);
+        assert_eq!(fsm.matrix_state().col_scroll(2), 5);
+        assert_eq!(fsm.matrix_state().col_scroll(0), 0);
+
+        // '=' at bottom is clamped at max_scroll = 5
+        let noop = fsm.on_key(FsmKeyEvent::ascii(b'=', 0), &cfg);
+        assert!(noop.consumed && !noop.panel_changed);
+        assert_eq!(fsm.matrix_state().col_scroll(2), 5);
+
+        // '-' scrolls up by 4 (5 -> 1)
+        fsm.on_key(FsmKeyEvent::ascii(b'-', 0), &cfg);
+        assert_eq!(fsm.matrix_state().col_scroll(2), 1);
+
+        // Up x3 reaches row 0 with scroll still 1; next Up scrolls col 2 back to 0
+        for _ in 0..3 {
+            fsm.on_key(FsmKeyEvent::new(FsmKeyCode::Up, 0, 0, 0), &cfg);
+        }
+        assert_eq!(fsm.matrix_state().row_in_zone, 0);
+        assert_eq!(fsm.matrix_state().col_scroll(2), 1);
+        fsm.on_key(FsmKeyEvent::new(FsmKeyCode::Up, 0, 0, 0), &cfg);
+        assert_eq!(fsm.matrix_state().col_scroll(2), 0);
+        assert_eq!(fsm.matrix_state().col_scroll(0), 0);
+        assert_eq!(fsm.matrix_state().col_scroll(1), 0);
+        assert_eq!(fsm.matrix_state().col_scroll(3), 0);
+
+        // Re-applying payload resets all scroll offsets to 0
+        assert!(fsm.matrix_scroll_col(2, 4));
+        assert_eq!(fsm.matrix_state().col_scroll(2), 4);
+        fsm.apply_matrix_payload(mk_sample_matrix());
+        assert_eq!(fsm.matrix_state().col_scroll(2), 0);
+    }
+
+    #[test]
+    fn matrix_header_pin_unpin_toggle() {
+        let mut fsm = SessionFsm::new();
+        let cfg = FsmConfig::default();
+        setup_composing_matrix(&mut fsm, &cfg);
+
+        // Move to HeaderRow0 col 0 ("我去")
+        fsm.on_key(FsmKeyEvent::new(FsmKeyCode::Up, 0, 0, 0), &cfg);
+        assert_eq!((fsm.matrix_state().zone, fsm.matrix_state().col_idx), (MatrixZone::HeaderRow0, 0));
+
+        // Enter pins chunk 0 locally (explicit_pin = true, no repredict)
+        let pin_out = fsm.on_key(FsmKeyEvent::new(FsmKeyCode::Return, 0, 0, 0), &cfg);
+        assert!(pin_out.consumed && pin_out.panel_changed && !pin_out.need_compose);
+        assert_eq!(fsm.pinned_spans().len(), 1);
+        assert_eq!(fsm.pinned_spans()[0].text, "我去");
+        assert!(fsm.pinned_spans()[0].explicit_pin);
+
+        // Enter again unpins chunk 0; under LockLeftAuto triggers repredict with want_matrix = true
+        let unpin_out = fsm.on_key(FsmKeyEvent::new(FsmKeyCode::Return, 0, 0, 0), &cfg);
+        assert!(unpin_out.consumed && unpin_out.panel_changed && unpin_out.need_compose);
+        assert!(fsm.want_matrix());
+        assert!(fsm.pinned_spans().is_empty());
+    }
+
+    #[test]
+    fn matrix_lock_left_auto_vs_shift_enter_vs_explicit() {
+        let mut fsm = SessionFsm::new();
+        let cfg = FsmConfig::default();
+        setup_composing_matrix(&mut fsm, &cfg);
+
+        // First explicitly pin right chunk 2 ("名", 8..12)
+        fsm.matrix_click_cell(MatrixZone::HeaderRow0, 3, 0, false);
+        assert_eq!(fsm.pinned_spans().len(), 1);
+        assert_eq!(fsm.pinned_spans()[0].rel_start, 8);
+
+        // Click alt word "握拳" on chunk 0 (0..4) with LockLeftAuto
+        let res = fsm.matrix_click_cell(MatrixZone::WordRows, 0, 0, false);
+        assert!(res.consumed && res.panel_changed && res.need_compose && fsm.want_matrix());
+        assert_eq!(fsm.pinned_spans().len(), 2);
+        assert_eq!(fsm.pinned_spans()[0].text, "握拳");
+        assert!(fsm.pinned_spans()[0].explicit_pin);
+        // Right explicit pin preserved!
+        assert_eq!(fsm.pinned_spans()[1].text, "名");
+        assert!(fsm.pinned_spans()[1].explicit_pin);
+
+        // Shift+Enter does local static replacement without neural repredict
+        let res_shift = fsm.matrix_click_cell(MatrixZone::WordRows, 0, 0, true);
+        assert!(res_shift.consumed && res_shift.panel_changed && !res_shift.need_compose);
+        assert!(!fsm.want_matrix());
+        // Swapped back to "我去" cleanly (no duplicate in alt_words!)
+        let chunk0 = &fsm.matrix_state().matrix.as_ref().unwrap().word_chunks[0];
+        assert_eq!(chunk0.current_text, "我去");
+        assert_eq!(chunk0.alt_words, vec!["握拳", "我取"]);
+
+        // Explicit mode also replaces locally without repredict
+        let mut fsm2 = SessionFsm::new();
+        fsm2.set_matrix_config(MatrixConfig {
+            chunk_repredict_mode: crate::matrix_state::MatrixRepredictMode::Explicit,
+            ..MatrixConfig::default()
+        });
+        setup_composing_matrix(&mut fsm2, &cfg);
+        let res_exp = fsm2.on_key(FsmKeyEvent::new(FsmKeyCode::Return, 0, 0, 0), &cfg);
+        assert!(res_exp.consumed && res_exp.panel_changed && !res_exp.need_compose);
+        assert_eq!(fsm2.pinned_spans()[0].text, "握拳");
+        assert!(fsm2.pinned_spans()[0].explicit_pin);
+    }
+
+    #[test]
+    fn matrix_single_char_split_of_multichar_pin() {
+        let mut fsm = SessionFsm::new();
+        let cfg = FsmConfig::default();
+        use crate::matrix_state::{MatrixCharColumn, MatrixWordChunk};
+        let payload = ComposeMatrixPayload {
+            word_row_count: 1,
+            word_chunks: vec![MatrixWordChunk {
+                col_start: 0,
+                col_end: 3,
+                rel_start: 0,
+                rel_end: 7,
+                current_text: "你好吗".into(),
+                min_margin: 0.5,
+                pinned: false,
+                explicit_pin: false,
+                alt_words: vec!["拟好吗".into()],
+            }],
+            char_columns: vec![
+                MatrixCharColumn {
+                    col_idx: 0,
+                    rel_start: 0,
+                    rel_end: 2,
+                    current_char: "你".into(),
+                    margin: 0.8,
+                    pinned: false,
+                    alt_chars: vec!["拟".into()],
+                },
+                MatrixCharColumn {
+                    col_idx: 1,
+                    rel_start: 2,
+                    rel_end: 5,
+                    current_char: "好".into(),
+                    margin: 0.2,
+                    pinned: false,
+                    alt_chars: vec!["号".into()],
+                },
+                MatrixCharColumn {
+                    col_idx: 2,
+                    rel_start: 5,
+                    rel_end: 7,
+                    current_char: "吗".into(),
+                    margin: 0.9,
+                    pinned: false,
+                    alt_chars: vec!["嘛".into()],
+                },
+            ],
+            initial_focus: (2, 1, 0),
+        };
+        type_letters(&mut fsm, "nihaoma", &cfg);
+        fsm.apply_compose_response(
+            Some("ni'hao'ma".into()),
+            Some(5),
+            vec![mk_cand("你好吗", "otoha", 0, 7)],
+            1,
+            false,
+            400,
+            false,
+            &cfg,
+        );
+        fsm.on_key(FsmKeyEvent::new(FsmKeyCode::Down, 0, FSM_MOD_CTRL, 0), &cfg);
+        fsm.apply_matrix_payload(payload);
+
+        // Pin whole 3-char chunk via HeaderRow0
+        fsm.matrix_click_cell(MatrixZone::HeaderRow0, 0, 0, false);
+        assert_eq!(fsm.pinned_spans().len(), 1);
+        assert_eq!(fsm.pinned_spans()[0].text, "你好吗");
+
+        // Replace middle single char (col 1, "好" -> "号") under LockLeftAuto:
+        // must split into left ("你", explicit=true) + middle ("号", explicit=true) + right ("吗", explicit=true)!
+        let res = fsm.matrix_click_cell(MatrixZone::CharRows, 1, 0, false);
+        assert!(res.consumed && res.need_compose && fsm.want_matrix());
+        let pins = fsm.pinned_spans();
+        assert_eq!(pins.len(), 3);
+        assert_eq!((pins[0].rel_start, pins[0].rel_end, pins[0].text.as_str(), pins[0].explicit_pin), (0, 2, "你", true));
+        assert_eq!((pins[1].rel_start, pins[1].rel_end, pins[1].text.as_str(), pins[1].explicit_pin), (2, 5, "号", true));
+        assert_eq!((pins[2].rel_start, pins[2].rel_end, pins[2].text.as_str(), pins[2].explicit_pin), (5, 7, "吗", true));
+    }
+
+    #[test]
+    fn matrix_space_commit_esc_ctrl_up_and_edit_pin_pruning() {
+        let mut fsm = SessionFsm::new();
+        let cfg = FsmConfig::default();
+        setup_composing_matrix(&mut fsm, &cfg);
+
+        // Pin chunk 0 (0..4) and chunk 2 (8..12)
+        fsm.matrix_click_cell(MatrixZone::HeaderRow0, 0, 0, false);
+        fsm.matrix_click_cell(MatrixZone::HeaderRow0, 3, 0, false);
+        assert_eq!(fsm.pinned_spans().len(), 2);
+
+        // Esc collapses without losing raw or pinned_spans
+        let esc = fsm.on_key(FsmKeyEvent::new(FsmKeyCode::Escape, 0, 0, 0), &cfg);
+        assert!(esc.consumed && esc.panel_changed && !esc.aborted && !esc.need_clear_panel);
+        assert!(!fsm.is_matrix_active());
+        assert_eq!(fsm.raw(), "woquwangming");
+        assert_eq!(fsm.pinned_spans().len(), 2);
+
+        // Re-enter matrix, then exit via Ctrl+Up (still retains raw & pins!)
+        fsm.on_key(FsmKeyEvent::new(FsmKeyCode::Down, 0, FSM_MOD_CTRL, 0), &cfg);
+        assert!(fsm.is_matrix_active());
+        let cup = fsm.on_key(FsmKeyEvent::new(FsmKeyCode::Up, 0, FSM_MOD_CTRL, 0), &cfg);
+        assert!(cup.consumed && !fsm.is_matrix_active());
+        assert_eq!(fsm.pinned_spans().len(), 2);
+
+        // Re-enter matrix and press BackSpace at end (byte 11):
+        // collapses matrix, prunes ONLY right pin (8..12), keeps left pin (0..4)!
+        fsm.on_key(FsmKeyEvent::new(FsmKeyCode::Down, 0, FSM_MOD_CTRL, 0), &cfg);
+        let bs = fsm.on_key(FsmKeyEvent::new(FsmKeyCode::BackSpace, 0, 0, 0), &cfg);
+        assert!(bs.consumed && bs.need_compose && !fsm.is_matrix_active() && !fsm.want_matrix());
+        assert_eq!(fsm.raw(), "woquwangmin");
+        assert_eq!(fsm.pinned_spans().len(), 1);
+        assert_eq!(fsm.pinned_spans()[0].text, "我去");
+
+        // Re-enter matrix and type alpha / apostrophe / shuangpin semicolon: ignored in matrix mode
+        fsm.on_key(FsmKeyEvent::new(FsmKeyCode::Down, 0, FSM_MOD_CTRL, 0), &cfg);
+        assert!(fsm.is_matrix_active());
+        let g = fsm.on_key(FsmKeyEvent::ascii(b'g', 0), &cfg);
+        assert!(g.consumed && !g.need_compose && !g.panel_changed && fsm.is_matrix_active());
+        assert_eq!(fsm.raw(), "woquwangmin");
+        assert_eq!(fsm.pinned_spans().len(), 1);
+        let sp_cfg = FsmConfig {
+            scheme_uses_semicolon: true,
+            ..cfg
+        };
+        let semi = fsm.on_key(FsmKeyEvent::ascii(b';', 0), &sp_cfg);
+        assert!(semi.consumed && !semi.need_compose && fsm.is_matrix_active());
+        let quote = fsm.on_key(FsmKeyEvent::ascii(b'\'', 0), &sp_cfg);
+        assert!(quote.consumed && !quote.need_compose && fsm.is_matrix_active());
+        assert_eq!(fsm.raw(), "woquwangmin");
+
+        // Space after confirming a cell (focus returns to HeaderRow0) commits updated Row 0 without swapping back
+        fsm.apply_matrix_payload(mk_sample_matrix());
+        fsm.matrix_click_cell(MatrixZone::WordRows, 0, 0, true); // Row 0 becomes "握拳网名", focus -> HeaderRow0
+        assert_eq!(fsm.matrix_state().zone, MatrixZone::HeaderRow0);
+        let sp = fsm.on_key(FsmKeyEvent::new(FsmKeyCode::Space, 0, 0, 0), &cfg);
+        assert!(sp.consumed && sp.commit_kind == FsmCommitKind::Candidate);
+        assert_eq!(fsm.last_commit().commit_text, "握拳网名");
+        assert!(fsm.last_commit().chunk_grid_used);
+        assert!(!fsm.last_commit().auto_punct_commit);
+        assert!(!fsm.is_composing());
+
+        // Space while focusing an unselected WordRows candidate selects it then commits full sentence
+        setup_composing_matrix(&mut fsm, &cfg);
+        // Initial focus is WordRows (col 0, row 0) = "握拳"; move Down to row 1 = "我取"
+        fsm.on_key(FsmKeyEvent::new(FsmKeyCode::Down, 0, 0, 0), &cfg);
+        assert_eq!(
+            (fsm.matrix_state().zone, fsm.matrix_state().col_idx, fsm.matrix_state().row_in_zone),
+            (MatrixZone::WordRows, 0, 1)
+        );
+        let sp_word = fsm.on_key(FsmKeyEvent::new(FsmKeyCode::Space, 0, 0, 0), &cfg);
+        assert!(sp_word.consumed && sp_word.commit_kind == FsmCommitKind::Candidate);
+        assert_eq!(fsm.last_commit().commit_text, "我取网名");
+        assert!(fsm.last_commit().chunk_grid_used);
+
+        // Space while focusing an unselected CharRows candidate selects that char then commits full sentence
+        setup_composing_matrix(&mut fsm, &cfg);
+        // Move Right to col 2 (chunk 1 "网" has no alt_words -> snaps to CharRows col 2 row 0 = "王")
+        fsm.on_key(FsmKeyEvent::new(FsmKeyCode::Right, 0, 0, 0), &cfg);
+        assert_eq!(
+            (fsm.matrix_state().zone, fsm.matrix_state().col_idx, fsm.matrix_state().row_in_zone),
+            (MatrixZone::CharRows, 2, 0)
+        );
+        let sp_char = fsm.on_key(FsmKeyEvent::new(FsmKeyCode::Space, 0, 0, 0), &cfg);
+        assert!(sp_char.consumed && sp_char.commit_kind == FsmCommitKind::Candidate);
+        assert_eq!(fsm.last_commit().commit_text, "我去王名");
+        assert!(fsm.last_commit().chunk_grid_used);
+    }
+
+    #[test]
+    fn auto_punct_hotkey_passthrough_vs_enabled_both_modes() {
+        let cfg = FsmConfig::default();
+
+        // 1. Default auto_punct_enabled = false: Ctrl+Enter passes through in BOTH single-line and matrix modes
+        let mut fsm = SessionFsm::new();
+        type_letters(&mut fsm, "nihao", &cfg);
+        fsm.apply_compose_response(
+            Some("ni'hao".into()),
+            None,
+            vec![mk_cand("你好", "otoha", 0, 5)],
+            1,
+            false,
+            400,
+            false,
+            &cfg,
+        );
+        let pass_single = fsm.on_key(
+            FsmKeyEvent::new(FsmKeyCode::Return, 0, FSM_MOD_CTRL, 0),
+            &cfg,
+        );
+        assert!(!pass_single.consumed);
+
+        fsm.on_key(FsmKeyEvent::new(FsmKeyCode::Down, 0, FSM_MOD_CTRL, 0), &cfg);
+        assert!(fsm.is_matrix_active());
+        let pass_matrix = fsm.on_key(
+            FsmKeyEvent::new(FsmKeyCode::Return, 0, FSM_MOD_CTRL, 0),
+            &cfg,
+        );
+        assert!(!pass_matrix.consumed && fsm.is_matrix_active());
+
+        // 2. Enabled with punctuated_text present -> commits punctuated_text and sets auto_punct_commit = true
+        fsm.set_matrix_config(MatrixConfig {
+            auto_punct_enabled: true,
+            ..MatrixConfig::default()
+        });
+        assert!(fsm.set_candidate_punctuated_text(0, "你好。".into()));
+        let ap_m = fsm.on_key(
+            FsmKeyEvent::new(FsmKeyCode::Return, 0, FSM_MOD_CTRL, 0),
+            &cfg,
+        );
+        assert!(ap_m.consumed && ap_m.commit_kind == FsmCommitKind::Candidate);
+        assert_eq!(fsm.last_commit().commit_text, "你好。");
+        assert!(fsm.last_commit().auto_punct_commit);
+        assert!(fsm.last_commit().chunk_grid_used);
+
+        // 3. Enabled without punctuated_text in single-line mode -> falls back to raw candidate with auto_punct_commit = false
+        type_letters(&mut fsm, "nihao", &cfg);
+        fsm.apply_compose_response(
+            Some("ni'hao".into()),
+            None,
+            vec![mk_cand("你好", "otoha", 0, 5)],
+            1,
+            false,
+            400,
+            false,
+            &cfg,
+        );
+        let ap_fb = fsm.on_key(
+            FsmKeyEvent::new(FsmKeyCode::Return, 0, FSM_MOD_CTRL, 0),
+            &cfg,
+        );
+        assert!(ap_fb.consumed && ap_fb.commit_kind == FsmCommitKind::Candidate);
+        assert_eq!(fsm.last_commit().commit_text, "你好");
+        assert!(!fsm.last_commit().auto_punct_commit);
+        assert!(!fsm.last_commit().chunk_grid_used);
+
+        // 4. Shift+Space trigger variant
+        fsm.set_matrix_config(MatrixConfig {
+            auto_punct_enabled: true,
+            auto_punct_commit_key: crate::matrix_state::AutoPunctCommitKey::ShiftSpace,
+            ..MatrixConfig::default()
+        });
+        type_letters(&mut fsm, "nihao", &cfg);
+        fsm.apply_compose_response(
+            Some("ni'hao".into()),
+            None,
+            vec![mk_cand("你好", "otoha", 0, 5)],
+            1,
+            false,
+            400,
+            false,
+            &cfg,
+        );
+        assert!(fsm.set_candidate_punctuated_text(0, "你好！".into()));
+        let ap_ss = fsm.on_key(
+            FsmKeyEvent::new(FsmKeyCode::Space, 0, FSM_MOD_SHIFT, 0),
+            &cfg,
+        );
+        assert!(ap_ss.consumed && fsm.last_commit().commit_text == "你好！");
+        assert!(fsm.last_commit().auto_punct_commit);
+    }
+
+    #[test]
+    fn matrix_split_pin_across_apostrophe_syllables() {
+        // #338-2: raw = "xi'an" (col0: 0..2 西, apostrophe at byte 2, col1: 3..5 安)
+        use crate::matrix_state::{MatrixCharColumn, MatrixWordChunk};
+        let mk_xian = || ComposeMatrixPayload {
+            word_row_count: 1,
+            word_chunks: vec![MatrixWordChunk {
+                col_start: 0,
+                col_end: 2,
+                rel_start: 0,
+                rel_end: 5,
+                current_text: "西安".into(),
+                min_margin: 0.4,
+                pinned: false,
+                explicit_pin: false,
+                alt_words: vec!["先".into()],
+            }],
+            char_columns: vec![
+                MatrixCharColumn {
+                    col_idx: 0,
+                    rel_start: 0,
+                    rel_end: 2,
+                    current_char: "西".into(),
+                    margin: 0.4,
+                    pinned: false,
+                    alt_chars: vec!["夕".into()],
+                },
+                MatrixCharColumn {
+                    col_idx: 1,
+                    rel_start: 3,
+                    rel_end: 5,
+                    current_char: "安".into(),
+                    margin: 0.5,
+                    pinned: false,
+                    alt_chars: vec!["按".into()],
+                },
+            ],
+            initial_focus: (2, 0, 0),
+        };
+        let cfg = FsmConfig::default();
+
+        // Split at col0 (0..2): right remainder must survive as (3..5, "安", explicit=true)
+        let mut fsm1 = SessionFsm::new();
+        type_letters(&mut fsm1, "xi'an", &cfg);
+        fsm1.apply_compose_response(
+            Some("xi'an".into()),
+            Some(3),
+            vec![mk_cand("西安", "otoha", 0, 5)],
+            1,
+            false,
+            400,
+            false,
+            &cfg,
+        );
+        fsm1.on_key(FsmKeyEvent::new(FsmKeyCode::Down, 0, FSM_MOD_CTRL, 0), &cfg);
+        fsm1.apply_matrix_payload(mk_xian());
+        fsm1.matrix_click_cell(MatrixZone::HeaderRow0, 0, 0, false);
+        assert_eq!(fsm1.pinned_spans().len(), 1);
+        let res1 = fsm1.matrix_click_cell(MatrixZone::CharRows, 0, 0, false);
+        assert!(res1.consumed && res1.need_compose);
+        let pins1 = fsm1.pinned_spans();
+        assert_eq!(pins1.len(), 2);
+        assert_eq!((pins1[0].rel_start, pins1[0].rel_end, pins1[0].text.as_str(), pins1[0].explicit_pin), (0, 2, "夕", true));
+        assert_eq!((pins1[1].rel_start, pins1[1].rel_end, pins1[1].text.as_str(), pins1[1].explicit_pin), (3, 5, "安", true));
+
+        // Split at col1 (3..5): left remainder must survive as (0..2, "西", explicit=true)
+        let mut fsm2 = SessionFsm::new();
+        type_letters(&mut fsm2, "xi'an", &cfg);
+        fsm2.apply_compose_response(
+            Some("xi'an".into()),
+            Some(3),
+            vec![mk_cand("西安", "otoha", 0, 5)],
+            1,
+            false,
+            400,
+            false,
+            &cfg,
+        );
+        fsm2.on_key(FsmKeyEvent::new(FsmKeyCode::Down, 0, FSM_MOD_CTRL, 0), &cfg);
+        fsm2.apply_matrix_payload(mk_xian());
+        fsm2.matrix_click_cell(MatrixZone::HeaderRow0, 0, 0, false);
+        let res2 = fsm2.matrix_click_cell(MatrixZone::CharRows, 1, 0, true);
+        assert!(res2.consumed && !res2.need_compose);
+        let pins2 = fsm2.pinned_spans();
+        assert_eq!(pins2.len(), 2);
+        assert_eq!((pins2[0].rel_start, pins2[0].rel_end, pins2[0].text.as_str(), pins2[0].explicit_pin), (0, 2, "西", true));
+        assert_eq!((pins2[1].rel_start, pins2[1].rel_end, pins2[1].text.as_str(), pins2[1].explicit_pin), (3, 5, "按", true));
+    }
+
+    #[test]
+    fn matrix_partial_select_candidate_collapses_and_rebases_pins() {
+        // #338-3: partial confirm shifts seg_start by delta=4; earlier/overlapping pins drop, later pin shifts by -4.
+        let mut fsm = SessionFsm::new();
+        let cfg = FsmConfig::default();
+        setup_composing_matrix(&mut fsm, &cfg);
+        // Pin chunk 0 (0..4 "我去") and chunk 2 (8..12 "名")
+        fsm.matrix_click_cell(MatrixZone::HeaderRow0, 0, 0, false);
+        fsm.matrix_click_cell(MatrixZone::HeaderRow0, 3, 0, false);
+        assert_eq!(fsm.pinned_spans().len(), 2);
+
+        // Add a partial prefix candidate (0..4) and select it while matrix is active
+        fsm.apply_compose_response(
+            Some("wo'qu'wang'ming".into()),
+            Some(8),
+            vec![mk_cand("我去网名", "otoha", 0, 12), mk_cand("我去", "otoha", 0, 4)],
+            1,
+            false,
+            400,
+            false,
+            &cfg,
+        );
+        fsm.on_key(FsmKeyEvent::new(FsmKeyCode::Down, 0, FSM_MOD_CTRL, 0), &cfg);
+        fsm.apply_matrix_payload(mk_sample_matrix());
+        assert!(fsm.is_matrix_active());
+
+        let out = fsm.select_candidate(1, "", false);
+        assert!(out.consumed && out.need_compose);
+        assert!(!fsm.is_matrix_active());
+        assert!(!fsm.want_matrix());
+        assert!(fsm.matrix_state().stale);
+        let pins = fsm.pinned_spans();
+        assert_eq!(pins.len(), 1);
+        assert_eq!((pins[0].rel_start, pins[0].rel_end, pins[0].text.as_str()), (4, 8, "名"));
+    }
+
+    #[test]
+    fn matrix_auto_punct_does_not_commit_stale_after_row0_edit() {
+        // #338-4: editing Row 0 via Enter or Shift+Enter clears candidates[0].punctuated_text
+        // and prevents Ctrl+Enter from committing stale pre-edit text.
+        let cfg = FsmConfig::default();
+
+        // Case A: Shift+Enter static edit
+        let mut fsm1 = SessionFsm::new();
+        fsm1.set_matrix_config(MatrixConfig {
+            auto_punct_enabled: true,
+            ..MatrixConfig::default()
+        });
+        setup_composing_matrix(&mut fsm1, &cfg);
+        assert!(fsm1.set_candidate_punctuated_text(0, "我去网名。".into()));
+        let edit_s = fsm1.on_key(FsmKeyEvent::new(FsmKeyCode::Return, 0, FSM_MOD_SHIFT, 0), &cfg);
+        assert!(edit_s.consumed && !edit_s.need_compose);
+        assert!(fsm1.candidates()[0].punctuated_text.is_empty());
+        let ap1 = fsm1.on_key(FsmKeyEvent::new(FsmKeyCode::Return, 0, FSM_MOD_CTRL, 0), &cfg);
+        assert!(ap1.consumed && ap1.commit_kind == FsmCommitKind::Candidate);
+        assert_eq!(fsm1.last_commit().commit_text, "握拳网名");
+        assert!(!fsm1.last_commit().auto_punct_commit);
+
+        // Case B: LockLeftAuto Enter edit before backend replies
+        let mut fsm2 = SessionFsm::new();
+        fsm2.set_matrix_config(MatrixConfig {
+            auto_punct_enabled: true,
+            ..MatrixConfig::default()
+        });
+        setup_composing_matrix(&mut fsm2, &cfg);
+        assert!(fsm2.set_candidate_punctuated_text(0, "我去网名。".into()));
+        let edit_a = fsm2.on_key(FsmKeyEvent::new(FsmKeyCode::Return, 0, 0, 0), &cfg);
+        assert!(edit_a.consumed && edit_a.need_compose);
+        assert!(fsm2.candidates()[0].punctuated_text.is_empty());
+        // Even if someone re-injects stale punctuated_text matching old Row 0, mismatch refuses it.
+        assert!(fsm2.set_candidate_punctuated_text(0, "我去网名。".into()));
+        let ap2 = fsm2.on_key(FsmKeyEvent::new(FsmKeyCode::Return, 0, FSM_MOD_CTRL, 0), &cfg);
+        assert!(ap2.consumed && ap2.commit_kind == FsmCommitKind::Candidate);
+        assert_eq!(fsm2.last_commit().commit_text, "握拳网名");
+        assert!(!fsm2.last_commit().auto_punct_commit);
+    }
+
+    #[test]
+    fn matrix_collapses_on_readonly_notice() {
+        // #336-1: offline/no-model notice must collapse active matrix so notice is never masked.
+        let mut fsm = SessionFsm::new();
+        let cfg = FsmConfig::default();
+        setup_composing_matrix(&mut fsm, &cfg);
+        assert!(fsm.is_matrix_active());
+
+        fsm.apply_readonly_notice("模型未就绪".into(), "offline".into());
+        assert!(!fsm.is_matrix_active());
+        assert!(!fsm.want_matrix());
+        assert!(fsm.readonly_notice());
+    }
+
+    #[test]
+    fn matrix_trigger_guards_empty_candidates_and_vertical_down() {
+        // #338-7: (a) before first compose response (candidates empty), Ctrl+Down must not enter matrix.
+        let cfg = FsmConfig::default();
+        let mut fsm = SessionFsm::new();
+        type_letters(&mut fsm, "nihao", &cfg);
+        assert!(fsm.candidates().is_empty());
+        let pre = fsm.on_key(FsmKeyEvent::new(FsmKeyCode::Down, 0, FSM_MOD_CTRL, 0), &cfg);
+        assert!(pre.consumed && !pre.need_compose && !fsm.is_matrix_active() && !fsm.want_matrix());
+
+        // (b) When trigger is Down and candidate list is vertical (horizontal_nav == false),
+        // Down navigates candidates instead of opening matrix.
+        let vcfg = FsmConfig {
+            horizontal_nav: false,
+            ..FsmConfig::default()
+        };
+        let mut fsm2 = SessionFsm::new();
+        fsm2.set_matrix_config(MatrixConfig {
+            chunk_grid_trigger_key: MatrixTriggerKey::Down,
+            ..MatrixConfig::default()
+        });
+        type_letters(&mut fsm2, "nihao", &vcfg);
+        fsm2.apply_compose_response(
+            Some("ni'hao".into()),
+            None,
+            vec![mk_cand("你好", "otoha", 0, 5), mk_cand("拟好", "otoha", 0, 5)],
+            1,
+            false,
+            400,
+            false,
+            &vcfg,
+        );
+        let nav = fsm2.on_key(FsmKeyEvent::new(FsmKeyCode::Down, 0, 0, 0), &vcfg);
+        assert!(nav.consumed && nav.panel_changed && !nav.need_compose);
+        assert!(!fsm2.is_matrix_active());
+        assert_eq!(fsm2.selected_idx(), 1);
+    }
+
+    #[test]
+    fn matrix_esc_after_static_edit_syncs_candidate_and_requests_compose() {
+        // #338-10: Shift+Enter static edit -> Esc/Ctrl+Up syncs candidates[0].text and sets need_compose = true.
+        let cfg = FsmConfig::default();
+        let mut fsm = SessionFsm::new();
+        setup_composing_matrix(&mut fsm, &cfg);
+        assert_eq!(fsm.candidates()[0].text, "我去网名");
+
+        let edit = fsm.on_key(FsmKeyEvent::new(FsmKeyCode::Return, 0, FSM_MOD_SHIFT, 0), &cfg);
+        assert!(edit.consumed && !edit.need_compose);
+        assert!(fsm.matrix_state().dirty_static_edit);
+
+        let esc = fsm.on_key(FsmKeyEvent::new(FsmKeyCode::Escape, 0, 0, 0), &cfg);
+        assert!(esc.consumed && esc.panel_changed && esc.need_compose);
+        assert!(!fsm.is_matrix_active());
+        assert!(!fsm.matrix_state().dirty_static_edit);
+        assert_eq!(fsm.candidates()[0].text, "握拳网名");
+
+        // Subsequent Space in single-line mode commits the edited text (even before backend replies).
+        let sp = fsm.on_key(FsmKeyEvent::new(FsmKeyCode::Space, 0, 0, 0), &cfg);
+        assert!(sp.consumed && sp.commit_kind == FsmCommitKind::Candidate);
+        assert_eq!(fsm.last_commit().commit_text, "握拳网名");
+    }
+
+    #[test]
+    fn matrix_sync_pin_flags_matches_col_idx_not_slice_index() {
+        // #338-12: sparse char_columns whose col_idx does not equal vector index must not panic.
+        use crate::matrix_state::{MatrixCharColumn, MatrixWordChunk};
+        let cfg = FsmConfig::default();
+        let mut fsm = SessionFsm::new();
+        type_letters(&mut fsm, "woqu", &cfg);
+        fsm.apply_compose_response(
+            Some("wo'qu".into()),
+            None,
+            vec![mk_cand("我去", "otoha", 0, 4)],
+            1,
+            false,
+            400,
+            false,
+            &cfg,
+        );
+        fsm.on_key(FsmKeyEvent::new(FsmKeyCode::Down, 0, FSM_MOD_CTRL, 0), &cfg);
+        fsm.apply_matrix_payload(ComposeMatrixPayload {
+            word_row_count: 1,
+            word_chunks: vec![MatrixWordChunk {
+                col_start: 2,
+                col_end: 4,
+                rel_start: 0,
+                rel_end: 4,
+                current_text: "我去".into(),
+                min_margin: 0.3,
+                pinned: false,
+                explicit_pin: false,
+                alt_words: vec!["握拳".into()],
+            }],
+            char_columns: vec![
+                MatrixCharColumn {
+                    col_idx: 2,
+                    rel_start: 0,
+                    rel_end: 2,
+                    current_char: "我".into(),
+                    margin: 0.3,
+                    pinned: false,
+                    alt_chars: vec!["握".into()],
+                },
+                MatrixCharColumn {
+                    col_idx: 3,
+                    rel_start: 2,
+                    rel_end: 4,
+                    current_char: "去".into(),
+                    margin: 0.7,
+                    pinned: false,
+                    alt_chars: vec!["取".into()],
+                },
+            ],
+            initial_focus: (2, 0, 0),
+        });
+        // Confirming single chars covers chunk (col_start=2, col_end=4) via col_idx matching without panicking.
+        let r1 = fsm.matrix_click_cell(MatrixZone::CharRows, 0, 0, true);
+        let r2 = fsm.matrix_click_cell(MatrixZone::CharRows, 1, 0, true);
+        assert!(r1.consumed && r2.consumed);
+        let chunk = &fsm.matrix_state().matrix.as_ref().unwrap().word_chunks[0];
+        assert!(chunk.pinned);
     }
 }

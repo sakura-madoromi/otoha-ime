@@ -398,12 +398,14 @@ impl StatsStore {
                        keystrokes_total, backspaces_total, aborts_total, punct_commits_total,
                        peak_cpm_x10, peak_kpm_x10,
                        hint_shown_total, tab_cycles_total, tab_rescues_total,
-                       len_b0, len_b1, len_b2, len_b3, len_b4, len_b5
+                       len_b0, len_b1, len_b2, len_b3, len_b4, len_b5,
+                       chunk_grid_commits_total, auto_punct_commits_total
                      ) VALUES (
                        ?1, ?2, ?3, ?4, 1, ?5, ?6, ?7,
                        ?8, ?9, ?10, ?11, ?12, ?13,
                        ?14, ?15, ?16, ?17, ?18, ?19,
-                       ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28
+                       ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28,
+                       ?29, ?30
                      )
                      ON CONFLICT(day, hour, model_id, scheme) DO UPDATE SET
                        commits_total = commits_total + 1,
@@ -430,7 +432,9 @@ impl StatsStore {
                        len_b2 = len_b2 + excluded.len_b2,
                        len_b3 = len_b3 + excluded.len_b3,
                        len_b4 = len_b4 + excluded.len_b4,
-                       len_b5 = len_b5 + excluded.len_b5",
+                       len_b5 = len_b5 + excluded.len_b5,
+                       chunk_grid_commits_total = chunk_grid_commits_total + excluded.chunk_grid_commits_total,
+                       auto_punct_commits_total = auto_punct_commits_total + excluded.auto_punct_commits_total",
                     params![
                         day,
                         hour,
@@ -460,6 +464,8 @@ impl StatsStore {
                         len_buckets[3],
                         len_buckets[4],
                         len_buckets[5],
+                        if ev.chunk_grid_used { 1i64 } else { 0i64 },
+                        if ev.auto_punct_commit { 1i64 } else { 0i64 },
                     ],
                 );
                 tx.commit().is_ok()
@@ -502,6 +508,8 @@ impl StatsStore {
                 tab_cycles: 0,
                 tab_rescued: false,
                 hint_shown: false,
+                chunk_grid_used: false,
+                auto_punct_commit: false,
             },
         );
     }
@@ -552,6 +560,8 @@ mod tests {
                 tab_cycles: 1,
                 tab_rescued: false,
                 hint_shown: true,
+                chunk_grid_used: false,
+                auto_punct_commit: false,
             },
         );
         store.record_commit_event(
@@ -571,6 +581,8 @@ mod tests {
                 tab_cycles: 1,
                 tab_rescued: true,
                 hint_shown: true,
+                chunk_grid_used: false,
+                auto_punct_commit: false,
             },
         );
         let rep = store.query_report("today").unwrap();
@@ -679,6 +691,56 @@ mod tests {
         assert_eq!(rep.overview.chars_total, 0);
         assert_eq!(rep.overview.keystrokes_total, 0);
         assert_eq!(rep.overview.aborts_total, 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn commit_event_persists_chunk_grid_and_auto_punct_counters() {
+        let dir = std::env::temp_dir().join(format!(
+            "otoha_stats_v2_flags_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let store = StatsStore::open(&dir.join("stats.sqlite3")).unwrap();
+
+        let make_ev = |chunk_grid_used: bool, auto_punct_commit: bool| CommitStatsEvent {
+            session: 1,
+            chars: 4,
+            syllables: 4,
+            source: "otoha".into(),
+            candidate_index: 0,
+            input_scheme: "full_pinyin".into(),
+            app: None,
+            keystrokes: 10,
+            backspaces: 0,
+            aborts: 0,
+            punct_auto_commit: false,
+            hint_shown: false,
+            tab_cycles: 0,
+            tab_rescued: false,
+            chunk_grid_used,
+            auto_punct_commit,
+        };
+        store.record_commit_event("m-v21", &make_ev(true, false));
+        store.record_commit_event("m-v21", &make_ev(true, true));
+        store.record_commit_event("m-v21", &make_ev(false, true));
+
+        let g = store.state.lock().unwrap_or_else(|e| e.into_inner());
+        let (cg, ap): (i64, i64) = g
+            .conn
+            .query_row(
+                "SELECT chunk_grid_commits_total, auto_punct_commits_total FROM hourly_stats WHERE model_id = 'm-v21'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(cg, 2);
+        assert_eq!(ap, 2);
+        drop(g);
         let _ = fs::remove_dir_all(&dir);
     }
 }

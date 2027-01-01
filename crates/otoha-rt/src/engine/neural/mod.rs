@@ -5,8 +5,10 @@
 pub mod backend;
 mod beam;
 mod context;
+mod dag_beam;
 mod engram;
 pub mod profile;
+pub mod punct;
 mod scratch;
 
 pub use crate::package::manifest::{
@@ -18,6 +20,7 @@ pub use backend::{
     SAE_PATCH_FORMAT, SaePatchMetadata, SaePatchSet, Seq2SeqBackend, SiteJumpReluPatch,
 };
 pub use beam::Model;
+pub use dag_beam::{DagHypothesisSegment, DagPredictOutput};
 pub use engram::{
     ALT_EQUAL_LEN_TIEBREAK, EXTRA_SYLLABLE_PENALTY, MULTIPATH_PRIMARY_SCORE_THRESHOLD, hashes,
     merge_multi_path_hypotheses, merge_multi_path_hypotheses_with_penalty,
@@ -361,6 +364,40 @@ impl LoadedPack {
             }
         }
 
+        let v21_phonetic = if m.is_v21_dag() {
+            let base_n_syl = m
+                .arch
+                .as_ref()
+                .and_then(|a| a.base_syllable_vocab_size)
+                .unwrap_or(m.syllables.len());
+            let idx = crate::engine::pinyin::V21PhoneticIndex::build(
+                &m.syllables,
+                base_n_syl,
+                &legal_by_id,
+            );
+            if let Some(ref exported_bits) = v2.v21_syl_applicable_bits {
+                ensure!(
+                    exported_bits.len() == idx.syl_applicable_bits.len(),
+                    "V2.1 enc.syl_applicable_bits 长度与音系索引不一致"
+                );
+                // 若未做古音清洗导致某个音节合法字集变空，仅校验基本长度与基础音节位掩码一致性
+                let mismatch = exported_bits
+                    .iter()
+                    .zip(idx.syl_applicable_bits.iter())
+                    .enumerate()
+                    .find(|&(_, (a, b))| a != b);
+                if let Some((sid, (a, b))) = mismatch {
+                    eprintln!(
+                        "提示：V2.1 音节 {}({}) 的适用模糊/1-edit 掩码存在差异（导出={a:#x}, 词表重算={b:#x}），编码器以权重包内表为准",
+                        sid, m.syllables[sid]
+                    );
+                }
+            }
+            Some(idx)
+        } else {
+            None
+        };
+
         let enc_engram_cols = m
             .encoder_engram
             .as_ref()
@@ -376,14 +413,15 @@ impl LoadedPack {
         let mut model = Model {
             backend: v2.backends.seq2seq,
             context_runtime,
+            v21_phonetic: v21_phonetic.map(Arc::new),
             manifest: m,
             beam_width,
             beam_prune_gap,
             step0_fast_margin,
-            syllables,
-            token_ids,
-            legal_by_id,
-            lm_head: v2.lm_head,
+            syllables: Arc::new(syllables),
+            token_ids: Arc::new(token_ids),
+            legal_by_id: Arc::new(legal_by_id),
+            lm_head: Arc::new(v2.lm_head),
             simd_arch,
             scratch,
         };

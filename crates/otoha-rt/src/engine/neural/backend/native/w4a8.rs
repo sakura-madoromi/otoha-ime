@@ -678,7 +678,9 @@ unsafe fn w4a8_gemm_avx512vnni(
         let mut m0 = 0usize;
         while m0 < rows {
             let rem = rows - m0;
-            let mb = if rem >= 4 {
+            let mb = if rem >= 8 {
+                8
+            } else if rem >= 4 {
                 4
             } else if rem == 3 {
                 3
@@ -689,6 +691,98 @@ unsafe fn w4a8_gemm_avx512vnni(
             };
 
             match mb {
+                8 => {
+                    let x0 = x_i8.as_ptr().add(m0 * k) as *const i32;
+                    let x1 = x_i8.as_ptr().add((m0 + 1) * k) as *const i32;
+                    let x2 = x_i8.as_ptr().add((m0 + 2) * k) as *const i32;
+                    let x3 = x_i8.as_ptr().add((m0 + 3) * k) as *const i32;
+                    let x4 = x_i8.as_ptr().add((m0 + 4) * k) as *const i32;
+                    let x5 = x_i8.as_ptr().add((m0 + 5) * k) as *const i32;
+                    let x6 = x_i8.as_ptr().add((m0 + 6) * k) as *const i32;
+                    let x7 = x_i8.as_ptr().add((m0 + 7) * k) as *const i32;
+                    for nb in n_blk_start..n_blk_end {
+                        let mut acc0 = _mm512_setzero_ps();
+                        let mut acc1 = _mm512_setzero_ps();
+                        let mut acc2 = _mm512_setzero_ps();
+                        let mut acc3 = _mm512_setzero_ps();
+                        let mut acc4 = _mm512_setzero_ps();
+                        let mut acc5 = _mm512_setzero_ps();
+                        let mut acc6 = _mm512_setzero_ps();
+                        let mut acc7 = _mm512_setzero_ps();
+                        let w_base = lin.packed.as_ptr().add(nb * k_grps * 256);
+                        let s_base = lin.scales.as_ptr().add(nb * k_grps * 16);
+                        for g in 0..k_grps {
+                            let wg = w_base.add(g * 256);
+                            let mut i0 = _mm512_setzero_si512();
+                            let mut i1 = _mm512_setzero_si512();
+                            let mut i2 = _mm512_setzero_si512();
+                            let mut i3 = _mm512_setzero_si512();
+                            let mut i4 = _mm512_setzero_si512();
+                            let mut i5 = _mm512_setzero_si512();
+                            let mut i6 = _mm512_setzero_si512();
+                            let mut i7 = _mm512_setzero_si512();
+                            for sub in 0..4usize {
+                                let p64 = _mm512_loadu_si512(wg.add(sub * 64) as *const _);
+                                let w_lo = _mm512_and_si512(p64, mask_lo);
+                                let w_hi = _mm512_and_si512(_mm512_srli_epi16(p64, 4), mask_lo);
+                                let k0 = g * 8 + sub * 2;
+                                i0 = _mm512_dpbusd_epi32(i0, w_lo, _mm512_set1_epi32(x0.add(k0).read_unaligned()));
+                                i1 = _mm512_dpbusd_epi32(i1, w_lo, _mm512_set1_epi32(x1.add(k0).read_unaligned()));
+                                i2 = _mm512_dpbusd_epi32(i2, w_lo, _mm512_set1_epi32(x2.add(k0).read_unaligned()));
+                                i3 = _mm512_dpbusd_epi32(i3, w_lo, _mm512_set1_epi32(x3.add(k0).read_unaligned()));
+                                i4 = _mm512_dpbusd_epi32(i4, w_lo, _mm512_set1_epi32(x4.add(k0).read_unaligned()));
+                                i5 = _mm512_dpbusd_epi32(i5, w_lo, _mm512_set1_epi32(x5.add(k0).read_unaligned()));
+                                i6 = _mm512_dpbusd_epi32(i6, w_lo, _mm512_set1_epi32(x6.add(k0).read_unaligned()));
+                                i7 = _mm512_dpbusd_epi32(i7, w_lo, _mm512_set1_epi32(x7.add(k0).read_unaligned()));
+                                i0 = _mm512_dpbusd_epi32(i0, w_hi, _mm512_set1_epi32(x0.add(k0 + 1).read_unaligned()));
+                                i1 = _mm512_dpbusd_epi32(i1, w_hi, _mm512_set1_epi32(x1.add(k0 + 1).read_unaligned()));
+                                i2 = _mm512_dpbusd_epi32(i2, w_hi, _mm512_set1_epi32(x2.add(k0 + 1).read_unaligned()));
+                                i3 = _mm512_dpbusd_epi32(i3, w_hi, _mm512_set1_epi32(x3.add(k0 + 1).read_unaligned()));
+                                i4 = _mm512_dpbusd_epi32(i4, w_hi, _mm512_set1_epi32(x4.add(k0 + 1).read_unaligned()));
+                                i5 = _mm512_dpbusd_epi32(i5, w_hi, _mm512_set1_epi32(x5.add(k0 + 1).read_unaligned()));
+                                i6 = _mm512_dpbusd_epi32(i6, w_hi, _mm512_set1_epi32(x6.add(k0 + 1).read_unaligned()));
+                                i7 = _mm512_dpbusd_epi32(i7, w_hi, _mm512_set1_epi32(x7.add(k0 + 1).read_unaligned()));
+                            }
+                            i0 = _mm512_sub_epi32(i0, _mm512_set1_epi32(*x_sum8.get_unchecked(m0 * k_grps + g)));
+                            i1 = _mm512_sub_epi32(i1, _mm512_set1_epi32(*x_sum8.get_unchecked((m0 + 1) * k_grps + g)));
+                            i2 = _mm512_sub_epi32(i2, _mm512_set1_epi32(*x_sum8.get_unchecked((m0 + 2) * k_grps + g)));
+                            i3 = _mm512_sub_epi32(i3, _mm512_set1_epi32(*x_sum8.get_unchecked((m0 + 3) * k_grps + g)));
+                            i4 = _mm512_sub_epi32(i4, _mm512_set1_epi32(*x_sum8.get_unchecked((m0 + 4) * k_grps + g)));
+                            i5 = _mm512_sub_epi32(i5, _mm512_set1_epi32(*x_sum8.get_unchecked((m0 + 5) * k_grps + g)));
+                            i6 = _mm512_sub_epi32(i6, _mm512_set1_epi32(*x_sum8.get_unchecked((m0 + 6) * k_grps + g)));
+                            i7 = _mm512_sub_epi32(i7, _mm512_set1_epi32(*x_sum8.get_unchecked((m0 + 7) * k_grps + g)));
+                            let ws = _mm512_loadu_ps(s_base.add(g * 16));
+                            acc0 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(i0), _mm512_mul_ps(ws, _mm512_set1_ps(*x_scales.get_unchecked(m0 * k_grps + g))), acc0);
+                            acc1 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(i1), _mm512_mul_ps(ws, _mm512_set1_ps(*x_scales.get_unchecked((m0 + 1) * k_grps + g))), acc1);
+                            acc2 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(i2), _mm512_mul_ps(ws, _mm512_set1_ps(*x_scales.get_unchecked((m0 + 2) * k_grps + g))), acc2);
+                            acc3 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(i3), _mm512_mul_ps(ws, _mm512_set1_ps(*x_scales.get_unchecked((m0 + 3) * k_grps + g))), acc3);
+                            acc4 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(i4), _mm512_mul_ps(ws, _mm512_set1_ps(*x_scales.get_unchecked((m0 + 4) * k_grps + g))), acc4);
+                            acc5 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(i5), _mm512_mul_ps(ws, _mm512_set1_ps(*x_scales.get_unchecked((m0 + 5) * k_grps + g))), acc5);
+                            acc6 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(i6), _mm512_mul_ps(ws, _mm512_set1_ps(*x_scales.get_unchecked((m0 + 6) * k_grps + g))), acc6);
+                            acc7 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(i7), _mm512_mul_ps(ws, _mm512_set1_ps(*x_scales.get_unchecked((m0 + 7) * k_grps + g))), acc7);
+                        }
+                        if let Some(ref b) = lin.bias {
+                            let bv = _mm512_loadu_ps(b.as_ptr().add(nb * 16));
+                            acc0 = _mm512_add_ps(acc0, bv);
+                            acc1 = _mm512_add_ps(acc1, bv);
+                            acc2 = _mm512_add_ps(acc2, bv);
+                            acc3 = _mm512_add_ps(acc3, bv);
+                            acc4 = _mm512_add_ps(acc4, bv);
+                            acc5 = _mm512_add_ps(acc5, bv);
+                            acc6 = _mm512_add_ps(acc6, bv);
+                            acc7 = _mm512_add_ps(acc7, bv);
+                        }
+                        let cs = nb * 16;
+                        store_16_avx512(cols, m0, cs, out_dim, acc0, accumulate);
+                        store_16_avx512(cols, m0 + 1, cs, out_dim, acc1, accumulate);
+                        store_16_avx512(cols, m0 + 2, cs, out_dim, acc2, accumulate);
+                        store_16_avx512(cols, m0 + 3, cs, out_dim, acc3, accumulate);
+                        store_16_avx512(cols, m0 + 4, cs, out_dim, acc4, accumulate);
+                        store_16_avx512(cols, m0 + 5, cs, out_dim, acc5, accumulate);
+                        store_16_avx512(cols, m0 + 6, cs, out_dim, acc6, accumulate);
+                        store_16_avx512(cols, m0 + 7, cs, out_dim, acc7, accumulate);
+                    }
+                }
                 4 => {
                     let x0 = x_i8.as_ptr().add(m0 * k) as *const i32;
                     let x1 = x_i8.as_ptr().add((m0 + 1) * k) as *const i32;

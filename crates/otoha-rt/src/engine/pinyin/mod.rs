@@ -7,10 +7,15 @@ mod full_lattice;
 mod lattice;
 mod schemes;
 mod typo;
+pub mod v21_dag;
 #[cfg(test)]
 mod tests;
 
 pub use lattice::{find_single_split_index, path_signature};
+pub use v21_dag::{
+    ABBR_PREFIXES, BIT_TYPO_1EDIT, DagBuildTier, DagGraph, DoublePinyinSlot, EDGE_ABBR, EDGE_FULL,
+    EDGE_TYPO, FUZZY_MASK_11, NUM_BITMAP_BITS, NUM_EDGE_TYPES, ResolvedNodeLegal, V21PhoneticIndex,
+};
 pub use schemes::{
     DoublePinyinDef, KeyCapMeta, SchemeMeta, ZeroInitialMode, builtin_double_pinyin_defs,
     default_custom_keymap_path, load_custom_double_pinyin, save_custom_double_pinyin,
@@ -322,6 +327,91 @@ impl PinyinEngine {
 
     pub fn is_double_pinyin(&self, scheme: &str) -> bool {
         scheme != "full_pinyin" && self.double_tables.contains_key(scheme)
+    }
+
+    /// 将双拼序列拆分为槽位列表供 V2.1 DAG 构图使用：
+    /// - 完整双键拆为 `is_abbr = false` 的候选全拼音节槽；
+    /// - 末尾奇数悬空单键（如小鹤 `wodefha` 的 `a`、`vybwkdu` 的 `u -> sh`）拆为 `is_abbr = true`
+    ///   的 V2.1 简拼前缀槽（由 `by_first_key` 动态推导，兼容全部 7 套内置及自定义双拼方案）；
+    /// - 若含非法双键或无效悬空键则返回 `None`。
+    pub fn double_pinyin_slots(
+        &self,
+        scheme: &str,
+        raw: &str,
+        lex: &Lexicon,
+    ) -> Option<Vec<DoublePinyinSlot>> {
+        let dp = self.double_tables.get(scheme)?;
+        let bytes = raw.as_bytes();
+        let mut slots = Vec::new();
+        let mut pos = 0usize;
+        while pos < bytes.len() {
+            if bytes[pos] == b'\'' {
+                pos += 1;
+                continue;
+            }
+            if pos + 1 >= bytes.len() {
+                // 末尾奇数未完单键：从方案的 by_first_key 推导全部对应 V2.1 简拼前缀（zh/ch/sh 或首字母）
+                let first_slot = key_to_slot(bytes[pos])?;
+                let tail_ids = &dp.by_first_key[first_slot];
+                if tail_ids.is_empty() {
+                    return None;
+                }
+                let mut prefixes: Vec<String> = Vec::new();
+                for &sid in tail_ids {
+                    let syl = lex.syllable_str(sid);
+                    if syl.is_empty() {
+                        continue;
+                    }
+                    let pref = if syl.starts_with("zh") {
+                        "zh"
+                    } else if syl.starts_with("ch") {
+                        "ch"
+                    } else if syl.starts_with("sh") {
+                        "sh"
+                    } else if syl.is_ascii() {
+                        &syl[..1]
+                    } else {
+                        continue;
+                    };
+                    if !prefixes.iter().any(|p| p == pref) {
+                        prefixes.push(pref.to_owned());
+                    }
+                }
+                if prefixes.is_empty() {
+                    return None;
+                }
+                slots.push(DoublePinyinSlot {
+                    start: pos,
+                    end: pos + 1,
+                    candidates: prefixes,
+                    is_abbr: true,
+                });
+                break;
+            }
+            let cands = dp.lookup_pair(bytes[pos], bytes[pos + 1]);
+            if cands.is_empty() {
+                return None;
+            }
+            let syls: Vec<String> = cands
+                .iter()
+                .map(|&sid| lex.syllable_str(sid).to_owned())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if syls.is_empty() {
+                return None;
+            }
+            slots.push(DoublePinyinSlot {
+                start: pos,
+                end: pos + 2,
+                candidates: syls,
+                is_abbr: false,
+            });
+            pos += 2;
+        }
+        if slots.is_empty() || slots.len() > 64 {
+            return None;
+        }
+        Some(slots)
     }
 
     /// 获取未完尾段（如全拼的 `t`/`zh` 或双拼单键 `t`）可能补全的全部合法音节 ID。

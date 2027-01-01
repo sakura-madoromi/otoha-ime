@@ -30,6 +30,10 @@
       ],
       "items": { "type": "string" }
     },
+    "optional_capabilities": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
     "syllable_scheme": { "type": "string", "const": "otoha_pinyin_v1" },
     "metadata": {
       "type": "object",
@@ -60,6 +64,16 @@
             "size_bytes": { "type": "integer", "minimum": 16 },
             "format": { "const": "safetensors" }
           }
+        },
+        "punct_weights": {
+          "type": "object",
+          "required": ["path", "sha256", "size_bytes", "format"],
+          "properties": {
+            "path": { "type": "string", "minLength": 1 },
+            "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+            "size_bytes": { "type": "integer", "minimum": 16 },
+            "format": { "const": "safetensors" }
+          }
         }
       }
     },
@@ -75,10 +89,13 @@
         "decoder"
       ],
       "properties": {
-        "family": { "const": "otoha_seq2seq_v2" },
+        "family": { "enum": ["otoha_seq2seq_v2", "otoha_seq2seq_v2_1_dag"] },
         "hidden": { "type": "integer", "minimum": 16 },
         "vocab_size": { "type": "integer", "minimum": 16, "maximum": 65536 },
         "syllable_vocab_size": { "type": "integer", "minimum": 3 },
+        "base_syllable_vocab_size": { "type": "integer", "minimum": 3 },
+        "fuzzy_bitmap_bits": { "type": "integer", "minimum": 0, "maximum": 32 },
+        "max_dag_nodes": { "type": "integer", "minimum": 8, "maximum": 256 },
         "max_length": { "type": "integer", "minimum": 8, "maximum": 256 },
         "rope_base": { "type": "number", "exclusiveMinimum": 0 },
         "norm_eps": { "type": "number", "exclusiveMinimum": 0 },
@@ -98,7 +115,11 @@
             "value_residual": { "type": "boolean" },
             "conv_kernel": { "type": "integer", "minimum": 0 },
             "layer_mix": { "type": "boolean" },
-            "engram_layer": { "type": "integer", "minimum": -1 }
+            "engram_layer": { "type": "integer", "minimum": -1 },
+            "edge_typed_conv": { "type": "boolean" },
+            "key_edge_bias": { "type": "boolean" },
+            "x0_residual": { "type": "boolean" },
+            "engram_max_deg": { "type": "integer", "minimum": 1, "maximum": 8 }
           }
         },
         "decoder": {
@@ -118,7 +139,31 @@
             "engram_layer": { "type": "integer", "minimum": -1 },
             "engram_mode": { "enum": ["", "hanzi", "dual_modal"] },
             "engram_max_ngram": { "type": "integer", "minimum": 0 },
-            "engram_heads": { "type": "integer", "minimum": 0 }
+            "engram_heads": { "type": "integer", "minimum": 0 },
+            "route_mode": { "enum": ["", "late_fusion", "early_router", "mid_commit"] },
+            "frontier_pool": { "type": "boolean" },
+            "frontier_attn_pool": { "type": "boolean" },
+            "cursor_rel_bias": { "type": "boolean" },
+            "edge_logit_softcap": { "type": "number", "minimum": 0 },
+            "swiglu_late_fusion": { "type": "boolean" },
+            "late_fusion_ffn_dim": { "type": "integer", "minimum": 0 },
+            "engram_skip_abbr": { "type": "boolean" }
+          }
+        },
+        "punct_head": {
+          "type": "object",
+          "required": ["family", "hidden", "layers", "heads", "max_chars", "labels"],
+          "properties": {
+            "family": { "enum": ["hanzi_biconv_attn_v1", "decoder_hidden_bi_v1"] },
+            "hidden": { "type": "integer", "minimum": 16 },
+            "layers": { "type": "integer", "minimum": 1, "maximum": 16 },
+            "heads": { "type": "integer", "minimum": 1 },
+            "max_chars": { "type": "integer", "minimum": 16, "maximum": 1024 },
+            "labels": {
+              "type": "array",
+              "minItems": 2,
+              "items": { "type": "string", "minLength": 1 }
+            }
           }
         }
       }
