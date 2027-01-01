@@ -101,13 +101,45 @@ impl Drop for WarmupJob {
     }
 }
 
+/// 会话级隐私策略（由前端按输入上下文能力实时同步）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SessionPrivacy {
+    /// 普通输入上下文：遵循全局配置。
+    #[default]
+    Normal,
+    /// 非密码敏感输入框（如浏览器隐私窗口）：允许组词与神经推理，但禁止学习、诊断追踪、统计、前文上下文与跨会话缓存。
+    ComposeNoRecord,
+    /// 密码框或排除应用：彻底禁止组词/预测并返回 `"private"`。
+    Block,
+}
+
+impl SessionPrivacy {
+    pub fn from_flags(sensitive: bool, excluded: bool, allow_compose: bool) -> Self {
+        if excluded || (sensitive && !allow_compose) {
+            Self::Block
+        } else if sensitive {
+            Self::ComposeNoRecord
+        } else {
+            Self::Normal
+        }
+    }
+
+    pub fn blocks_compose(self) -> bool {
+        matches!(self, Self::Block)
+    }
+
+    pub fn suppresses_recording(self) -> bool {
+        !matches!(self, Self::Normal)
+    }
+}
+
 pub struct Job {
     pub payload: JobPayload,
     pub sink: Arc<dyn ReplySink>,
     pub cancelled: Arc<AtomicBool>,
     pub client_alive: Arc<AtomicBool>,
     pub received_at: Instant,
-    pub private: bool,
+    pub privacy: SessionPrivacy,
 }
 
 impl Drop for Job {

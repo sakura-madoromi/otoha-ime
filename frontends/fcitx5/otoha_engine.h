@@ -73,6 +73,7 @@ class OtohaState : public fcitx::InputContextProperty {
 
   bool privacy_synced_ = false;
   bool last_sensitive_ = false;
+  bool last_allow_compose_ = false;
   bool last_excluded_ = false;
   bool ctx_frozen_ = false;
 
@@ -139,13 +140,13 @@ class OtohaEngine final : public fcitx::InputMethodEngineV2 {
   void applyDirectContextAction(fcitx::InputContext* ic, OtohaState* st, uint8_t action,
                                 uint8_t ascii_ch);
   void commitFromFsm(fcitx::InputContext* ic, OtohaState* st);
-  void reportEnTurnChars(OtohaState* st, uint32_t chars);
+  void reportEnTurnChars(fcitx::InputContext* ic, OtohaState* st, uint32_t chars);
 
   void refreshStatusActions(fcitx::InputContext* ic);
   void applyConfigJson(const void* json_obj, uint64_t ver);
   void onDisconnect();
   bool ensureSynced(bool force_poll);
-  void syncPrivacy(OtohaState& st, bool sensitive, bool excluded);
+  void syncPrivacy(OtohaState& st, bool sensitive, bool allow_compose, bool excluded);
   void notifySessionClear(uint64_t wire_id);
   void clearSessionPanel(fcitx::InputContext* ic, OtohaState* st, bool send_clear);
   void clearSession(fcitx::InputContext* ic, OtohaState* st, bool send_clear);
@@ -160,7 +161,7 @@ class OtohaEngine final : public fcitx::InputMethodEngineV2 {
   void switchAsciiMode(fcitx::InputContext* ic, OtohaState* st, bool new_ascii_mode,
                        bool commit_raw);
   bool isShiftOwnedByFcitx5(fcitx::KeySym sym) const;
-  void flushEnTurnIfPending(OtohaState* st);
+  void flushEnTurnIfPending(fcitx::InputContext* ic, OtohaState* st);
   void reportAppModeEvent(const std::string& app, bool sensitive, bool is_en, bool strong);
   void reportManualAppMode(const std::string& app, bool sensitive, bool is_en);
   bool isContextAllowed(fcitx::InputContext* ic) const;
@@ -171,6 +172,7 @@ class OtohaEngine final : public fcitx::InputMethodEngineV2 {
                               const OtohaFsmCommitView* cv, uint64_t override_ks = 0,
                               uint64_t override_bs = 0);
   void sendContextWarmup(fcitx::InputContext* ic, OtohaState* st);
+  static bool isPassword(fcitx::InputContext* ic);
   static bool isSensitive(fcitx::InputContext* ic);
 
   fcitx::Instance* instance_;

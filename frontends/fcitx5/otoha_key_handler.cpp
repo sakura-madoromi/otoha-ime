@@ -152,7 +152,7 @@ void OtohaEngine::handleFsmOutcome(fcitx::InputContext* ic, OtohaState* st,
   if (!ic || !st || !st->fsm_) return;
 
   if (out.en_turn_report_chars > 0) {
-    reportEnTurnChars(st, out.en_turn_report_chars);
+    reportEnTurnChars(ic, st, out.en_turn_report_chars);
   }
 
   if (out.punct_mode_toggled) {
@@ -205,11 +205,12 @@ void OtohaEngine::keyEvent(const fcitx::InputMethodEntry&, fcitx::KeyEvent& even
   auto* st = ic->propertyFor(&factory_);
   if (!st || !st->fsm_) return;
 
-  // 1. 密码框 / 排除应用即时透传并零化本地缓冲
-  const bool sens = isSensitive(ic);
+  // 1. 密码框 / 排除应用即时透传并零化本地缓冲；Sensitive（如 Chromium 隐私窗口）
+  //    允许正常组词，但仍由 isSensitive 阻止上下文、学习、统计与诊断记录。
+  const bool pwd = isPassword(ic);
   const bool excl = cfg_.is_app_excluded(ic->program());
-  if (sens || excl) {
-    syncPrivacy(*st, sens, excl);
+  if (pwd || excl) {
+    syncPrivacy(*st, isSensitive(ic), false, excl);
     if (ctx_store_) {
       if (!st->active_app_.empty() && st->active_app_ != ic->program()) {
         otoha_ctx_store_focus_out(ctx_store_, st->active_app_.data(), st->active_app_.size(),
@@ -297,7 +298,7 @@ void OtohaEngine::keyEvent(const fcitx::InputMethodEntry&, fcitx::KeyEvent& even
       (void)otoha_fsm_clear_privacy_and_quotes(st->fsm_);
       st->cancelHintTimer();
       st->ctx_frozen_ = false;
-      syncPrivacy(*st, false, true);
+      syncPrivacy(*st, isSensitive(ic), false, true);
       return;
     }
   }

@@ -313,6 +313,11 @@ impl TraceRecorder {
         }
     }
 
+    /// 检查指定输入会话是否存在待提交的诊断回合（仅返回布尔值，不暴露任何明文）。
+    pub fn has_pending_turn(&self, session: u64) -> bool {
+        self.state.lock().unwrap().pending_turns.contains_key(&session)
+    }
+
     /// 记录一次组句请求与后端解码输出（在发出 `ComposeResult` 回包之后调用，不阻塞客户端）。
     #[allow(clippy::too_many_arguments)]
     pub fn on_compose(

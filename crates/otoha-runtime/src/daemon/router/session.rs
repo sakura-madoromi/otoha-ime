@@ -5,8 +5,8 @@
 use crate::{
     config::normalize_input_scheme,
     daemon::state::{
-        ChannelSink, Job, JobPayload, ReplySink, RuntimeState, WarmupJob, cancel_client_job,
-        enqueue_job, enqueue_warmup, reply_writer,
+        ChannelSink, Job, JobPayload, ReplySink, RuntimeState, SessionPrivacy, WarmupJob,
+        cancel_client_job, enqueue_job, enqueue_warmup, reply_writer,
     },
     protocol::{
         CommitLearnEvent, CommitStatsEvent, ComposeRequest, ComposeResult, KeyTelemetryEvent,
@@ -32,16 +32,20 @@ pub(super) fn handle_predict<W: Write + Send + 'static>(
     shared: &RuntimeState,
     writer: &Arc<Mutex<W>>,
     sink: &Arc<dyn ReplySink>,
-    sessions: &mut HashMap<u64, bool>,
+    sessions: &mut HashMap<u64, SessionPrivacy>,
     client_alive: &Arc<AtomicBool>,
     last_job_cancel: &mut Option<Arc<AtomicBool>>,
     sync_predict_reply: bool,
 ) {
     let (_, cfg) = shared.config_store.snapshot();
     let app_excluded = request.app.as_deref().is_some_and(|a| cfg.is_excluded(a));
-    let session_private = *sessions.entry(request.session).or_insert(false);
-    let private = session_private || app_excluded;
-    if !cfg.enabled || private {
+    let session_privacy = *sessions.entry(request.session).or_default();
+    let privacy = if app_excluded {
+        SessionPrivacy::Block
+    } else {
+        session_privacy
+    };
+    if !cfg.enabled || privacy.blocks_compose() {
         let (cfg_ver, cfg_now) = shared.config_store.snapshot();
         let meta = shared.snapshot_meta();
         let attach_cfg = request.client_config_version != cfg_ver;
@@ -77,7 +81,7 @@ pub(super) fn handle_predict<W: Write + Send + 'static>(
         client_alive,
         last_job_cancel,
         JobPayload::Predict(request),
-        private,
+        privacy,
         sync_predict_reply,
     );
 }
@@ -88,7 +92,7 @@ pub(super) fn handle_compose<W: Write + Send + 'static>(
     shared: &RuntimeState,
     writer: &Arc<Mutex<W>>,
     sink: &Arc<dyn ReplySink>,
-    sessions: &mut HashMap<u64, bool>,
+    sessions: &mut HashMap<u64, SessionPrivacy>,
     client_alive: &Arc<AtomicBool>,
     last_job_cancel: &mut Option<Arc<AtomicBool>>,
     sync_predict_reply: bool,
@@ -127,9 +131,13 @@ pub(super) fn handle_compose<W: Write + Send + 'static>(
         return;
     }
     let app_excluded = request.app.as_deref().is_some_and(|a| cfg.is_excluded(a));
-    let session_private = *sessions.entry(request.session).or_insert(false);
-    let private = session_private || app_excluded;
-    if private {
+    let session_privacy = *sessions.entry(request.session).or_default();
+    let privacy = if app_excluded {
+        SessionPrivacy::Block
+    } else {
+        session_privacy
+    };
+    if privacy.blocks_compose() {
         shared.clear_session_compose(request.session);
         shared.clear_context_session(request.session);
         shared.trace_recorder.clear_session(request.session);
@@ -171,7 +179,7 @@ pub(super) fn handle_compose<W: Write + Send + 'static>(
         client_alive,
         last_job_cancel,
         JobPayload::Compose(request),
-        private,
+        privacy,
         sync_predict_reply,
     );
 }
@@ -182,11 +190,15 @@ pub(super) fn handle_context_warmup(
     app: Option<String>,
     mut context_before_cursor: String,
     shared: &RuntimeState,
-    sessions: &HashMap<u64, bool>,
+    sessions: &HashMap<u64, SessionPrivacy>,
 ) {
     let (_, cfg) = shared.config_store.snapshot();
     let app_excluded = app.as_deref().is_some_and(|a| cfg.is_excluded(a));
-    let session_private = *sessions.get(&session).unwrap_or(&false);
+    let session_private = sessions
+        .get(&session)
+        .copied()
+        .unwrap_or_default()
+        .suppresses_recording();
     if !cfg.enabled
         || !cfg.context_disambiguation_active()
         || session_private
@@ -209,10 +221,14 @@ pub(super) fn handle_context_warmup(
 pub(super) fn handle_commit_stats(
     mut event: CommitStatsEvent,
     shared: &RuntimeState,
-    sessions: &HashMap<u64, bool>,
+    sessions: &HashMap<u64, SessionPrivacy>,
 ) {
     let (_, cfg) = shared.config_store.snapshot();
-    let session_private = *sessions.get(&event.session).unwrap_or(&false);
+    let session_private = sessions
+        .get(&event.session)
+        .copied()
+        .unwrap_or_default()
+        .suppresses_recording();
     let app_stats_excluded = event
         .app
         .as_deref()
@@ -232,10 +248,14 @@ pub(super) fn handle_commit_stats(
 pub(super) fn handle_commit_learn(
     event: CommitLearnEvent,
     shared: &RuntimeState,
-    sessions: &HashMap<u64, bool>,
+    sessions: &HashMap<u64, SessionPrivacy>,
 ) {
     let (_, cfg) = shared.config_store.snapshot();
-    let session_private = *sessions.get(&event.session).unwrap_or(&false);
+    let session_private = sessions
+        .get(&event.session)
+        .copied()
+        .unwrap_or_default()
+        .suppresses_recording();
     let app_excluded = event.app.as_deref().is_some_and(|a| cfg.is_excluded(a));
     shared.clear_session_compose(event.session);
     if !cfg.learning_active() || session_private || app_excluded {
@@ -292,10 +312,14 @@ pub(super) fn handle_commit_learn(
 pub(super) fn handle_key_telemetry(
     event: KeyTelemetryEvent,
     shared: &RuntimeState,
-    sessions: &HashMap<u64, bool>,
+    sessions: &HashMap<u64, SessionPrivacy>,
 ) {
     let (_, cfg) = shared.config_store.snapshot();
-    let session_private = *sessions.get(&event.session).unwrap_or(&false);
+    let session_private = sessions
+        .get(&event.session)
+        .copied()
+        .unwrap_or_default()
+        .suppresses_recording();
     let app_stats_excluded = event
         .app
         .as_deref()
@@ -320,10 +344,14 @@ pub(super) fn handle_key_telemetry(
 pub(super) fn handle_trace_commit(
     event: TraceCommitEvent,
     shared: &RuntimeState,
-    sessions: &HashMap<u64, bool>,
+    sessions: &HashMap<u64, SessionPrivacy>,
 ) {
     let (_, cfg) = shared.config_store.snapshot();
-    let session_private = *sessions.get(&event.session).unwrap_or(&false);
+    let session_private = sessions
+        .get(&event.session)
+        .copied()
+        .unwrap_or_default()
+        .suppresses_recording();
     let meta = shared.snapshot_meta();
     shared
         .trace_recorder
@@ -334,16 +362,22 @@ pub(super) fn handle_privacy(
     session: u64,
     sensitive: bool,
     excluded: bool,
+    allow_compose: bool,
     shared: &RuntimeState,
-    sessions: &mut HashMap<u64, bool>,
+    sessions: &mut HashMap<u64, SessionPrivacy>,
     last_job_cancel: &mut Option<Arc<AtomicBool>>,
 ) {
-    let is_private = sensitive || excluded;
-    sessions.insert(session, is_private);
-    if is_private {
-        // 先取消在途推理再清缓存，避免清缓存时被正在持锁的推理任务阻塞。
+    let policy = SessionPrivacy::from_flags(sensitive, excluded, allow_compose);
+    let prev = sessions.insert(session, policy).unwrap_or_default();
+    if policy.suppresses_recording() || prev.suppresses_recording() {
+        // 先取消在途推理再清缓存，避免清缓存时被持锁推理阻塞，同时确保进出敏感态均不残留会话状态。
         cancel_client_job(shared, last_job_cancel);
-        shared.clear_all_caches();
+        if policy.suppresses_recording() {
+            shared.clear_all_caches();
+        } else {
+            shared.clear_session_compose(session);
+            shared.clear_context_session(session);
+        }
         shared.learning_store.clear_session_context(session);
         shared.trace_recorder.clear_session(session);
     }
@@ -357,7 +391,7 @@ fn dispatch_job<W: Write + Send + 'static>(
     client_alive: &Arc<AtomicBool>,
     last_job_cancel: &mut Option<Arc<AtomicBool>>,
     payload: JobPayload,
-    private: bool,
+    privacy: SessionPrivacy,
     sync_predict_reply: bool,
 ) {
     if let Some(prev_flag) = last_job_cancel.take() {
@@ -377,7 +411,7 @@ fn dispatch_job<W: Write + Send + 'static>(
                 cancelled: cancel_flag,
                 client_alive: client_alive.clone(),
                 received_at: now,
-                private,
+                privacy,
             },
         );
         if let Ok(reply_bytes) = rx.recv()
@@ -395,7 +429,7 @@ fn dispatch_job<W: Write + Send + 'static>(
                 cancelled: cancel_flag,
                 client_alive: client_alive.clone(),
                 received_at: now,
-                private,
+                privacy,
             },
         );
     }

@@ -26,12 +26,15 @@
 #include <fcitx/inputpanel.h>
 #include <fcitx/instance.h>
 #include <fcitx/userinterfacemanager.h>
+#include <dlfcn.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
 
 #include <atomic>
 #include <cassert>
+#include <cerrno>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -39,6 +42,7 @@
 #include <iostream>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <type_traits>
 #include <unordered_map>
@@ -54,6 +58,36 @@ namespace fs = std::filesystem;
       std::exit(1);                                                                    \
     }                                                                                  \
   } while (0)
+
+namespace {
+
+thread_local int privacy_writes_to_timeout = 0;
+thread_local bool privacy_poll_pending = false;
+
+}  // namespace
+
+// 测试进程模拟敏感态 IPC 写阻塞，复用生产插件的超时、断开和重连路径。
+extern "C" ssize_t send(int fd, const void* data, size_t size, int flags) {
+  if (privacy_writes_to_timeout > 0 &&
+      std::string_view(static_cast<const char*>(data), size).find("\"allow_compose\":true") !=
+          std::string_view::npos) {
+    --privacy_writes_to_timeout;
+    privacy_poll_pending = true;
+    errno = EAGAIN;
+    return -1;
+  }
+  static const auto real_send = reinterpret_cast<decltype(&send)>(::dlsym(RTLD_NEXT, "send"));
+  return real_send(fd, data, size, flags);
+}
+
+extern "C" int poll(pollfd* fds, nfds_t count, int timeout) {
+  if (privacy_poll_pending) {
+    privacy_poll_pending = false;
+    return 0;
+  }
+  static const auto real_poll = reinterpret_cast<decltype(&poll)>(::dlsym(RTLD_NEXT, "poll"));
+  return real_poll(fds, count, timeout);
+}
 
 namespace {
 
@@ -121,8 +155,20 @@ class MockRuntimeServer {
   int commitStatsCount() const { return commit_stats_count_.load(); }
   int commitLearnCount() const { return commit_learn_count_.load(); }
   int forgetLearnedCount() const { return forget_learned_count_.load(); }
+  int composeCount() const { return compose_count_.load(); }
   int composeTraceCount() const { return compose_trace_count_.load(); }
   int traceCommitCount() const { return trace_commit_count_.load(); }
+  int sessionClearCount() const { return session_clear_count_.load(); }
+  struct RecordedPrivacy {
+    uint64_t session = 0;
+    bool sensitive = false;
+    bool excluded = false;
+    bool allow_compose = false;
+  };
+  std::vector<RecordedPrivacy> privacyEvents() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return privacy_events_;
+  }
   J lastComposeTrace() const {
     std::lock_guard<std::mutex> lk(mu_);
     return last_compose_trace_;
@@ -214,6 +260,7 @@ class MockRuntimeServer {
           };
           sendLine(fd, rep.dump());
         } else if (type == "compose") {
+          compose_count_.fetch_add(1);
           if (req.contains("trace_context") && req["trace_context"].is_object()) {
             compose_trace_count_.fetch_add(1);
             std::lock_guard<std::mutex> lk(mu_);
@@ -346,6 +393,13 @@ class MockRuntimeServer {
             }
             sendLine(fd, rep.dump());
           }
+        } else if (type == "privacy") {
+          std::lock_guard<std::mutex> lk(mu_);
+          privacy_events_.push_back({req.value("session", uint64_t(0)),
+                                     req.value("sensitive", false), req.value("excluded", false),
+                                     req.value("allow_compose", false)});
+        } else if (type == "session_clear") {
+          session_clear_count_.fetch_add(1);
         } else if (type == "commit_stats") {
           commit_stats_count_.fetch_add(1);
         } else if (type == "commit_learn") {
@@ -421,13 +475,16 @@ class MockRuntimeServer {
   std::atomic<int> commit_stats_count_{0};
   std::atomic<int> commit_learn_count_{0};
   std::atomic<int> forget_learned_count_{0};
+  std::atomic<int> compose_count_{0};
   std::atomic<int> compose_trace_count_{0};
   std::atomic<int> trace_commit_count_{0};
+  std::atomic<int> session_clear_count_{0};
   std::atomic<bool> yinyu_forgotten_{false};
   std::atomic<uint64_t> config_version_{1};
   mutable std::mutex mu_;
   J last_compose_trace_;
   J last_trace_commit_;
+  std::vector<RecordedPrivacy> privacy_events_;
   std::unordered_map<std::string, std::string> learned_app_modes_;
   std::unordered_map<std::string, std::string> manual_app_modes_;
   std::vector<RecordedAppModeEvent> app_mode_events_;
@@ -476,12 +533,21 @@ int main(int argc, char** cli_argv) {
             "[Groups/0/Items/0]\nName=otoha\nLayout=\n\n"
             "[GroupOrder]\n0=Default\n");
 
-  // 合并系统自带 testfrontend / testui 所在目录（兼容 Arch / Fedora / Debian 多架构路径）与本次编译目录
-  const std::string addon_dirs = addon_dir.string() +
-                                 ":/usr/lib/fcitx5:/usr/lib64/fcitx5"
-                                 ":/usr/lib/x86_64-linux-gnu/fcitx5"
-                                 ":/usr/lib/aarch64-linux-gnu/fcitx5";
-  const std::string data_dirs = data_dir.string() + ":/usr/share";
+  // 合并系统自带 testfrontend / testui 所在目录（兼容 Arch / Fedora / Debian / NixOS 等多前缀路径）与本次编译目录
+  std::string addon_dirs = addon_dir.string();
+  if (const char* env_addon = ::getenv("FCITX_ADDON_DIRS"); env_addon && *env_addon) {
+    addon_dirs += ":";
+    addon_dirs += env_addon;
+  }
+  addon_dirs += ":/usr/lib/fcitx5:/usr/lib64/fcitx5"
+                ":/usr/lib/x86_64-linux-gnu/fcitx5"
+                ":/usr/lib/aarch64-linux-gnu/fcitx5";
+  std::string data_dirs = data_dir.string();
+  if (const char* env_data = ::getenv("XDG_DATA_DIRS"); env_data && *env_data) {
+    data_dirs += ":";
+    data_dirs += env_data;
+  }
+  data_dirs += ":/usr/share";
   ::setenv("FCITX_ADDON_DIRS", addon_dirs.c_str(), 1);
   ::setenv("XDG_DATA_DIRS", data_dirs.c_str(), 1);
   ::setenv("XDG_DATA_HOME", (root / "xdg_data").c_str(), 1);
@@ -514,6 +580,26 @@ int main(int argc, char** cli_argv) {
     OTOHA_CHECK(ic != nullptr);
     ic->focusIn();
     OTOHA_CHECK(instance.inputMethod(ic) == "otoha");
+
+    if (argc >= 2 && std::string_view(cli_argv[1]) == "--privacy-timeout") {
+      // 分别阻断能力变化和首次组词前的隐私同步，随后验证重试前先恢复敏感态。
+      privacy_writes_to_timeout = 2;
+      ic->setCapabilityFlags(fcitx::CapabilityFlag::Sensitive);
+      auto key = [&](fcitx::KeySym sym) {
+        return testfrontend->call<fcitx::ITestFrontend::sendKeyEvent>(uuid, fcitx::Key(sym), false);
+      };
+      OTOHA_CHECK(key(FcitxKey_w));
+      OTOHA_CHECK(privacy_writes_to_timeout == 0 && !privacy_poll_pending);
+      OTOHA_CHECK(server.composeCount() == 0);
+      OTOHA_CHECK(key(FcitxKey_o));
+      OTOHA_CHECK(server.composeCount() == 1);
+      const auto events = server.privacyEvents();
+      OTOHA_CHECK(!events.empty() && events.back().sensitive && events.back().allow_compose);
+      testfrontend->call<fcitx::ITestFrontend::destroyInputContext>(uuid);
+      all_passed = true;
+      instance.exit();
+      return;
+    }
 
     // 1. 即使应用声明支持 Preedit，默认关闭行内预编辑以固定候选框位置；全拼显示 `'` 分隔原串不补全，保留神经下划线
     ic->setCapabilityFlags(fcitx::CapabilityFlag::Preedit);
@@ -1051,12 +1137,123 @@ int main(int argc, char** cli_argv) {
     testfrontend->call<fcitx::ITestFrontend::destroyInputContext>(uuid_term);
     ic->focusIn();
 
-    // 4. 密码框透传保护：设 Password 标志后按键不被拦截
+    // 4. 密码框透传保护：设 Password 标志后按键不被拦截，且同步 sensitive=true, allow_compose=false
     ic->setCapabilityFlags(fcitx::CapabilityFlag::Password);
     bool handled = testfrontend->call<fcitx::ITestFrontend::sendKeyEvent>(
         uuid, fcitx::Key(FcitxKey_a), false);
     OTOHA_CHECK(!handled);
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    {
+      auto pevs = server.privacyEvents();
+      OTOHA_CHECK(!pevs.empty());
+      OTOHA_CHECK(pevs.back().sensitive);
+      OTOHA_CHECK(!pevs.back().excluded);
+      OTOHA_CHECK(!pevs.back().allow_compose);
+    }
     ic->setCapabilityFlags(fcitx::CapabilityFlags{});
+
+    // 4.1 非密码 Sensitive 输入框（如浏览器隐私窗口）：
+    // - 向后端同步 sensitive=true, allow_compose=true；
+    // - 允许多键中文组词与上屏，期间切换无关能力位（如 SurroundingText）不打断组词；
+    // - 严格拦截 commit_learn / commit_stats / trace_context / trace_commit / app_mode_event；
+    // - 进入或离开 Sensitive 态时立即清空未上屏拼音、候选列表与后端会话；
+    // - 在 Sensitive 态切换英文输入并按回车，绝不上报 app_mode_event。
+    server.setTraceCaptureActive(true);
+    testfrontend->call<fcitx::ITestFrontend::keyEvent>(uuid, fcitx::Key(FcitxKey_w), false);
+    testfrontend->call<fcitx::ITestFrontend::keyEvent>(uuid, fcitx::Key(FcitxKey_Escape), false);
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+
+    // 4.1a 普通态正在组词时切入 Sensitive，必须立刻清空在途预编辑与候选并发送 session_clear
+    const int sc_before_enter = server.sessionClearCount();
+    testfrontend->call<fcitx::ITestFrontend::keyEvent>(uuid, fcitx::Key(FcitxKey_w), false);
+    testfrontend->call<fcitx::ITestFrontend::keyEvent>(uuid, fcitx::Key(FcitxKey_o), false);
+    OTOHA_CHECK(!ic->inputPanel().empty());
+    ic->setCapabilityFlags(fcitx::CapabilityFlag::Sensitive);
+    OTOHA_CHECK(ic->inputPanel().empty());
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    OTOHA_CHECK(server.sessionClearCount() > sc_before_enter);
+    {
+      auto pevs = server.privacyEvents();
+      OTOHA_CHECK(!pevs.empty());
+      OTOHA_CHECK(pevs.back().sensitive);
+      OTOHA_CHECK(!pevs.back().excluded);
+      OTOHA_CHECK(pevs.back().allow_compose);
+    }
+
+    // 4.1b 非密码 Sensitive 态多键组词、无关能力位变化不打断、上屏后零学习/零统计/零追踪/零应用模式上报
+    const int sens_learn_base = server.commitLearnCount();
+    const int sens_stats_base = server.commitStatsCount();
+    const int sens_tc_base = server.composeTraceCount();
+    const int sens_tcommit_base = server.traceCommitCount();
+    const size_t sens_app_mode_base = server.appModeEvents().size();
+    const int sens_sc_base = server.sessionClearCount();
+
+    testfrontend->call<fcitx::ITestFrontend::keyEvent>(uuid, fcitx::Key(FcitxKey_w), false);
+    // 叠加无关能力位 SurroundingText（Sensitive 保持不变），预编辑与候选不得被清空
+    ic->setCapabilityFlags(
+        fcitx::CapabilityFlags{fcitx::CapabilityFlag::Sensitive,
+                               fcitx::CapabilityFlag::SurroundingText});
+    testfrontend->call<fcitx::ITestFrontend::keyEvent>(uuid, fcitx::Key(FcitxKey_o), false);
+    OTOHA_CHECK(ic->inputPanel().preedit().toString() == "wo");
+    clist = ic->inputPanel().candidateList();
+    OTOHA_CHECK(clist && clist->candidate(0).text().toString() == "我是中国人");
+    testfrontend->call<fcitx::ITestFrontend::pushCommitExpectation>("我是中国人");
+    testfrontend->call<fcitx::ITestFrontend::keyEvent>(uuid, fcitx::Key(FcitxKey_space), false);
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    OTOHA_CHECK(server.commitLearnCount() == sens_learn_base);
+    OTOHA_CHECK(server.commitStatsCount() == sens_stats_base);
+    OTOHA_CHECK(server.composeTraceCount() == sens_tc_base);
+    OTOHA_CHECK(server.traceCommitCount() == sens_tcommit_base);
+    OTOHA_CHECK(server.appModeEvents().size() == sens_app_mode_base);
+    OTOHA_CHECK(server.sessionClearCount() > sens_sc_base);
+
+    // 4.1c 在 Sensitive 态输入两字母后清除 Sensitive 标志再按空格：必须清空在途组词与后端会话，
+    // 空格透传且绝不触发 commit_learn / trace_commit / commit_stats
+    ic->setCapabilityFlags(fcitx::CapabilityFlag::Sensitive);
+    testfrontend->call<fcitx::ITestFrontend::keyEvent>(uuid, fcitx::Key(FcitxKey_w), false);
+    testfrontend->call<fcitx::ITestFrontend::keyEvent>(uuid, fcitx::Key(FcitxKey_o), false);
+    OTOHA_CHECK(!ic->inputPanel().empty());
+    const int sc_before_leave = server.sessionClearCount();
+    ic->setCapabilityFlags(fcitx::CapabilityFlags{});
+    OTOHA_CHECK(ic->inputPanel().empty());
+    OTOHA_CHECK(!testfrontend->call<fcitx::ITestFrontend::sendKeyEvent>(
+        uuid, fcitx::Key(FcitxKey_space), false));
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    OTOHA_CHECK(server.sessionClearCount() > sc_before_leave);
+    OTOHA_CHECK(server.commitLearnCount() == sens_learn_base);
+    OTOHA_CHECK(server.commitStatsCount() == sens_stats_base);
+    OTOHA_CHECK(server.traceCommitCount() == sens_tcommit_base);
+    {
+      auto pevs = server.privacyEvents();
+      OTOHA_CHECK(!pevs.empty());
+      OTOHA_CHECK(!pevs.back().sensitive);
+      OTOHA_CHECK(!pevs.back().excluded);
+      OTOHA_CHECK(!pevs.back().allow_compose);
+    }
+
+    // 4.1d 在 Sensitive 态切换英文输入两字母并按回车，绝不上报 app_mode_event
+    ic->setCapabilityFlags(fcitx::CapabilityFlag::Sensitive);
+    const size_t en_app_mode_base = server.appModeEvents().size();
+    testfrontend->call<fcitx::ITestFrontend::keyEvent>(uuid, fcitx::Key(FcitxKey_Shift_L), false);
+    testfrontend->call<fcitx::ITestFrontend::keyEvent>(
+        uuid, fcitx::Key(FcitxKey_Shift_L, fcitx::KeyState::Shift), true);
+    OTOHA_CHECK(!testfrontend->call<fcitx::ITestFrontend::sendKeyEvent>(
+        uuid, fcitx::Key(FcitxKey_a), false));
+    OTOHA_CHECK(!testfrontend->call<fcitx::ITestFrontend::sendKeyEvent>(
+        uuid, fcitx::Key(FcitxKey_b), false));
+    OTOHA_CHECK(!testfrontend->call<fcitx::ITestFrontend::sendKeyEvent>(
+        uuid, fcitx::Key(FcitxKey_Return), false));
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    OTOHA_CHECK(server.appModeEvents().size() == en_app_mode_base);
+    // 切回中文模式并清除 Sensitive 标志、关闭追踪采集恢复基线
+    testfrontend->call<fcitx::ITestFrontend::keyEvent>(uuid, fcitx::Key(FcitxKey_Shift_L), false);
+    testfrontend->call<fcitx::ITestFrontend::keyEvent>(
+        uuid, fcitx::Key(FcitxKey_Shift_L, fcitx::KeyState::Shift), true);
+    ic->setCapabilityFlags(fcitx::CapabilityFlags{});
+    server.setTraceCaptureActive(false);
+    testfrontend->call<fcitx::ITestFrontend::keyEvent>(uuid, fcitx::Key(FcitxKey_w), false);
+    testfrontend->call<fcitx::ITestFrontend::keyEvent>(uuid, fcitx::Key(FcitxKey_Escape), false);
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
 
     // 5. 无模型待机提示态：拦截空格防误上屏，Enter 直出英文
     server.setStandby(true);
@@ -1175,11 +1372,20 @@ int runMultiImShiftRegressionTest() {
             "[Hotkey/AltTriggerKeys]\n0=Shift_L\n\n"
             "[Behavior]\nActiveByDefault=True\n");
 
-  const std::string multi_addon_dirs = multi_addon.string() +
-                                       ":/usr/lib/fcitx5:/usr/lib64/fcitx5"
-                                       ":/usr/lib/x86_64-linux-gnu/fcitx5"
-                                       ":/usr/lib/aarch64-linux-gnu/fcitx5";
-  const std::string multi_data_dirs = multi_data.string() + ":/usr/share";
+  std::string multi_addon_dirs = multi_addon.string();
+  if (const char* env_addon = ::getenv("FCITX_ADDON_DIRS"); env_addon && *env_addon) {
+    multi_addon_dirs += ":";
+    multi_addon_dirs += env_addon;
+  }
+  multi_addon_dirs += ":/usr/lib/fcitx5:/usr/lib64/fcitx5"
+                      ":/usr/lib/x86_64-linux-gnu/fcitx5"
+                      ":/usr/lib/aarch64-linux-gnu/fcitx5";
+  std::string multi_data_dirs = multi_data.string();
+  if (const char* env_data = ::getenv("XDG_DATA_DIRS"); env_data && *env_data) {
+    multi_data_dirs += ":";
+    multi_data_dirs += env_data;
+  }
+  multi_data_dirs += ":/usr/share";
   ::setenv("FCITX_ADDON_DIRS", multi_addon_dirs.c_str(), 1);
   ::setenv("XDG_DATA_DIRS", multi_data_dirs.c_str(), 1);
   ::setenv("XDG_DATA_HOME", (multi_root / "xdg_data").c_str(), 1);

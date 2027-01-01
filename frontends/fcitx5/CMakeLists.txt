@@ -75,7 +75,9 @@ if(BUILD_TESTING)
     find_package(Fcitx5ModuleTestFrontend QUIET)
     if(Fcitx5ModuleTestFrontend_FOUND)
         add_executable(test_fcitx5_otoha test_fcitx5_otoha.cpp)
-        target_link_libraries(test_fcitx5_otoha PRIVATE Fcitx5::Core Fcitx5::Module::TestFrontend)
+        target_link_libraries(test_fcitx5_otoha PRIVATE Fcitx5::Core Fcitx5::Module::TestFrontend
+            ${CMAKE_DL_LIBS})
+        set_target_properties(test_fcitx5_otoha PROPERTIES ENABLE_EXPORTS ON)
         target_compile_definitions(test_fcitx5_otoha PRIVATE
             OTOHA_TEST_BUILD_DIR="${CMAKE_CURRENT_BINARY_DIR}"
             OTOHA_TEST_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
@@ -83,5 +85,6 @@ if(BUILD_TESTING)
         otoha_link_nlohmann_json(test_fcitx5_otoha PRIVATE "${_otoha_repo_root}" TRUE)
         add_test(NAME test_fcitx5_otoha COMMAND test_fcitx5_otoha)
         add_test(NAME test_fcitx5_otoha_multi COMMAND test_fcitx5_otoha --multi)
+        add_test(NAME test_fcitx5_otoha_privacy_timeout COMMAND test_fcitx5_otoha --privacy-timeout)
     endif()
 endif()
