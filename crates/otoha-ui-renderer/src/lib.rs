@@ -2484,23 +2484,26 @@ mod tests {
             );
         }
 
-        // 焦点胶囊切选（0 -> 2）：轻微欠阻尼带 ~1–2px 细腻回弹余韵，横移中左侧竖条微压缩，随后收敛
+        // 候选宽度随系统字体变化，按实际位移验证胶囊的回弹幅度。
         assert_eq!(r.measure(1200).needs_next_frame, 0);
-        let pill0_x = r.layout.candidates[0].rect.x;
-        let pill2_x = r.layout.candidates[2].rect.x;
-        assert!(pill2_x > pill0_x + 40.0);
+        let pill_start_x = r.motion.pill_x.value(1300);
         r.update_snapshot(sample_snapshot("今天", "", 2), 1300);
+        let (pill_target_x, _, _, _) = r.layout.active_pill_rect().expect("selected candidate pill");
+        let pill_travel = pill_target_x - pill_start_x;
+        assert!(pill_travel > 40.0);
 
         let mut max_overshoot = 0.0_f32;
         let mut min_accent_scale = 1.0_f32;
         for dt in (5..=220).step_by(5) {
             let x = r.motion.pill_x.value(1300 + dt);
-            max_overshoot = max_overshoot.max(x - pill2_x);
+            max_overshoot = max_overshoot.max(x - pill_target_x);
             min_accent_scale = min_accent_scale.min(r.motion.pill_accent_height_scale(1300 + dt));
         }
+        let overshoot_fraction = max_overshoot / pill_travel;
         assert!(
-            max_overshoot > 0.3 && max_overshoot < 4.5,
-            "expected subtle ~1-2px overshoot on pill switch, got {max_overshoot:.3}px"
+            (0.01..0.03).contains(&overshoot_fraction),
+            "expected subtle overshoot on pill switch, got {:.2}% of travel",
+            overshoot_fraction * 100.0
         );
         assert!(
             min_accent_scale < 0.96,
