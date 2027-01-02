@@ -1,224 +1,176 @@
-//! Magpie 风格偏好设置视图（`PreferencesView`）。
+//! Magpie 风格「手感与隐私」偏好设置视图（1:1 对齐 `PreferencesView.vue`）。
 //!
-//! 完整对齐旧版 Studio 偏好设置能力并拆分至 `preferences_view/` 子模块：
-//! - 外观与 `FluentUiSection`（流畅动效候选框 5 项热同步）；
-//! - 托盘与开机自启；
-//! - 常用输入手感（标点顶屏 + 8 标点芯片、双拼预编辑、整句轮换键）；
-//! - `ChunkMatrixSection`（二维词组修订矩阵）；
-//! - 解码、习惯学习、语境消歧与统计；
-//! - 隐私无痕（ZDR）、完整 `AppModeSection` 与高级手感/隐私直通折叠区。
+//! 按旧版 Studio 顺序编排全部 7 个设置分区与配套弹窗：
+//! - 隐私模式与习惯学习（`sections.rs` + 嵌入式 `app_modes.rs` + `clear_modal.rs`）；
+//! - 常用输入手感（`typing.rs`：每页候选数、标点顶屏 + 8 芯片、繁体、双拼预编辑、整句轮换）；
+//! - 词组展开修订矩阵与自动断句加标点预留组（`chunk_matrix.rs`）；
+//! - 高级手感与隐私选项渐进披露折叠区（`advanced.rs` + `advanced_exempt.rs`，零卡片嵌套）；
+//! - 高危开发者选项：OpenPGP 加密输入诊断语料采集（`trace_capture.rs` / `trace_keywords.rs` /
+//!   `trace_modals.rs` / `trace_consent_modal.rs` / `trace_consent_steps.rs`）；
+//! - 流畅动效候选框（`fluent_ui.rs`：5 项热同步，离线独立可调）；
+//! - Otoha Studio 窗口与托盘行为（`clear_modal.rs`：自启联动托盘，离线独立可调）。
 
 mod advanced;
+mod advanced_exempt;
 mod app_modes;
 mod chunk_matrix;
+mod clear_modal;
 mod fluent_ui;
 mod sections;
+mod state;
+mod trace_actions;
+mod trace_capture;
+mod trace_consent_modal;
+mod trace_consent_steps;
+mod trace_keywords;
+mod trace_modals;
 mod typing;
 
-use gpui::{
-    Context, Div, IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled,
-    div, px,
-};
-use otoha_fluent_widgets::{
-    FluentTheme, IconName, SegmentOption, ThemeMode, page_header, segmented_control, settings_card,
-    settings_group, toggle_switch,
-};
+use gpui::{Context, Div, ParentElement, Styled, div, prelude::FluentBuilder, px};
+use otoha_fluent_widgets::{FluentTheme, page_header, panel_surface};
 
-use crate::data::StudioAction;
 use crate::shell::StudioAppShell;
-use sections::render_decoding_group;
+use clear_modal::{render_clear_learning_modal, render_tray_group};
+use sections::render_learning_group;
+use state::{PreferencesViewState, ensure_state, viewport_overlay};
 
-/// 渲染 Magpie 风格完整偏好设置页。
+/// 渲染 Magpie 风格完整「手感与隐私」偏好设置页。
 pub fn render(shell: &StudioAppShell, theme: &FluentTheme, cx: &mut Context<StudioAppShell>) -> Div {
-    let (prefs, online, cfg, observed) = shell.controller().with_state(|s| {
+    ensure_state(shell, theme, cx);
+    let adv_expanded = shell.pref_ui_flags().0;
+
+    let (
+        prefs,
+        online,
+        cfg,
+        learning_status,
+        observed,
+        trace_active_flag,
+        trace_cfg,
+        trace_status,
+    ) = shell.controller().with_state(|s| {
         (
             s.prefs.clone(),
             s.snapshot.runtime_online,
             s.snapshot.config.clone(),
+            s.snapshot.learning_status.clone(),
             s.snapshot.observed_app_modes.clone(),
+            s.snapshot.trace_capture_active,
+            s.snapshot.trace_capture.clone(),
+            s.snapshot.trace_status.clone(),
         )
     });
-    let (adv_expanded, confirm_reset_apps) = shell.pref_ui_flags();
 
-    let shell_for_theme = cx.entity().clone();
-    let theme_options = [
-        SegmentOption::new("dark", "深色 Graphite"),
-        SegmentOption::new("light", "浅色 Alabaster"),
-    ];
-    let selected_theme = match prefs.theme_mode() {
-        ThemeMode::Dark => "dark",
-        ThemeMode::Light => "light",
+    let (
+        clear_learning_open,
+        clear_learning_include_stats,
+        trace_disable_open,
+        trace_clear_open,
+        consent_open,
+    ) = {
+        let st = cx.global::<PreferencesViewState>();
+        (
+            st.clear_learning_open,
+            st.clear_learning_include_stats,
+            st.trace_disable_modal_open,
+            st.trace_clear_modal_open,
+            st.consent_open,
+        )
     };
 
-    let appearance_group = settings_group(
-        "外观",
-        Some("切换 Mica 材质深浅主题与左侧导航栏默认形态".into()),
-        None,
-        vec![
-            settings_card(
-                Some(IconName::Palette),
-                "界面主题",
-                Some("支持中性石墨深色与冷调云白浅色双主题".into()),
-                segmented_control(
-                    "pref-theme",
-                    &theme_options,
-                    selected_theme,
-                    theme,
-                    move |id: SharedString, _w, cx| {
-                        let mode = if id.as_ref() == "light" {
-                            ThemeMode::Light
-                        } else {
-                            ThemeMode::Dark
-                        };
-                        shell_for_theme.update(cx, |s, cx| s.set_theme_mode(mode, cx));
-                    },
-                )
-                .into_any_element(),
-                None,
-                theme,
-            )
-            .into_any_element(),
-            settings_card(
-                Some(IconName::PanelLeft),
-                "默认折叠左侧导航栏",
-                Some("也可随时按 Ctrl+B 切换展开与折叠状态".into()),
-                toggle_switch("pref-sidebar-collapsed", prefs.sidebar_collapsed, false, theme)
-                    .on_click(cx.listener(|this, _ev, _w, cx| {
-                        this.controller().update_prefs(|p| {
-                            p.sidebar_collapsed = !p.sidebar_collapsed;
-                        });
-                        cx.notify();
-                    }))
-                    .into_any_element(),
-                None,
-                theme,
-            )
-            .into_any_element(),
-        ],
-        theme,
-    );
-
-    let tray_group = settings_group(
-        "托盘与开机自启",
-        Some("无窗驻留时释放窗口显存，仅保留极低占用的纯 Rust SNI 托盘服务".into()),
-        None,
-        vec![
-            settings_card(
-                Some(IconName::Tray),
-                "关闭窗口时最小化到系统托盘",
-                Some("关闭主窗后继续在托盘常驻，点击托盘图标可随时重建窗口".into()),
-                toggle_switch("pref-minimize-tray", prefs.minimize_to_tray, false, theme)
-                    .on_click(cx.listener(|this, _ev, _w, cx| {
-                        this.controller().update_prefs(|p| {
-                            p.minimize_to_tray = !p.minimize_to_tray;
-                        });
-                        cx.notify();
-                    }))
-                    .into_any_element(),
-                None,
-                theme,
-            )
-            .into_any_element(),
-            settings_card(
-                Some(IconName::RefreshCw),
-                "开机自动最小化驻留托盘",
-                Some("同步当前用户级 ~/.config/autostart/otoha-studio.desktop 自启入口".into()),
-                toggle_switch("pref-autostart-tray", prefs.autostart_tray, false, theme)
-                    .on_click(cx.listener(|this, _ev, _w, cx| {
-                        this.controller().update_prefs(|p| {
-                            p.autostart_tray = !p.autostart_tray;
-                        });
-                        cx.notify();
-                    }))
-                    .into_any_element(),
-                None,
-                theme,
-            )
-            .into_any_element(),
-        ],
-        theme,
-    );
-
-    let privacy_mode = cfg.privacy_mode;
-    let auto_privacy = cfg.auto_privacy_on_password;
-    let privacy_group = settings_group(
-        "隐私无痕（ZDR）",
-        Some("控制零数据留存策略与敏感场景自动无痕保护".into()),
-        None,
-        vec![
-            settings_card(
-                Some(IconName::Shield),
-                "全局隐私模式（严格无痕 ZDR）",
-                Some("开启后立即停止写入自学习词库、输入统计与历史上下文".into()),
-                toggle_switch("pref-privacy-zdr", privacy_mode, !online, theme)
-                    .on_click(cx.listener(move |this, _ev, _w, cx| {
-                        if online {
-                            this.controller()
-                                .dispatch(StudioAction::SetPrivacyMode(!privacy_mode));
-                            cx.notify();
-                        }
-                    }))
-                    .into_any_element(),
-                None,
-                theme,
-            )
-            .into_any_element(),
-            settings_card(
-                Some(IconName::Lock),
-                "密码与敏感输入框自动无痕（ComposeNoRecord）",
-                Some("检测到敏感输入上下文时自动强制执行单会话零落盘策略".into()),
-                toggle_switch("pref-auto-zdr-pwd", auto_privacy, !online, theme)
-                    .on_click(cx.listener(move |this, _ev, _w, cx| {
-                        if online {
-                            this.controller()
-                                .dispatch(StudioAction::SetAutoPrivacyOnPassword(!auto_privacy));
-                            cx.notify();
-                        }
-                    }))
-                    .into_any_element(),
-                None,
-                theme,
-            )
-            .into_any_element(),
-        ],
-        theme,
-    );
-
-    div()
+    let mut page = div()
         .w_full()
+        .max_w(px(920.0))
         .min_w_0()
         .flex()
         .flex_col()
         .gap(px(22.0))
         .child(page_header(
-            "偏好设置",
-            Some("管理桌面外观、流畅候选框、输入手感、修订矩阵、神经解码与隐私策略".into()),
+            "手感与隐私",
+            Some("全部修改即时保存并生效，无需重启输入法".into()),
             None,
             None,
             theme,
-        ))
-        .child(appearance_group)
+        ));
+
+    if !online {
+        page = page.child(
+            panel_surface(theme)
+                .w_full()
+                .px(px(16.0))
+                .py(px(36.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(12.5))
+                .text_color(theme.text_muted)
+                .child("本地推理服务离线（下方流畅候选框与 Studio 窗口托盘偏好仍可独立调整）"),
+        );
+    } else {
+        page = page
+            .child(render_learning_group(
+                shell,
+                online,
+                &cfg,
+                learning_status.as_ref(),
+                &observed,
+                theme,
+                cx,
+            ))
+            .child(typing::render_typing_group(online, &cfg, theme, cx))
+            .child(chunk_matrix::render_chunk_matrix_group(online, &cfg.extended, theme, cx))
+            .child(advanced::render_advanced_disclosure(
+                shell,
+                online,
+                cfg.privacy_mode,
+                &cfg.extended,
+                adv_expanded,
+                theme,
+                cx,
+            ))
+            .child(trace_capture::render_trace_capture_section(
+                online,
+                cfg.privacy_mode,
+                trace_active_flag,
+                &trace_cfg,
+                trace_status.as_ref(),
+                theme,
+                cx,
+            ));
+    }
+
+    page = page
         .child(fluent_ui::render_fluent_ui_group(&prefs, theme, cx))
-        .child(tray_group)
-        .child(typing::render_typing_group(online, &cfg.extended, theme, cx))
-        .child(chunk_matrix::render_chunk_matrix_group(online, &cfg.extended, theme, cx))
-        .child(render_decoding_group(online, &cfg, theme, cx))
-        .child(privacy_group)
-        .child(app_modes::render_app_modes_group(
-            shell,
-            online,
-            &cfg,
-            &observed,
-            confirm_reset_apps,
-            theme,
-            cx,
-        ))
-        .child(advanced::render_advanced_disclosure(
-            shell,
-            online,
-            &cfg.extended,
-            adv_expanded,
-            theme,
-            cx,
-        ))
+        .child(render_tray_group(&prefs, theme, cx))
+        .when(clear_learning_open, |d| {
+            d.child(viewport_overlay(render_clear_learning_modal(
+                online,
+                clear_learning_include_stats,
+                theme,
+                cx,
+            )))
+        })
+        .when(trace_disable_open, |d| {
+            d.child(viewport_overlay(trace_modals::render_trace_disable_modal(
+                online,
+                trace_status.as_ref(),
+                theme,
+                cx,
+            )))
+        })
+        .when(trace_clear_open, |d| {
+            d.child(viewport_overlay(trace_modals::render_trace_clear_modal(
+                online,
+                trace_status.as_ref(),
+                theme,
+                cx,
+            )))
+        })
+        .when(consent_open, |d| {
+            d.child(viewport_overlay(
+                trace_consent_modal::render_trace_consent_modal(online, theme, cx),
+            ))
+        });
+
+    page
 }
