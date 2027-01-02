@@ -3,7 +3,7 @@ name = "otoha-studio"
 version.workspace = true
 edition = "2024"
 license = "GPL-3.0-or-later"
-description = "Otoha 音羽输入法可选 Linux 图形控制面板（零网络依赖，直连 otoha-runtime Unix Socket）"
+description = "Otoha 音羽输入法可选 Linux 图形控制面板（直连 otoha-runtime 本地 Socket 与控制面 otoha-updater）"
 
 [lib]
 name = "otoha_studio_lib"
@@ -20,6 +20,7 @@ custom-protocol = ["tauri/custom-protocol"]
 anyhow = "1"
 otoha-protocol = { path = "../../../crates/core/otoha-protocol" }
 otoha-host = { path = "../../../crates/control/otoha-host" }
+otoha-updater = { path = "../../../crates/control/otoha-updater" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tauri = { version = "2", features = ["tray-icon", "image-png"] }

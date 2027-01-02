@@ -3349,17 +3349,14 @@ name = "otoha-cli"
 version = "0.5.0"
 dependencies = [
  "anyhow",
- "chrono",
  "clap",
- "flate2",
  "libc",
  "otoha-host",
  "otoha-protocol",
+ "otoha-updater",
  "serde",
  "serde_json",
- "sha2 0.10.9",
- "tar",
- "uuid",
+ "tokio",
 ]
 
 [[package]]
@@ -3459,6 +3456,7 @@ dependencies = [
  "anyhow",
  "otoha-host",
  "otoha-protocol",
+ "otoha-updater",
  "serde",
  "serde_json",
  "tauri",
@@ -3472,8 +3470,10 @@ version = "0.5.0"
 dependencies = [
  "anyhow",
  "chrono",
+ "flate2",
  "futures-util",
  "libc",
+ "otoha-host",
  "otoha-protocol",
  "otoha-storage",
  "pgp",
@@ -3483,6 +3483,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tar",
  "tokio",
  "uuid",
 ]

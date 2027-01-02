@@ -1,9 +1,10 @@
-//! Otoha Studio Tauri 2 主后端入口：零网络依赖的纯薄 GUI 外壳，直连 `otoha-runtime` 本地 Unix Socket。
+//! Otoha Studio Tauri 2 主后端入口：直连离线 `otoha-runtime` Unix Socket 与本地控制面 `otoha-updater`。
 //!
 //! 许可证：GPL-3.0-or-later
 
 pub mod ctl;
 pub mod prefs;
+pub mod updater_bridge;
 
 mod commands;
 mod tray;
@@ -16,6 +17,7 @@ pub fn run() {
     let start_minimized = std::env::args().any(|a| a == "--minimized");
 
     tauri::Builder::default()
+        .manage(updater_bridge::StudioUpdater::open().expect("初始化 Otoha 更新服务失败"))
         .setup(move |app| {
             if start_minimized
                 && let Some(win) = app.get_webview_window("main")

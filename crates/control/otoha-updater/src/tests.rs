@@ -3,7 +3,10 @@
 //! 许可证：GPL-3.0-or-later
 
 use crate::*;
-use crate::{types::SignedCatalogEnvelope, verify::hex_sha256_bytes};
+use crate::{
+    types::{ConsentSubmission, SignedCatalogEnvelope, UpdaterSettingsPatch},
+    verify::hex_sha256_bytes,
+};
 use pgp::{
     composed::{ArmorOptions, DetachedSignature, KeyType, SecretKeyParamsBuilder, SignedSecretKey},
     crypto::hash::HashAlgorithm,

@@ -66,7 +66,10 @@ pub(crate) fn build_tray_menu(app: &AppHandle) -> tauri::Result<(Menu<tauri::Wry
         .unwrap_or(false);
     let status = snap.as_ref().and_then(|s| s.get("status"));
     let models_res = snap.as_ref().and_then(|s| s.get("models"));
-    let updater = snap.as_ref().and_then(|s| s.get("updater"));
+    let updater_snap = app
+        .try_state::<crate::updater_bridge::StudioUpdater>()
+        .map(|u| u.snapshot_json());
+    let updater = updater_snap.as_ref();
 
     let model_ready = status
         .and_then(|s| s["model_ready"].as_bool())
@@ -351,12 +354,23 @@ fn handle_tray_menu_event(app: &AppHandle, id: &str) {
         }
         other if other.starts_with(MODEL_PREFIX) => {
             let mid = other[MODEL_PREFIX.len()..].to_owned();
+            let upd_pair = app
+                .try_state::<crate::updater_bridge::StudioUpdater>()
+                .map(|u| (std::sync::Arc::clone(&u.0), u.host()));
             run_and_sync(app, true, async move {
-                let _ = ctl::rpc(
+                if let Ok(res) = ctl::rpc(
                     json!({"type": "switch_model", "model_id": mid}),
                     Duration::from_secs(15),
                 )
-                .await;
+                .await
+                    && let Some((upd, host)) = upd_pair
+                {
+                    let active_id = res["model_id"].as_str().unwrap_or(&mid);
+                    upd.note_manual_model_switch(active_id);
+                    let cfg = upd.current_updater_config();
+                    let _ = tokio::task::spawn_blocking(move || host.sync_updater_config(&cfg))
+                        .await;
+                }
             });
         }
         _ => {}

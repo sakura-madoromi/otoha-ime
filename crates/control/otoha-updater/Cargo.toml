@@ -3,12 +3,14 @@ name = "otoha-updater"
 version.workspace = true
 edition = "2024"
 license = "GPL-3.0-or-later"
-description = "Otoha 签名更新目录校验、多镜像下载、Linux 原子热升级与 6h 后台轮询服务（全工作区唯一含网络依赖的 crate）"
+description = "Otoha 签名更新目录校验、多镜像下载、便携程序包原子安装与控制面更新服务（全工作区唯一含网络依赖的 crate）"
 
 [dependencies]
 anyhow = "1.0"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+flate2 = "1.0"
 futures-util = "0.3"
+otoha-host = { path = "../otoha-host" }
 otoha-protocol = { path = "../../core/otoha-protocol" }
 otoha-storage = { path = "../../core/otoha-storage" }
 pgp = "0.21"
@@ -17,6 +19,7 @@ semver = "1.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
+tar = "0.4"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
 uuid = { version = "1", features = ["v4"] }
 

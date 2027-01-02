@@ -1,4 +1,4 @@
-//! Otoha Studio 异步 IPC 与宿主机服务托管桥接层（零网络，底层复用 `otoha-svc`）。
+//! Otoha Studio 异步 IPC 与宿主机服务托管桥接层（底层复用 `otoha-host`）。
 //!
 //! 与 `otohactl` 共享同一套 `systemd --user`（Linux）/ `launchd`（macOS）托管、自定义
 //! `OTOHA_WORKER_SOCKET` 隔离、可执行位探测与结构化错误码解析，杜绝 CLI 与图形面板行为漂移。
@@ -34,20 +34,7 @@ pub async fn rpc(req: Value, timeout: Duration) -> Result<Value> {
         .map_err(|e| anyhow!("IPC 任务执行异常：{e}"))?
 }
 
-/// 异步向默认端点发送支持流式进度回推的 JSON RPC（每条 `progress` 事件实时回调 `on_progress`）。
-pub async fn rpc_stream<F>(req: Value, timeout: Duration, on_progress: F) -> Result<Value>
-where
-    F: FnMut(Value) + Send + 'static,
-{
-    let ep = endpoint();
-    tokio::task::spawn_blocking(move || {
-        ipc::call_rpc_stream_raw(&ep, &req, timeout, on_progress).map_err(anyhow::Error::new)
-    })
-    .await
-    .map_err(|e| anyhow!("IPC 流式任务执行异常：{e}"))?
-}
-
-/// 构造离线状态下的本地服务状态快照（复用 `otoha-svc` 统一探测）。
+/// 构造离线状态下的本地服务状态快照（复用 `otoha-host` 统一探测）。
 pub fn offline_service_status() -> ServiceStatus {
     service::query_service_status_with_online(false)
 }

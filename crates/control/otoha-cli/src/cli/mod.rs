@@ -1,56 +1,76 @@
-//! `otohactl` 命令行参数定义、输出模式与顶层分发（薄型控制壳，直连本地守护进程 Unix Socket）。
+//! `otohactl` 命令行入口、输出模式与机器可读信封渲染。
+//!
+//! 职责：定义顶级 `Cli` 参数结构体、`OutputMode` 与结果/进度/错误输出格式化函数，并将命令委派至 `dispatch`。
+//! 边界：不直接处理具体子命令业务，仅负责参数解析与 stdout/stderr 输出契约。
 //!
 //! 许可证：GPL-3.0-or-later
 
+mod args;
+mod args_extra;
+mod data;
 mod dispatch;
+mod engine;
+mod packs;
+mod service;
+mod trace;
+mod update;
+
+pub use self::args::*;
 
 use crate::{
     error::{CtlError, CtlResult},
     ipc,
 };
-use clap::{Parser, Subcommand};
+use clap::Parser;
 use otoha_protocol::types::UpdateProgressEvent;
 use serde_json::{Value, json};
 use std::io::{self, Write};
 
+/// 命令行输出格式模式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputMode {
+    /// 人类可读摘要或缩进 JSON。
     Human,
+    /// 单行紧凑结构化 JSON。
     Json,
+    /// NDJSON 流式进度事件与最终结果信封。
     JsonStream,
 }
 
 impl OutputMode {
+    /// 返回当前是否处于机器可解析输出模式（`--json` 或 `--json-stream`）。
     pub fn is_machine(self) -> bool {
         matches!(self, Self::Json | Self::JsonStream)
     }
 }
 
-/// Otoha 音羽输入法统一命令行控制工具（薄型 Unix Socket 壳，零网络依赖）。
+/// Otoha 音羽输入法统一命令行控制工具（直连离线 `otoha-runtime` 守护进程 + 控制面 `otoha-updater`）。
 #[derive(Debug, Parser)]
 #[command(
     name = "otohactl",
     version = env!("OTOHA_BUILD_VERSION"),
-    about = "Otoha 音羽输入法命令行控制工具（直连 otoha-runtime 守护进程 + Linux systemd --user 托管）"
+    about = "Otoha 音羽输入法命令行控制工具（直连离线 otoha-runtime 守护进程 + 控制面更新与安装器）"
 )]
 pub struct Cli {
-    /// 输出单行结构化 JSON
+    /// 输出单行结构化 JSON。
     #[arg(long, global = true)]
     pub json: bool,
 
-    /// 输出 NDJSON 流式进度事件与最终结果
+    /// 输出 NDJSON 流式进度事件与最终结果。
     #[arg(long, global = true)]
     pub json_stream: bool,
 
-    /// 覆盖默认本地 Unix Socket 路径
+    /// 覆盖默认本地 Unix Socket 路径。
     #[arg(long, visible_alias = "socket", global = true)]
     pub endpoint: Option<String>,
 
+    /// 待执行的控制面子命令。
     #[command(subcommand)]
     pub command: Commands,
 }
 
 impl Cli {
+    /// 根据全局标志计算当前输出模式。
     pub fn output_mode(&self) -> OutputMode {
         if self.json_stream {
             OutputMode::JsonStream
@@ -61,6 +81,7 @@ impl Cli {
         }
     }
 
+    /// 解析生效的本地守护进程 Unix Socket 端点路径。
     pub fn resolved_endpoint(&self) -> String {
         self.endpoint
             .as_deref()
@@ -69,426 +90,6 @@ impl Cli {
             .map(str::to_owned)
             .unwrap_or_else(ipc::default_endpoint)
     }
-}
-
-#[derive(Debug, Subcommand)]
-pub enum Commands {
-    /// 单次聚合获取引擎、配置、模型、SAE 补丁、词库/规则包、方案、服务与更新状态快照
-    Snapshot {
-        #[arg(long)]
-        tray: bool,
-    },
-    /// 查看本地 otoha-runtime 运行状态
-    Status,
-    /// 一站式体检（推理引擎、OMP v2.0 模型、内嵌词库、Fcitx5 插件与服务状态）
-    Doctor,
-    /// 管理 Linux otoha-runtime 后台服务与 systemd --user 托管
-    Service {
-        #[command(subcommand)]
-        action: ServiceCmd,
-    },
-    /// 管理本地与在线 OMP v2.0 模型及每模型稀疏 JumpReLU SAE 特征补丁
-    Model {
-        #[command(subcommand)]
-        action: ModelCmd,
-    },
-    /// 管理本地与官方在线 .olp 扩展词库包
-    Lexicon {
-        #[command(subcommand)]
-        action: LexiconCmd,
-    },
-    /// 管理本地与官方在线 .orp 可编程规则包
-    Rule {
-        #[command(subcommand)]
-        action: RuleCmd,
-    },
-    /// 读写主配置 config.json
-    Config {
-        #[command(subcommand)]
-        action: ConfigCmd,
-    },
-    /// 查看或切换全拼/双拼输入方案及自定义双拼键位
-    Scheme {
-        #[command(subcommand)]
-        action: SchemeCmd,
-    },
-    /// 管理用户自定义短语表
-    Phrases {
-        #[command(subcommand)]
-        action: PhrasesCmd,
-    },
-    /// 查询、导出或清空本地零明文打字统计
-    Stats {
-        #[command(subcommand)]
-        action: StatsCmd,
-    },
-    /// 查看或切换严格无痕隐私模式（ZDR）
-    Privacy {
-        #[command(subcommand)]
-        action: PrivacyCmd,
-    },
-    /// 管理本地用户输入习惯学习记录
-    Learning {
-        #[command(subcommand)]
-        action: LearningCmd,
-    },
-    /// 管理本地 OpenPGP 加密输入诊断语料采集
-    Trace {
-        #[command(subcommand)]
-        action: TraceCmd,
-    },
-    /// 管理守护进程内建 6h 更新服务、在线目录、公告与可选匿名遥测
-    Update {
-        #[command(subcommand)]
-        action: UpdateCmd,
-    },
-    /// 统一部署或原子升级 Linux 便携程序包（供 install.sh、otohactl 与 Otoha Studio 共用）
-    #[command(visible_alias = "install-bundle")]
-    ApplyBundle {
-        /// 待部署的 `.tar.gz` 便携压缩包路径
-        #[arg(long)]
-        archive: Option<std::path::PathBuf>,
-        /// 已安全解压的暂存目录（用于新版自举委托）
-        #[arg(long, hide = true)]
-        staged_dir: Option<std::path::PathBuf>,
-        /// 目标版本号（如 0.5.0-rc.2）
-        #[arg(long)]
-        version: String,
-        /// 可选：强制校验归档 SHA-256（64 位十六进制）
-        #[arg(long)]
-        sha256: Option<String>,
-        /// 可选：强制校验归档字节大小
-        #[arg(long)]
-        size_bytes: Option<u64>,
-        /// 插件安装模式：auto（默认沿用已有清单或优先 system）| system | user
-        #[arg(long, default_value = "auto")]
-        mode: String,
-        /// GUI 桌面会话模式（系统插件提权优先调用 pkexec 唤起桌面认证框）
-        #[arg(long)]
-        gui: bool,
-        /// 首次安装或覆盖重装引导模式（无旧清单时允许全新落盘，提权拒绝自动回退 user_only）
-        #[arg(long)]
-        bootstrap: bool,
-        /// 升级完成后自动拉起新版 Otoha Studio
-        #[arg(long)]
-        relaunch_studio: bool,
-        /// 跳过后台守护进程重启与健康检查（供 install.sh 在模型就绪后统一启动）
-        #[arg(long)]
-        skip_service_restart: bool,
-        /// 覆盖命令软链暴露目录（默认 ~/.local/bin）
-        #[arg(long)]
-        bin_dir: Option<std::path::PathBuf>,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-pub enum ServiceCmd {
-    /// 确保 otoha-runtime 在线（离线时按 systemd --user / 直接模式拉起并重试）
-    Ensure {
-        #[arg(long)]
-        quiet: bool,
-    },
-    /// 启动 otoha-runtime
-    Start,
-    /// 平滑停止 otoha-runtime
-    Stop,
-    /// 平滑重启 otoha-runtime
-    Restart,
-    /// 查看服务与内建后台轮询状态
-    Status,
-    /// 安装并启用 systemd --user 单元
-    Install,
-    /// 停用并清理用户级 systemd 单元
-    Uninstall,
-    /// 安全重载或重启 Linux Fcitx5 前端
-    ReloadFrontend {
-        #[arg(long)]
-        restart: bool,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-pub enum ModelCmd {
-    /// 列出本地已安装模型
-    List,
-    /// 列出已验签在线目录中的官方模型
-    Remote,
-    /// 导入本地 .omp 模型包或目录
-    Import {
-        path: String,
-        #[arg(long)]
-        switch: bool,
-    },
-    /// 从签名目录下载指定模型（省略 MODEL_ID 取官方首选）并导入
-    Install {
-        model_id: Option<String>,
-        #[arg(long)]
-        no_switch: bool,
-    },
-    /// 热切换活跃模型
-    Switch { model_id: String },
-    /// 回滚至上次自动更新前的上一版本模型
-    Rollback,
-    /// 解除手动模型钉选，恢复跟随官方首选
-    Unpin,
-    /// 管理每 OMP v2.0 模型专属稀疏 JumpReLU SAE 特征补丁
-    Patch {
-        #[command(subcommand)]
-        action: ModelPatchCmd,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-pub enum ModelPatchCmd {
-    /// 列出已安装的 SAE 特征补丁（含模型内嵌与受管外部补丁）
-    List {
-        /// 仅列出指定 OMP 模型的补丁；省略则返回全部已安装模型
-        #[arg(long)]
-        model: Option<String>,
-    },
-    /// 校验并导入 .sae_patch.safetensors 到对应 OMP 模型的受管目录
-    Import {
-        /// 源 .sae_patch.safetensors 文件路径
-        path: String,
-        /// 目标 OMP 模型 ID（省略时自动按 checkpoint_sha256 匹配本地模型）
-        #[arg(long)]
-        model: Option<String>,
-        /// 仅导入暂不激活（默认导入后立即激活）
-        #[arg(long)]
-        no_activate: bool,
-    },
-    /// 为指定模型热激活某条 SAE 补丁（可传入 `__embedded__` 或外部 patch_id）
-    Use {
-        patch_id: String,
-        /// 目标 OMP 模型 ID（省略时使用当前活跃模型）
-        #[arg(long)]
-        model: Option<String>,
-    },
-    /// 停用指定模型的 SAE 特征补丁（恢复纯原版零扰动推理）
-    Disable {
-        /// 目标 OMP 模型 ID（省略时使用当前活跃模型）
-        #[arg(long)]
-        model: Option<String>,
-    },
-    /// 删除指定模型的一条外部 SAE 补丁（内嵌补丁不可删除）
-    Remove {
-        patch_id: String,
-        /// 目标 OMP 模型 ID（省略时使用当前活跃模型）
-        #[arg(long)]
-        model: Option<String>,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-pub enum LexiconCmd {
-    List,
-    Remote,
-    Import {
-        path: String,
-        #[arg(long)]
-        no_enable: bool,
-    },
-    Install {
-        lexicon_id: String,
-        #[arg(long)]
-        no_enable: bool,
-    },
-    Remove { lexicon_id: String },
-}
-
-#[derive(Debug, Subcommand)]
-pub enum RuleCmd {
-    List,
-    Remote,
-    Import {
-        path: String,
-        #[arg(long)]
-        no_enable: bool,
-    },
-    Install {
-        rule_id: String,
-        #[arg(long)]
-        no_enable: bool,
-    },
-    Remove { rule_id: String },
-}
-
-#[derive(Debug, Subcommand)]
-pub enum ConfigCmd {
-    Get { key: Option<String> },
-    Set { key: String, value: String },
-    Patch {
-        #[arg(long)]
-        stdin: bool,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-pub enum SchemeCmd {
-    List,
-    Use { scheme_id: String },
-    Keymap {
-        #[command(subcommand)]
-        action: KeymapCmd,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-pub enum KeymapCmd {
-    Get,
-    Set {
-        #[arg(long)]
-        stdin: bool,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-pub enum PhrasesCmd {
-    List,
-    Save {
-        #[arg(long)]
-        stdin: bool,
-    },
-    Import {
-        #[arg(long)]
-        stdin: bool,
-        #[arg(long)]
-        merge: bool,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-pub enum StatsCmd {
-    Show {
-        #[arg(long, default_value = "today")]
-        range: String,
-    },
-    Export {
-        #[arg(long, default_value = "today")]
-        range: String,
-        #[arg(long, default_value = "json")]
-        format: String,
-    },
-    Reset,
-}
-
-#[derive(Debug, Subcommand)]
-pub enum PrivacyCmd {
-    Status,
-    On,
-    Off,
-}
-
-#[derive(Debug, Subcommand)]
-pub enum LearningCmd {
-    Status,
-    Enable,
-    Disable,
-    List {
-        #[arg(long)]
-        query: Option<String>,
-        #[arg(long, default_value_t = 100)]
-        limit: usize,
-        #[arg(long, default_value_t = 0)]
-        offset: usize,
-    },
-    Forget {
-        pinyin_key: String,
-        word: String,
-    },
-    Clear {
-        #[arg(long)]
-        include_stats: bool,
-        #[arg(long, short = 'y')]
-        yes: bool,
-    },
-    AppModes {
-        #[command(subcommand)]
-        action: AppModeCmd,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-pub enum AppModeCmd {
-    List,
-    Set { app: String, mode: String },
-    Reset { app: Option<String> },
-}
-
-#[derive(Debug, Subcommand)]
-pub enum TraceCmd {
-    Status,
-    ValidateKey {
-        #[arg(long)]
-        file: Option<String>,
-        #[arg(long)]
-        stdin: bool,
-    },
-    Enable {
-        #[arg(long)]
-        pubkey_file: String,
-    },
-    Disable {
-        #[arg(long)]
-        discard_buffer: bool,
-    },
-    Flush,
-    Clear {
-        #[arg(long)]
-        yes: bool,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-pub enum UpdateCmd {
-    Status,
-    Consent {
-        #[arg(long)]
-        stdin: bool,
-        #[arg(long)]
-        allow_check: bool,
-        #[arg(long)]
-        allow_telemetry: bool,
-        #[arg(long)]
-        auto_model: Option<bool>,
-        #[arg(long)]
-        if_undecided: bool,
-    },
-    Deny {
-        #[arg(long)]
-        if_undecided: bool,
-    },
-    Settings {
-        #[arg(long)]
-        stdin: bool,
-    },
-    Check,
-    Run {
-        #[arg(long)]
-        force: bool,
-    },
-    Progress,
-    Announcements,
-    DismissAnnouncement { id: String },
-    DownloadApp { version: String },
-    Apply {
-        version: Option<String>,
-        #[arg(long)]
-        relaunch_studio: bool,
-    },
-    Telemetry {
-        #[command(subcommand)]
-        action: TelemetryCmd,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-pub enum TelemetryCmd {
-    Status,
-    Enable,
-    Disable,
-    ResetId,
-    Preview,
 }
 
 pub(crate) fn emit_progress(mode: OutputMode, ev: &UpdateProgressEvent) {
@@ -529,6 +130,7 @@ pub(crate) fn emit_result(mode: OutputMode, value: &Value, human_summary: Option
     let _ = out.flush();
 }
 
+/// 按当前输出模式打印结构化 [`CtlError`]（机器模式输出 JSON 到 stdout，人类模式输出到 stderr）。
 pub fn emit_error(mode: OutputMode, err: &CtlError) {
     match mode {
         OutputMode::Json => {
@@ -552,6 +154,7 @@ pub fn emit_error(mode: OutputMode, err: &CtlError) {
     }
 }
 
+/// 执行解析后的 `otohactl` 命令行指令并返回结构化结果。
 pub fn run_cli(cli: Cli) -> CtlResult<()> {
     dispatch::dispatch(cli)
 }

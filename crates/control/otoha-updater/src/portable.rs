@@ -1,9 +1,7 @@
 //! Linux 自托管便携安装目录探测与自更新安全阀。
 //!
-//! 实际的便携包安全解压、单次提权原子安装系统 Fcitx5 插件（`libotoha.so` + `libotohaui.so`）、
-//! 原子软链切换、服务重启与 5 秒健康回滚已统一收口至无网络前台执行器
-//! `crates/otoha-ctl/src/installer/mod.rs`（`otohactl apply-bundle`），
-//! 从而在不放松 `otoha-worker.service` `NoNewPrivileges=true` 沙箱的前提下由桌面会话或 TTY 正确提权。
+//! 职责：校验当前运行进程是否落在受 `install.sh` 托管的 `OTOHA_HOME` 目录且存在 `install-manifest.json`。
+//! 边界：仅执行只读路径与规范化校验，实际解压与提权安装位于 [`crate::install`]。
 //!
 //! 许可证：GPL-3.0-or-later
 
@@ -20,9 +18,8 @@ pub fn otoha_home_dir() -> Option<PathBuf> {
 
 /// 校验给定 `home` 与当前进程可执行路径是否属于受 `install.sh` 托管的便携安装。
 ///
-/// 双重安全阀：
-/// 1. 存在 `OTOHA_HOME/install-manifest.json`（保留社区包/只读 `/nix/store` 零补丁禁自更新语义）；
-/// 2. 当前进程可执行文件的规范路径必须落在 `OTOHA_HOME` 目录内（防止源码 `target/release` 或系统包误触发自更新覆盖 `~/.otoha`）。
+/// 双重安全阀：存在 `install-manifest.json` 且可执行文件规范路径落在 `home` 目录内，
+/// 防止源码 `target/release` 或发行版系统包误触发自更新覆盖 `~/.otoha`。
 #[cfg(target_os = "linux")]
 pub(crate) fn is_self_managed_linux_install_for(home: &Path, current_exe: &Path) -> bool {
     if !home.join("install-manifest.json").is_file() {
@@ -70,10 +67,8 @@ mod tests {
         fs::write(&home_exe, b"bin").unwrap();
         fs::write(&ext_exe, b"bin").unwrap();
 
-        // 1. 缺少 install-manifest.json 时即使可执行文件在 OTOHA_HOME 内也不允许自更新
         assert!(!is_self_managed_linux_install_for(&home, &home_exe));
 
-        // 2. 存在 install-manifest.json 且进程位于 OTOHA_HOME 内（含 current 软链）允许自更新
         fs::write(home.join("install-manifest.json"), "{}\n").unwrap();
         assert!(is_self_managed_linux_install_for(&home, &home_exe));
         let cur_link = home.join("current");
@@ -83,7 +78,6 @@ mod tests {
             &cur_link.join("bin/otoha-runtime")
         ));
 
-        // 3. 进程位于 OTOHA_HOME 之外（如源码构建或系统包）时，即使宿主曾装过 ~/.otoha 也拒绝自更新
         assert!(!is_self_managed_linux_install_for(&home, &ext_exe));
 
         let _ = fs::remove_dir_all(&base);

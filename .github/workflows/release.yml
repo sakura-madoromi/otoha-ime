@@ -60,10 +60,10 @@ jobs:
         run: |
           set -euo pipefail
           (cd apps/studio && pnpm install --frozen-lockfile && pnpm typecheck && pnpm build)
-          # 1. 清空更新环境变量，构建零网络依赖的 otoha-cli / otoha-studio / otoha-session
+          # 1. 清空更新环境变量，构建零网络依赖的离线推理守护进程 otoha-runtime 与纯 std 会话库 otoha-session
           env -u OTOHA_UPDATE_BASE_URL -u OTOHA_UPDATE_PGP_KEYS_JSON -u OTOHA_GITHUB_VARS_JSON \
-            cargo build --release --locked -p otoha-cli -p otoha-studio -p otoha-session
-          # 2. 仅向装配了 otoha-updater 的单守护进程 otoha-runtime 注入更新基址与受信任 OpenPGP 公钥环
+            cargo build --release --locked -p otoha-daemon -p otoha-session
+          # 2. 仅向控制面装配了 otoha-updater 的 otohactl 与 otoha-studio 注入更新基址与受信任 OpenPGP 公钥环
           UPDATE_URL="${OTOHA_UPDATE_BASE_URL:-https://api.otoha.madoromi.dev}"
           PGP_JSON="$(python3 - <<'PY'
           import json, os, re
@@ -93,7 +93,7 @@ jobs:
           )"
           OTOHA_UPDATE_BASE_URL="$UPDATE_URL" \
           OTOHA_UPDATE_PGP_KEYS_JSON="$PGP_JSON" \
-            cargo build --release --locked -p otoha-daemon --bin otoha-runtime
+            cargo build --release --locked -p otoha-cli -p otoha-studio
           ./target/release/otoha-runtime --version
           ./target/release/otohactl --version
       - name: Build native fcitx5-otoha plugin

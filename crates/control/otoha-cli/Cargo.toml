@@ -3,7 +3,7 @@ name = "otoha-cli"
 version.workspace = true
 edition = "2024"
 license = "GPL-3.0-or-later"
-description = "Otoha 音羽输入法薄型命令行控制壳（直连本地 Unix Socket 守护进程 + Linux systemd --user 托管，零网络依赖）"
+description = "Otoha 音羽输入法薄型命令行控制壳（复用 otoha-host 与 otoha-updater，直连离线守护进程）"
 
 [lib]
 name = "otoha_cli"
@@ -15,16 +15,13 @@ path = "src/bin/otohactl.rs"
 
 [dependencies]
 anyhow = "1"
-chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 clap = { version = "4", features = ["derive"] }
-flate2 = "1.0"
-otoha-protocol = { path = "../../core/otoha-protocol" }
 otoha-host = { path = "../otoha-host" }
+otoha-protocol = { path = "../../core/otoha-protocol" }
+otoha-updater = { path = "../otoha-updater" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sha2 = "0.10"
-tar = "0.4"
-uuid = { version = "1", features = ["v4"] }
+tokio = { version = "1", features = ["rt"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

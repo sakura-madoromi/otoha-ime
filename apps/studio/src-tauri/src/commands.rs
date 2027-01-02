@@ -1,20 +1,30 @@
-//! Otoha Studio Tauri 命令直连层：经本地 Unix Socket 直接与 `otoha-runtime` 守护进程通信（零子进程、零网络依赖）。
+//! Otoha Studio Tauri 命令直连层：经本地 Unix Socket 直连离线 `otoha-runtime` 守护进程，
+//! 并通过进程内控制面 [`StudioUpdater`] 承接在线更新与扩展包下载。
 //!
 //! 许可证：GPL-3.0-or-later
 
-use crate::{ctl, prefs, tray::sync_tray};
+use crate::{
+    ctl, prefs,
+    tray::sync_tray,
+    updater_bridge::{StudioUpdater, emit_progress, emit_progress_done, emit_progress_error},
+};
+use otoha_protocol::types::UpdateProgressEvent;
+use otoha_updater::{
+    poller::run_check_and_auto_apply,
+    types::{ConsentSubmission, UpdaterSettingsPatch},
+};
 use serde_json::{Value, json};
 use std::{
     fs::{self, OpenOptions},
     io::{ErrorKind, Write},
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 const RPC_SHORT: Duration = Duration::from_secs(5);
 const RPC_MEDIUM: Duration = Duration::from_secs(30);
-const RPC_STREAM: Duration = Duration::from_secs(20 * 60);
 
 async fn sync_tray_async(app: &AppHandle) {
     let app_h = app.clone();
@@ -25,36 +35,22 @@ async fn rpc_ok(req: Value, timeout: Duration) -> Result<Value, String> {
     ctl::rpc(req, timeout).await.map_err(|e| e.to_string())
 }
 
-fn unwrap_snapshot(val: Value) -> Result<Value, String> {
-    val.get("snapshot")
-        .cloned()
-        .ok_or_else(|| "守护进程未返回更新状态快照".to_owned())
-}
-
-fn emit_progress_done(app: &AppHandle, kind: &str, target_id: &str) {
-    let _ = app.emit(
-        "otoha-update-progress",
-        json!({
-            "kind": kind,
-            "target_id": target_id,
-            "stage": "done",
-            "mirror_name": "",
-            "downloaded_bytes": 0,
-            "total_bytes": 0,
-            "percent": 100.0,
-            "message": "",
-        }),
-    );
-}
-
 /// 单次聚合获取引擎状态、配置、模型、SAE 补丁、词库/规则包、方案、服务托管态、更新目录与遥测预览。
 #[tauri::command]
-pub async fn get_studio_snapshot() -> Result<Value, String> {
+pub async fn get_studio_snapshot(updater: State<'_, StudioUpdater>) -> Result<Value, String> {
     let studio_version = env!("OTOHA_BUILD_VERSION");
+    let updater_json = updater.snapshot_json();
     match ctl::rpc(json!({"type": "get_studio_snapshot", "tray": false}), RPC_SHORT).await {
         Ok(mut val) => {
+            let active_model = val["status"]["model_id"]
+                .as_str()
+                .unwrap_or("")
+                .to_owned();
+            let telemetry_preview = updater.telemetry_preview_json(&active_model);
             if let Some(obj) = val.as_object_mut() {
                 obj.insert("studio_version".to_owned(), json!(studio_version));
+                obj.insert("updater".to_owned(), updater_json);
+                obj.insert("telemetry_preview".to_owned(), telemetry_preview);
             }
             Ok(val)
         }
@@ -70,8 +66,8 @@ pub async fn get_studio_snapshot() -> Result<Value, String> {
             "rule_packs": Value::Null,
             "schemes": Value::Null,
             "service": ctl::offline_service_status(),
-            "updater": Value::Null,
-            "telemetry_preview": Value::Null,
+            "updater": updater_json,
+            "telemetry_preview": updater.telemetry_preview_json(""),
             "learning": Value::Null,
         })),
     }
@@ -100,12 +96,19 @@ pub async fn list_models() -> Result<Value, String> {
 }
 
 #[tauri::command]
-pub async fn switch_model(app: AppHandle, model_id: String) -> Result<Value, String> {
+pub async fn switch_model(
+    app: AppHandle,
+    updater: State<'_, StudioUpdater>,
+    model_id: String,
+) -> Result<Value, String> {
     let res = rpc_ok(
         json!({"type": "switch_model", "model_id": model_id}),
         RPC_MEDIUM,
     )
     .await?;
+    let active_id = res["model_id"].as_str().unwrap_or(&model_id);
+    updater.0.note_manual_model_switch(active_id);
+    updater.sync_cfg_to_daemon().await;
     let _ = app.emit("otoha-updater-changed", ());
     sync_tray_async(&app).await;
     Ok(res)
@@ -215,64 +218,72 @@ pub async fn import_lexicon_pack(
     Ok(res)
 }
 
-async fn run_stream_rpc(
-    app: &AppHandle,
-    req: Value,
-    done_progress: Option<(&str, &str)>,
-    emit_state_changed: bool,
-    sync_tray: bool,
-    unwrap_snap: bool,
-) -> Result<Value, String> {
-    let app_prog = app.clone();
-    let res = ctl::rpc_stream(req, RPC_STREAM, move |ev| {
-        let _ = app_prog.emit("otoha-update-progress", ev);
-    })
-    .await;
-    if let Some((kind, target_id)) = done_progress {
-        emit_progress_done(app, kind, target_id);
-    }
-    match res {
-        Ok(val) => {
-            if emit_state_changed {
-                let _ = app.emit("otoha-state-changed", ());
-            }
-            let _ = app.emit("otoha-updater-changed", ());
-            if sync_tray {
-                sync_tray_async(app).await;
-            }
-            if unwrap_snap {
-                unwrap_snapshot(val)
-            } else {
-                Ok(val)
-            }
-        }
-        Err(e) => {
-            let _ = app.emit("otoha-updater-changed", ());
-            Err(e.to_string())
-        }
-    }
-}
-
 #[tauri::command]
 pub async fn download_lexicon_pack(
     app: AppHandle,
+    updater: State<'_, StudioUpdater>,
     lexicon_id: String,
     auto_enable: bool,
 ) -> Result<Value, String> {
-    run_stream_rpc(
+    let (_, runtime_ver) = updater.runtime_identity().await;
+    let app_prog = app.clone();
+    let dl = updater
+        .0
+        .download_lexicon_to_cache(&lexicon_id, &runtime_ver, move |ev| {
+            emit_progress(&app_prog, &ev);
+        })
+        .await;
+    let (entry, olp_path, _guard) = match dl {
+        Ok(res) => res,
+        Err(e) => {
+            emit_progress_done(&app, "lexicon", &lexicon_id);
+            let _ = app.emit("otoha-updater-changed", ());
+            return Err(e.to_string());
+        }
+    };
+    emit_progress(
         &app,
-        json!({
-            "type": "updater_download_lexicon",
-            "lexicon_id": lexicon_id,
-            "auto_enable": auto_enable,
-            "stream": true,
-        }),
-        Some(("lexicon", &lexicon_id)),
-        true,
-        false,
-        false,
-    )
+        &UpdateProgressEvent {
+            kind: "lexicon".to_owned(),
+            target_id: entry.lexicon_id.clone(),
+            stage: "importing".to_owned(),
+            mirror_name: String::new(),
+            downloaded_bytes: entry.size_bytes,
+            total_bytes: entry.size_bytes,
+            percent: 100.0,
+            message: format!("正在校验并安装扩展词库 {}...", entry.display_name),
+        },
+    );
+    let host = updater.host();
+    let imported = tokio::task::spawn_blocking(move || {
+        let res = host.import_lexicon_file(&olp_path, auto_enable);
+        let _ = fs::remove_file(&olp_path);
+        res
+    })
     .await
+    .map_err(|e| format!("导入扩展词库任务异常：{e}"))
+    .and_then(|r| r.map_err(|e| e.to_string()));
+    emit_progress_done(&app, "lexicon", &lexicon_id);
+    match imported {
+        Ok(val) => {
+            updater.0.clear_last_error();
+            let _ = app.emit("otoha-state-changed", ());
+            let _ = app.emit("otoha-updater-changed", ());
+            Ok(json!({
+                "type": "updater_download_lexicon",
+                "ok": true,
+                "lexicon_id": val["lexicon_id"],
+                "version": val["version"],
+                "enabled": val["enabled"],
+                "packs": val["packs"],
+                "snapshot": updater.0.snapshot(),
+            }))
+        }
+        Err(err) => {
+            let _ = app.emit("otoha-updater-changed", ());
+            Err(err)
+        }
+    }
 }
 
 #[tauri::command]
@@ -313,23 +324,69 @@ pub async fn import_rule_pack(
 #[tauri::command]
 pub async fn download_rule_pack(
     app: AppHandle,
+    updater: State<'_, StudioUpdater>,
     rule_id: String,
     auto_enable: bool,
 ) -> Result<Value, String> {
-    run_stream_rpc(
+    let (_, runtime_ver) = updater.runtime_identity().await;
+    let app_prog = app.clone();
+    let dl = updater
+        .0
+        .download_rule_to_cache(&rule_id, &runtime_ver, move |ev| {
+            emit_progress(&app_prog, &ev);
+        })
+        .await;
+    let (entry, orp_path, _guard) = match dl {
+        Ok(res) => res,
+        Err(e) => {
+            emit_progress_done(&app, "rule", &rule_id);
+            let _ = app.emit("otoha-updater-changed", ());
+            return Err(e.to_string());
+        }
+    };
+    emit_progress(
         &app,
-        json!({
-            "type": "updater_download_rule",
-            "rule_id": rule_id,
-            "auto_enable": auto_enable,
-            "stream": true,
-        }),
-        Some(("rule", &rule_id)),
-        true,
-        false,
-        false,
-    )
+        &UpdateProgressEvent {
+            kind: "rule".to_owned(),
+            target_id: entry.rule_id.clone(),
+            stage: "importing".to_owned(),
+            mirror_name: String::new(),
+            downloaded_bytes: entry.size_bytes,
+            total_bytes: entry.size_bytes,
+            percent: 100.0,
+            message: format!("正在校验并安装规则包 {}...", entry.display_name),
+        },
+    );
+    let host = updater.host();
+    let imported = tokio::task::spawn_blocking(move || {
+        let res = host.import_rule_file(&orp_path, auto_enable);
+        let _ = fs::remove_file(&orp_path);
+        res
+    })
     .await
+    .map_err(|e| format!("导入规则包任务异常：{e}"))
+    .and_then(|r| r.map_err(|e| e.to_string()));
+    emit_progress_done(&app, "rule", &rule_id);
+    match imported {
+        Ok(val) => {
+            updater.0.clear_last_error();
+            let _ = app.emit("otoha-state-changed", ());
+            let _ = app.emit("otoha-updater-changed", ());
+            Ok(json!({
+                "type": "updater_download_rule",
+                "ok": true,
+                "rule_id": val["rule_id"],
+                "version": val["version"],
+                "enabled": val["enabled"],
+                "packs": val["packs"],
+                "snapshot": updater.0.snapshot(),
+            }))
+        }
+        Err(err) => {
+            let _ = app.emit("otoha-updater-changed", ());
+            Err(err)
+        }
+    }
 }
 
 #[tauri::command]
@@ -529,198 +586,240 @@ pub async fn refresh_tray(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub async fn get_updater_state() -> Result<Value, String> {
-    let res = rpc_ok(json!({"type": "updater_status"}), RPC_SHORT).await?;
-    unwrap_snapshot(res)
+pub async fn get_updater_state(updater: State<'_, StudioUpdater>) -> Result<Value, String> {
+    Ok(updater.snapshot_json())
 }
 
 #[tauri::command]
-pub async fn submit_network_consent(app: AppHandle, consent: Value) -> Result<Value, String> {
-    let res = rpc_ok(
-        json!({"type": "updater_submit_consent", "consent": consent}),
-        RPC_SHORT,
-    )
-    .await?;
-    let snap = unwrap_snapshot(res)?;
+pub async fn submit_network_consent(
+    app: AppHandle,
+    updater: State<'_, StudioUpdater>,
+    consent: Value,
+) -> Result<Value, String> {
+    let req: ConsentSubmission =
+        serde_json::from_value(consent).map_err(|e| format!("无效的联网授权参数：{e}"))?;
+    let snap = updater.0.submit_consent(req).map_err(|e| e.to_string())?;
+    updater.sync_cfg_to_daemon().await;
     let _ = app.emit("otoha-updater-changed", ());
-    if snap["settings"]["update_check_enabled"]
-        .as_bool()
-        .unwrap_or(false)
-        && snap["endpoint_configured"].as_bool().unwrap_or(false)
-    {
+    if snap.settings.update_check_enabled && snap.endpoint_configured {
+        let svc = Arc::clone(&updater.0);
+        let host = updater.host();
         let app_c = app.clone();
         tauri::async_runtime::spawn(async move {
             let app_prog = app_c.clone();
-            match ctl::rpc_stream(
-                json!({
-                    "type": "updater_check_now",
-                    "force": false,
-                    "apply_auto": true,
-                    "stream": true,
-                }),
-                RPC_STREAM,
-                move |ev| {
-                    let _ = app_prog.emit("otoha-update-progress", ev);
-                },
-            )
+            match run_check_and_auto_apply(&svc, host.as_ref(), false, true, move |ev| {
+                emit_progress(&app_prog, &ev);
+            })
             .await
             {
                 Ok(_) => emit_progress_done(&app_c, "catalog", ""),
-                Err(err) => {
-                    let _ = app_c.emit(
-                        "otoha-update-progress",
-                        json!({
-                            "kind": "catalog",
-                            "target_id": "",
-                            "stage": "error",
-                            "mirror_name": "",
-                            "downloaded_bytes": 0,
-                            "total_bytes": 0,
-                            "percent": 0.0,
-                            "message": err.to_string(),
-                        }),
-                    );
-                }
+                Err(err) => emit_progress_error(&app_c, "catalog", "", &err.to_string()),
             }
             let _ = app_c.emit("otoha-state-changed", ());
             let _ = app_c.emit("otoha-updater-changed", ());
             sync_tray_async(&app_c).await;
         });
     }
-    Ok(snap)
+    serde_json::to_value(snap).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub async fn update_updater_settings(app: AppHandle, patch: Value) -> Result<Value, String> {
-    let res = rpc_ok(
-        json!({"type": "updater_update_settings", "patch": patch}),
-        RPC_SHORT,
-    )
-    .await?;
-    let snap = unwrap_snapshot(res)?;
+pub async fn update_updater_settings(
+    app: AppHandle,
+    updater: State<'_, StudioUpdater>,
+    patch: Value,
+) -> Result<Value, String> {
+    let req: UpdaterSettingsPatch =
+        serde_json::from_value(patch).map_err(|e| format!("无效的更新设置补丁：{e}"))?;
+    let snap = updater.0.update_settings(req).map_err(|e| e.to_string())?;
+    updater.sync_cfg_to_daemon().await;
     let _ = app.emit("otoha-updater-changed", ());
     sync_tray_async(&app).await;
-    Ok(snap)
+    serde_json::to_value(snap).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub async fn reset_telemetry_id(app: AppHandle) -> Result<Value, String> {
-    let res = rpc_ok(json!({"type": "updater_reset_telemetry_id"}), RPC_SHORT).await?;
-    let snap = unwrap_snapshot(res)?;
+pub async fn reset_telemetry_id(
+    app: AppHandle,
+    updater: State<'_, StudioUpdater>,
+) -> Result<Value, String> {
+    let snap = updater.0.reset_telemetry_id().map_err(|e| e.to_string())?;
+    updater.sync_cfg_to_daemon().await;
     let _ = app.emit("otoha-updater-changed", ());
-    Ok(snap)
+    serde_json::to_value(snap).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub async fn preview_telemetry_payload() -> Result<Value, String> {
-    let res = rpc_ok(json!({"type": "updater_preview_telemetry"}), RPC_SHORT).await?;
-    res.get("payload")
-        .cloned()
-        .ok_or_else(|| "守护进程未返回遥测预览载荷".to_owned())
+pub async fn preview_telemetry_payload(updater: State<'_, StudioUpdater>) -> Result<Value, String> {
+    let (active_model, _) = updater.runtime_identity().await;
+    Ok(updater.telemetry_preview_json(&active_model))
 }
 
 #[tauri::command]
-pub async fn check_updates_now(app: AppHandle) -> Result<Value, String> {
-    run_stream_rpc(
-        &app,
-        json!({
-            "type": "updater_check_now",
-            "force": true,
-            "apply_auto": true,
-            "stream": true,
-        }),
-        None,
-        true,
-        true,
-        true,
-    )
-    .await
+pub async fn check_updates_now(
+    app: AppHandle,
+    updater: State<'_, StudioUpdater>,
+) -> Result<Value, String> {
+    let host = updater.host();
+    let app_prog = app.clone();
+    let res = run_check_and_auto_apply(&updater.0, host.as_ref(), true, true, move |ev| {
+        emit_progress(&app_prog, &ev);
+    })
+    .await;
+    match res {
+        Ok(_) => {
+            let _ = app.emit("otoha-state-changed", ());
+            let _ = app.emit("otoha-updater-changed", ());
+            sync_tray_async(&app).await;
+            serde_json::to_value(updater.0.snapshot()).map_err(|e| e.to_string())
+        }
+        Err(e) => {
+            let _ = app.emit("otoha-updater-changed", ());
+            Err(e.to_string())
+        }
+    }
 }
 
 #[tauri::command]
 pub async fn download_and_install_model(
     app: AppHandle,
+    updater: State<'_, StudioUpdater>,
     model_id: String,
     auto_switch: bool,
 ) -> Result<Value, String> {
-    run_stream_rpc(
+    let (_, runtime_ver) = updater.runtime_identity().await;
+    let app_prog = app.clone();
+    let dl = updater
+        .0
+        .download_model_to_cache(&model_id, &runtime_ver, move |ev| {
+            emit_progress(&app_prog, &ev);
+        })
+        .await;
+    let (entry, omp_path, _guard) = match dl {
+        Ok(res) => res,
+        Err(e) => {
+            let _ = app.emit("otoha-updater-changed", ());
+            return Err(e.to_string());
+        }
+    };
+    emit_progress(
         &app,
-        json!({
-            "type": "updater_download_model",
-            "model_id": model_id,
-            "auto_switch": auto_switch,
-            "stream": true,
-        }),
-        None,
-        true,
-        true,
-        true,
-    )
+        &UpdateProgressEvent {
+            kind: "model".to_owned(),
+            target_id: entry.model_id.clone(),
+            stage: "importing".to_owned(),
+            mirror_name: String::new(),
+            downloaded_bytes: entry.size_bytes,
+            total_bytes: entry.size_bytes,
+            percent: 100.0,
+            message: format!("正在校验并导入模型 {}...", entry.display_name),
+        },
+    );
+    let host = updater.host();
+    let imported = tokio::task::spawn_blocking(move || {
+        let res = host.import_model_file(&omp_path, auto_switch);
+        let _ = fs::remove_file(&omp_path);
+        res
+    })
     .await
+    .map_err(|e| format!("导入模型任务异常：{e}"))
+    .and_then(|r| r.map_err(|e| e.to_string()));
+    match imported {
+        Ok(installed_id) => {
+            if auto_switch {
+                updater.0.note_manual_model_switch(&installed_id);
+                updater.sync_cfg_to_daemon().await;
+            }
+            updater.0.clear_last_error();
+            let _ = app.emit("otoha-state-changed", ());
+            let _ = app.emit("otoha-updater-changed", ());
+            sync_tray_async(&app).await;
+            serde_json::to_value(updater.0.snapshot()).map_err(|e| e.to_string())
+        }
+        Err(err) => {
+            let _ = app.emit("otoha-updater-changed", ());
+            Err(err)
+        }
+    }
 }
 
 #[tauri::command]
-pub async fn rollback_previous_model(app: AppHandle) -> Result<Value, String> {
-    let res = rpc_ok(json!({"type": "updater_rollback_model"}), RPC_MEDIUM).await?;
-    let snap = unwrap_snapshot(res)?;
+pub async fn rollback_previous_model(
+    app: AppHandle,
+    updater: State<'_, StudioUpdater>,
+) -> Result<Value, String> {
+    let prev_id = updater
+        .0
+        .previous_model_id()
+        .ok_or_else(|| "当前没有可回滚的上一版本模型记录".to_owned())?;
+    let host = updater.host();
+    let pid = prev_id.clone();
+    tokio::task::spawn_blocking(move || host.switch_model(&pid))
+        .await
+        .map_err(|e| format!("模型回滚任务异常：{e}"))?
+        .map_err(|e| e.to_string())?;
+    updater.0.note_manual_model_switch(&prev_id);
+    updater.sync_cfg_to_daemon().await;
     let _ = app.emit("otoha-state-changed", ());
     let _ = app.emit("otoha-updater-changed", ());
     sync_tray_async(&app).await;
-    Ok(snap)
+    serde_json::to_value(updater.0.snapshot()).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub async fn unpin_model(app: AppHandle) -> Result<Value, String> {
-    let res = rpc_ok(json!({"type": "updater_unpin_model"}), RPC_SHORT).await?;
-    let snap = unwrap_snapshot(res)?;
+pub async fn unpin_model(
+    app: AppHandle,
+    updater: State<'_, StudioUpdater>,
+) -> Result<Value, String> {
+    let snap = updater.0.unpin_model().map_err(|e| e.to_string())?;
+    updater.sync_cfg_to_daemon().await;
     let _ = app.emit("otoha-updater-changed", ());
-    Ok(snap)
+    serde_json::to_value(snap).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub async fn download_app_update(app: AppHandle, version: String) -> Result<Value, String> {
-    run_stream_rpc(
-        &app,
-        json!({
-            "type": "updater_download_app",
-            "version": version,
-            "stream": true,
-        }),
-        None,
-        false,
-        true,
-        true,
-    )
-    .await
+pub async fn download_app_update(
+    app: AppHandle,
+    updater: State<'_, StudioUpdater>,
+    version: String,
+) -> Result<Value, String> {
+    let app_prog = app.clone();
+    let res = updater
+        .0
+        .download_app_installer(&version, move |ev| {
+            emit_progress(&app_prog, &ev);
+        })
+        .await;
+    match res {
+        Ok(_) => {
+            let _ = app.emit("otoha-updater-changed", ());
+            sync_tray_async(&app).await;
+            serde_json::to_value(updater.0.snapshot()).map_err(|e| e.to_string())
+        }
+        Err(e) => {
+            let _ = app.emit("otoha-updater-changed", ());
+            Err(e.to_string())
+        }
+    }
 }
 
 #[tauri::command]
-pub async fn apply_app_update(app: AppHandle, version: String) -> Result<Value, String> {
-    // 1. 让具备网络与签名目录的 otoha-runtime 对照已验签目录二次校验暂存包路径与 SHA-256
-    let prepared = rpc_ok(
-        json!({
-            "type": "updater_prepare_app",
-            "version": version,
-        }),
-        RPC_SHORT,
-    )
-    .await?;
+pub async fn apply_app_update(
+    app: AppHandle,
+    updater: State<'_, StudioUpdater>,
+    version: String,
+) -> Result<Value, String> {
+    // 1. 由本地控制面 otoha-updater 对照已验签目录二次校验暂存包路径与 SHA-256
+    let prepared = updater
+        .0
+        .prepare_staged_app_update(&version)
+        .map_err(|e| e.to_string())?;
 
-    let archive_path = prepared["archive_path"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "后台守护进程未返回有效的暂存升级包路径".to_owned())?
-        .to_owned();
-    let sha256 = prepared["sha256"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "后台守护进程未返回升级包 SHA-256 校验值".to_owned())?
-        .to_owned();
-    let size_bytes = prepared["size_bytes"]
-        .as_u64()
-        .ok_or_else(|| "后台守护进程未返回升级包字节大小".to_owned())?;
+    let archive_path = prepared.archive_path;
+    let sha256 = prepared.sha256;
+    let size_bytes = prepared.size_bytes;
 
-    // 2. 在 Studio 自身桌面 GUI 会话进程中调用无网络前台执行器 `otohactl apply-bundle --gui`
+    // 2. 在 Studio 自身桌面 GUI 会话进程中调用前台执行器 `otohactl apply-bundle --gui`
     //    （绕开 otoha-worker.service 的 NoNewPrivileges=true 沙箱，使 KDE/GNOME Polkit 正常弹出一次授权框）
     let ver_for_apply = version.clone();
     let res = tokio::task::spawn_blocking(move || -> Result<Value, String> {
@@ -772,15 +871,18 @@ pub async fn apply_app_update(app: AppHandle, version: String) -> Result<Value, 
 }
 
 #[tauri::command]
-pub async fn dismiss_announcement(app: AppHandle, id: String) -> Result<Value, String> {
-    let res = rpc_ok(
-        json!({"type": "updater_dismiss_announcement", "id": id}),
-        RPC_SHORT,
-    )
-    .await?;
-    let snap = unwrap_snapshot(res)?;
+pub async fn dismiss_announcement(
+    app: AppHandle,
+    updater: State<'_, StudioUpdater>,
+    id: String,
+) -> Result<Value, String> {
+    let snap = updater
+        .0
+        .dismiss_announcement(&id)
+        .map_err(|e| e.to_string())?;
+    updater.sync_cfg_to_daemon().await;
     let _ = app.emit("otoha-updater-changed", ());
-    Ok(snap)
+    serde_json::to_value(snap).map_err(|e| e.to_string())
 }
 
 pub(crate) fn validate_external_url(url: &str) -> Result<&str, String> {
