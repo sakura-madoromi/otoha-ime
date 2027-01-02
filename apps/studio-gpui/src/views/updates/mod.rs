@@ -1,187 +1,269 @@
-//! 更新中心视图（`UpdatesView`）。
+//! 更新与公告视图（`UpdatesView`，1:1 对齐 `UpdatesView.vue`）。
 //!
-//! 严格落实「先授权后联网、随时可切回纯离线、OpenPGP 验签透明度与模型回滚」。
+//! - 页头 `#actions` 放置「检查更新」主按钮；
+//! - 首屏聚焦当前版本状态卡（`hero_card`）、错误/离线条、官方公告（含安全外链）与 3 项核心开关；
+//! - 高级策略（通道、`model_update_scope`、`auto_download_app_update`、自定义镜像）、
+//!   匿名 6 字段遥测透明度与全部历史版本表收进单一渐进披露折叠区，彻底消除卡片嵌套卡片。
 
 mod cards;
+mod hero_card;
 mod prefs_group;
 mod releases_panel;
 mod telemetry_panel;
 
+use std::time::Duration;
+
+use gpui::prelude::FluentBuilder;
 use gpui::{
-    ClipboardItem, Context, Div, FontWeight, Global, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, div, px,
+    ClipboardItem, Context, Div, Global, IntoElement, ParentElement, StatefulInteractiveElement,
+    Styled, div, px,
 };
 use otoha_fluent_widgets::{
-    BadgeTone, ButtonVariant, FluentTheme, button, page_header, panel_surface, slider_track,
-    status_badge, sunken_well,
+    ButtonVariant, FluentTheme, IconName, button_with_icon, disclosure_section, icon, page_header,
+    panel_surface, settings_card, settings_group, toggle_switch,
 };
 
 use crate::data::{StudioAction, StudioActionExt};
 use crate::shell::StudioAppShell;
-use cards::{render_consent_card, render_model_slot_card};
+use cards::render_announcements_group;
+use hero_card::render_hero_card;
 
 #[derive(Default)]
-struct UpdatesViewState {
-    releases_expanded: bool,
-    payload_preview_open: bool,
+pub(super) struct UpdatesViewState {
+    pub(super) advanced_expanded: bool,
+    pub(super) copied_key: Option<String>,
+    pub(super) copy_seq: u64,
+    pub(super) hydrated_endpoint: Option<Option<String>>,
 }
 
 impl Global for UpdatesViewState {}
 
-/// 渲染 Magpie 风格软件与模型更新中心页。
+pub(super) fn copy_with_feedback(
+    key: &'static str,
+    text: String,
+    cx: &mut Context<StudioAppShell>,
+) {
+    cx.write_to_clipboard(ClipboardItem::new_string(text));
+    let seq = {
+        let st = cx.default_global::<UpdatesViewState>();
+        st.copy_seq = st.copy_seq.wrapping_add(1);
+        st.copied_key = Some(key.to_owned());
+        st.copy_seq
+    };
+    cx.notify();
+    cx.spawn(async move |this, cx| {
+        cx.background_executor()
+            .timer(Duration::from_millis(1800))
+            .await;
+        let _ = this.update(cx, |_shell, cx| {
+            let st = cx.default_global::<UpdatesViewState>();
+            if st.copy_seq == seq {
+                st.copied_key = None;
+                cx.notify();
+            }
+        });
+    })
+    .detach();
+}
+
+/// 渲染更新与公告控制面视图。
 pub fn render(shell: &StudioAppShell, theme: &FluentTheme, cx: &mut Context<StudioAppShell>) -> Div {
-    let (updater, ext) = shell
-        .controller()
-        .with_state(|s| (s.snapshot.updater.clone(), s.snapshot.updater_ext.clone()));
+    let (online, updater, ext) = shell.controller().with_state(|s| {
+        (
+            s.snapshot.runtime_online,
+            s.snapshot.updater.clone(),
+            s.snapshot.updater_ext.clone(),
+        )
+    });
 
-    let mut page = div()
-        .w_full().min_w_0().flex().flex_col().gap(px(18.0))
-        .child(page_header(
-            "检查更新",
-            Some("通过 OpenPGP 分离签名校验获取应用、OMP 模型与扩展包更新；离线守护进程绝不联网".into()),
-            None,
-            None,
-            theme,
-        ));
-
-    if !updater.consent_decided {
-        page = page.child(render_consent_card(theme, cx));
+    let remote_ep = updater.custom_endpoint.clone();
+    if cx.default_global::<UpdatesViewState>().hydrated_endpoint.as_ref() != Some(&remote_ep) {
+        let text = remote_ep.clone().unwrap_or_default();
+        shell
+            .mirror_endpoint_input()
+            .update(cx, |i, cx| i.set_text(text, cx));
+        cx.default_global::<UpdatesViewState>().hydrated_endpoint = Some(remote_ep);
     }
 
-    for (idx, ann) in ext.active_announcements.iter().enumerate() {
-        let tone = match ann.level.as_str() {
-            "critical" => BadgeTone::Error,
-            "warn" => BadgeTone::Warning,
-            _ => BadgeTone::Info,
-        };
-        let ann_id = ann.id.clone();
-        page = page.child(
-            panel_surface(theme)
-                .w_full().min_w_0().px(px(16.0)).py(px(12.0))
-                .flex().flex_wrap().items_center().justify_between().gap(px(10.0))
-                .child(
-                    div().flex_1().min_w_0().flex().flex_col().gap(px(2.0))
-                        .child(
-                            div().flex().flex_wrap().items_center().gap(px(8.0))
-                                .child(status_badge("官方公告", tone, true, theme))
-                                .child(div().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).text_color(theme.text).child(ann.title.clone())),
-                        )
-                        .child(div().text_size(px(12.0)).text_color(theme.text_secondary).child(ann.body.clone())),
-                )
-                .child(if ann.dismissible {
-                    button(format!("upd-ann-dismiss-{idx}"), "不再提示", ButtonVariant::Ghost, theme)
-                        .h(px(26.0))
-                        .on_click(cx.listener(move |this, _ev, _w, cx| {
-                            this.controller().dispatch(StudioAction::Ext(Box::new(
-                                StudioActionExt::DismissAnnouncement(ann_id.clone()),
-                            )));
-                            cx.notify();
-                        }))
-                        .into_any_element()
-                } else {
-                    div().into_any_element()
-                }),
-        );
-    }
+    let (advanced_expanded, copied_key) = {
+        let st = cx.default_global::<UpdatesViewState>();
+        (st.advanced_expanded, st.copied_key.clone())
+    };
+    let is_checking = ext.checking;
+    let can_check = online && updater.update_check_enabled && !is_checking;
 
-    let has_new_app = updater.latest_app_version.as_deref().is_some_and(|v| v != updater.current_version);
-    let mut hero_actions = div().flex_shrink_0().flex().flex_wrap().items_center().gap(px(8.0)).child(
-        button("upd-check-now", "检查更新", ButtonVariant::Secondary, theme).on_click(cx.listener(|this, _ev, _w, cx| {
+    let header_action = button_with_icon(
+        "upd-check-now",
+        IconName::RefreshCw,
+        if is_checking { "检查中..." } else { "检查更新" },
+        ButtonVariant::Primary,
+        theme,
+    )
+    .when(!can_check, |b| b.opacity(0.45))
+    .on_click(cx.listener(move |this, _ev, _w, cx| {
+        if can_check {
             this.controller().dispatch(StudioAction::CheckUpdatesNow);
             cx.notify();
-        })),
-    );
-    if updater.staged_app_version.is_some() {
-        hero_actions = hero_actions.child(
-            button("upd-apply-app", "应用已就绪更新", ButtonVariant::Primary, theme).on_click(cx.listener(|this, _ev, _w, cx| {
-                this.controller().dispatch(StudioAction::ApplyStagedAppUpdate);
-                cx.notify();
-            })),
-        );
-    } else if has_new_app && ext.can_auto_update_app {
-        hero_actions = hero_actions.child(
-            button("upd-download-app", "下载应用更新", ButtonVariant::Primary, theme).on_click(cx.listener(|this, _ev, _w, cx| {
-                this.controller().dispatch(StudioAction::DownloadAppUpdate);
-                cx.notify();
-            })),
-        );
-    }
+        }
+    }))
+    .into_any_element();
 
-    let status_text = if let Some(ver) = &updater.staged_app_version {
-        format!("新版本 v{ver} 已校验暂存，点击右侧按钮应用")
-    } else if let Some(ver) = &updater.latest_app_version {
-        format!("目录最新版本 v{ver}（上次检查：{}）", updater.last_checked_at.as_deref().unwrap_or("刚刚"))
-    } else if updater.update_check_enabled {
-        format!("当前已是最新检查状态（上次检查：{}）", updater.last_checked_at.as_deref().unwrap_or("尚未检查"))
-    } else {
-        "纯离线模式：已禁用所有联网更新检查，仅通过本地资源包维护".to_owned()
-    };
-
-    let mut hero_badges = div().flex().flex_wrap().items_center().gap(px(6.0)).child(status_badge(
-        if updater.staged_app_version.is_some() { "更新就绪" } else if has_new_app { "发现新版本" } else { "当前稳定" },
-        if updater.staged_app_version.is_some() || has_new_app { BadgeTone::Primary } else { BadgeTone::Signal },
-        true,
-        theme,
-    ));
-    if let Some(key_id) = &ext.verified_key_id {
-        let short_id = if key_id.len() > 16 { &key_id[key_id.len() - 16..] } else { key_id.as_str() };
-        let sig_fmt = ext.verified_sig_format.as_deref().unwrap_or("openpgp");
-        hero_badges = hero_badges.child(status_badge(
-            format!("{sig_fmt} · #{} · {short_id}", ext.verified_catalog_seq),
-            BadgeTone::Info,
-            false,
+    let mut page = div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(20.0))
+        .child(page_header(
+            "更新与公告",
+            Some("所有更新目录与公告均经离线签名校验，核心打字推理库编译期零网络依赖".into()),
+            None,
+            Some(header_action),
             theme,
         ));
-    }
 
-    let mut hero = panel_surface(theme)
-        .w_full().min_w_0().p(px(18.0)).flex().flex_col().gap(px(12.0))
-        .child(
-            div().w_full().min_w_0().flex().flex_wrap().items_center().justify_between().gap(px(12.0))
-                .child(
-                    div().flex_1().min_w_0().flex().flex_col().gap(px(4.0))
-                        .child(
-                            div().flex().flex_wrap().items_center().gap(px(8.0))
-                                .child(div().font_family(theme.font_mono).text_size(px(16.0)).font_weight(FontWeight::SEMIBOLD).text_color(theme.text).child(format!("Otoha Studio v{}", updater.current_version)))
-                                .child(hero_badges),
-                        )
-                        .child(div().text_size(px(12.0)).text_color(theme.text_muted).child(status_text)),
-                )
-                .child(hero_actions),
+    if let Some(err) = ext.last_error.as_deref().filter(|s| !s.trim().is_empty()) {
+        page = page.child(
+            div()
+                .w_full()
+                .min_w_0()
+                .px(px(14.0))
+                .py(px(11.0))
+                .rounded(theme.radius.md)
+                .border_1()
+                .border_color(theme.error.opacity(0.35))
+                .bg(theme.error_bg)
+                .flex()
+                .items_start()
+                .gap(px(8.0))
+                .child(icon(IconName::AlertTriangle, px(15.0), theme.error))
+                .child(div().flex_1().min_w_0().text_size(px(12.0)).text_color(theme.error).child(err.to_owned())),
         );
-
-    if let Some(cmd) = &ext.non_self_hosted_upgrade_cmd && !cmd.trim().is_empty() {
-        let cmd_copy = cmd.clone();
-        hero = hero.child(
-            sunken_well(theme).w_full().min_w_0().flex().flex_wrap().items_center().justify_between().gap(px(10.0))
-                .child(
-                    div().flex_1().min_w_0().flex().flex_col().gap(px(2.0))
-                        .child(div().text_size(px(11.5)).font_weight(FontWeight::MEDIUM).text_color(theme.text_secondary).child("系统包管理器 / 非自托管升级命令"))
-                        .child(div().font_family(theme.font_mono).text_size(px(12.0)).text_color(theme.text).child(cmd.clone())),
-                )
-                .child(button("upd-copy-upgrade-cmd", "复制命令", ButtonVariant::Secondary, theme).h(px(26.0)).on_click(
-                    cx.listener(move |_this, _ev, _w, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(cmd_copy.clone()));
-                    }),
-                )),
+    } else if !updater.update_check_enabled {
+        page = page.child(
+            panel_surface(theme)
+                .w_full()
+                .min_w_0()
+                .px(px(16.0))
+                .py(px(12.0))
+                .text_size(px(12.0))
+                .text_color(theme.text_secondary)
+                .child("当前处于完全离线模式，不会发起任何网络请求。需要在线检测版本或模型时可在下方开启。"),
         );
     }
 
-    if let Some(progress) = &updater.progress {
-        hero = hero.child(
-            sunken_well(theme).w_full().min_w_0().flex().items_center().justify_between().gap(px(12.0))
-                .child(
-                    div().flex_1().min_w_0().flex().flex_col().gap(px(2.0))
-                        .child(div().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(theme.text).child(progress.stage.clone()))
-                        .child(div().text_size(px(11.5)).text_color(theme.text_muted).child(progress.detail.clone())),
-                )
-                .child(div().flex_shrink_0().child(slider_track(progress.ratio, theme))),
-        );
+    page = page.child(render_hero_card(
+        online,
+        &updater,
+        &ext,
+        copied_key.as_deref(),
+        theme,
+        cx,
+    ));
+
+    if !ext.all_matching_announcements.is_empty() {
+        page = page.child(render_announcements_group(&ext.all_matching_announcements, theme, cx));
     }
 
-    page.child(hero)
-        .child(render_model_slot_card(&updater, theme, cx))
-        .child(prefs_group::render_update_prefs_group(shell, &updater, &ext, theme, cx))
-        .child(telemetry_panel::render_telemetry_panel(updater.telemetry_enabled, &ext, theme, cx))
-        .child(releases_panel::render_releases_panel(&ext.app_releases, theme, cx))
+    let online_check = updater.update_check_enabled;
+    let auto_model = updater.auto_update_model;
+    let auto_packs = ext.auto_update_packs;
+    let core_prefs = settings_group(
+        "更新偏好",
+        None,
+        None,
+        vec![
+            settings_card(
+                Some(IconName::Globe),
+                "联网检查更新与公告",
+                Some("关闭后进入完全离线模式，不发出任何网络请求".into()),
+                toggle_switch("upd-online-check", online_check, false, theme)
+                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                        this.controller().dispatch_ext(StudioActionExt::SetOfflineMode(online_check));
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+                None,
+                theme,
+            )
+            .into_any_element(),
+            settings_card(
+                Some(IconName::Cpu),
+                "自动更新推荐模型",
+                Some("发现兼容新版模型后后台下载校验并自动切换，旧版保留可随时回滚".into()),
+                toggle_switch("upd-auto-model", auto_model, !online_check, theme)
+                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                        if online_check {
+                            this.controller().dispatch_ext(StudioActionExt::PatchUpdaterSettings {
+                                channel: None,
+                                update_check_enabled: None,
+                                auto_update_model: Some(!auto_model),
+                                auto_update_packs: None,
+                                model_update_scope: None,
+                                auto_download_app_update: None,
+                                telemetry_enabled: None,
+                                custom_endpoint: None,
+                            });
+                            cx.notify();
+                        }
+                    }))
+                    .into_any_element(),
+                None,
+                theme,
+            )
+            .into_any_element(),
+            settings_card(
+                Some(IconName::Package),
+                "自动更新已安装的官方词库与规则包（OLP / ORP）",
+                Some("发现已安装官方扩展包的新版本后自动校验并原位热升级，保持原有启停状态".into()),
+                toggle_switch("upd-auto-packs", auto_packs, !online_check, theme)
+                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                        if online_check {
+                            this.controller().dispatch_ext(StudioActionExt::SetAutoUpdatePacks(!auto_packs));
+                            cx.notify();
+                        }
+                    }))
+                    .into_any_element(),
+                None,
+                theme,
+            )
+            .into_any_element(),
+        ],
+        theme,
+    );
+
+    let advanced_body = div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .child(prefs_group::render_advanced_rows(shell, online, &updater, &ext, theme, cx))
+        .child(telemetry_panel::render_telemetry_section(
+            online,
+            updater.update_check_enabled,
+            updater.telemetry_enabled,
+            &ext,
+            copied_key.as_deref(),
+            theme,
+            cx,
+        ))
+        .child(releases_panel::render_releases_section(online, &ext, theme, cx));
+
+    let shell_adv = cx.entity().clone();
+    let advanced_disclosure = disclosure_section(
+        "upd-advanced-disclosure",
+        "高级更新设置、匿名统计与历史版本",
+        Some("通道与轨道 · 6 字段遥测透明度 · 自定义源 · 全部历史版本".into()),
+        None,
+        advanced_expanded,
+        theme,
+        move |_w, cx| {
+            let st = cx.default_global::<UpdatesViewState>();
+            st.advanced_expanded = !st.advanced_expanded;
+            shell_adv.update(cx, |_s, cx| cx.notify());
+        },
+        advanced_body.into_any_element(),
+    );
+
+    page.child(core_prefs).child(advanced_disclosure)
 }

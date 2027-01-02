@@ -1,147 +1,191 @@
-//! 更新中心辅助卡片子模块（首次联网隐私同意卡与模型槽位卡）。
-//!
-//! 从 `updates_view` 拆出，使两个文件均严格控制在 300 行以内。
+//! 更新中心辅助区块（轮询状态文案、官方公告分组与实时进度凹槽）。
 
+use gpui::prelude::FluentBuilder;
 use gpui::{
     Context, Div, FontWeight, IntoElement, ParentElement, StatefulInteractiveElement, Styled, div,
     px,
 };
 use otoha_fluent_widgets::{
-    BadgeTone, ButtonVariant, FluentTheme, IconName, button, panel_surface, settings_card,
-    status_badge,
+    BadgeTone, ButtonVariant, FluentTheme, IconName, button_with_icon, mono_text, panel_surface,
+    settings_group, slider_track, status_badge,
 };
 
-use crate::data::{StudioAction, UpdaterSnapshot};
+use crate::data::{
+    AnnouncementSummary, StudioActionExt, UpdaterExtendedSummary, UpdaterProgress,
+};
 use crate::shell::StudioAppShell;
 
-pub(super) fn render_consent_card(theme: &FluentTheme, cx: &mut Context<StudioAppShell>) -> Div {
-    panel_surface(theme)
+pub(super) const DEFAULT_LINUX_INSTALL_CMD: &str =
+    "curl -fsSL https://dl.otoha.madoromi.dev/install.sh | sh";
+
+/// 格式化守护进程内置 6h 后台轮询状态文案。
+pub(super) fn format_poll_status(
+    runtime_online: bool,
+    update_check_enabled: bool,
+    ext: &UpdaterExtendedSummary,
+) -> String {
+    if !update_check_enabled {
+        return "已关闭（离线模式）".to_owned();
+    }
+    let secs = if ext.poll_interval_secs > 0 { ext.poll_interval_secs } else { 21_600 };
+    let interval = if secs % 3600 == 0 {
+        format!("每 {} 小时", secs / 3600)
+    } else if secs % 60 == 0 {
+        format!("每 {} 分钟", secs / 60)
+    } else {
+        format!("每 {secs} 秒")
+    };
+    if !ext.background_poller_active {
+        if !runtime_online {
+            "待机（守护进程离线）".to_owned()
+        } else {
+            "待机（后台轮询未激活）".to_owned()
+        }
+    } else {
+        format!("守护进程内置轮询已启用（{interval}）")
+    }
+}
+
+/// 渲染匹配本机的全部官方公告分组（含安全外链 `OpenExternalUrl`）。
+pub(super) fn render_announcements_group(
+    announcements: &[AnnouncementSummary],
+    theme: &FluentTheme,
+    cx: &mut Context<StudioAppShell>,
+) -> Div {
+    let mut cards = Vec::with_capacity(announcements.len());
+    for (idx, ann) in announcements.iter().enumerate() {
+        let tone = match ann.level.as_str() {
+            "critical" => BadgeTone::Error,
+            "warning" | "warn" => BadgeTone::Warning,
+            _ => BadgeTone::Info,
+        };
+        let mut row = panel_surface(theme)
+            .w_full()
+            .min_w_0()
+            .px(px(16.0))
+            .py(px(13.0))
+            .flex()
+            .flex_wrap()
+            .items_start()
+            .justify_between()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(status_badge(
+                                match ann.level.as_str() {
+                                    "critical" => "重要",
+                                    "warning" | "warn" => "提醒",
+                                    _ => "公告",
+                                },
+                                tone,
+                                true,
+                                theme,
+                            ))
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.text)
+                                    .child(ann.title.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(theme.text_secondary)
+                            .child(ann.body.clone()),
+                    ),
+            );
+
+        if let Some(url) = &ann.action_url {
+            let label = ann
+                .action_label
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("查看详情")
+                .to_owned();
+            let url_open = url.clone();
+            row = row.child(
+                button_with_icon(
+                    format!("upd-ann-link-{idx}"),
+                    IconName::Globe,
+                    label,
+                    ButtonVariant::Secondary,
+                    theme,
+                )
+                .h(px(28.0))
+                .on_click(cx.listener(move |this, _ev, _w, cx| {
+                    this.controller()
+                        .dispatch_ext(StudioActionExt::OpenExternalUrl(url_open.clone()));
+                    cx.notify();
+                })),
+            );
+        }
+        cards.push(row.into_any_element());
+    }
+    settings_group("官方公告", None, None, cards, theme)
+}
+
+/// 渲染主状态卡内的实时下载/验签进度条凹槽。
+pub(super) fn render_progress_well(progress: &UpdaterProgress, theme: &FluentTheme) -> Div {
+    let pct_text = format!("{:.1}%", progress.percent.clamp(0.0, 100.0));
+    let headline = if !progress.detail.trim().is_empty() {
+        progress.detail.clone()
+    } else {
+        progress.stage.clone()
+    };
+    let mirror = (!progress.mirror_name.trim().is_empty()).then(|| progress.mirror_name.clone());
+
+    div()
         .w_full()
-        .p(px(16.0))
+        .min_w_0()
+        .px(px(14.0))
+        .py(px(10.0))
+        .rounded(theme.radius.sm)
+        .border_1()
+        .border_color(theme.primary.opacity(0.35))
+        .bg(theme.primary_bg.opacity(0.45))
         .flex()
         .flex_col()
-        .gap(px(12.0))
+        .gap(px(8.0))
         .child(
             div()
                 .w_full()
                 .min_w_0()
                 .flex()
-                .flex_wrap()
                 .items_center()
+                .justify_between()
                 .gap(px(8.0))
-                .child(status_badge("隐私授权", BadgeTone::Warning, true, theme))
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .text_size(px(13.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.text)
-                        .child("首次联网检查更新前，请确认你的网络隐私偏好"),
-                ),
-        )
-        .child(
-            div()
-                .text_size(px(12.0))
-                .text_color(theme.text_secondary)
-                .child("在明确授权之前，Otoha Studio 不会发起任何网络请求；所有下载均强制校验 OpenPGP 签名与 SHA-256。"),
-        )
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(px(8.0))
-                .child(
-                    button("consent-offline", "保持纯离线", ButtonVariant::Ghost, theme).on_click(
-                        cx.listener(|this, _ev, _w, cx| {
-                            this.controller().dispatch(StudioAction::SubmitUpdateConsent {
-                                allow_updates: false,
-                                allow_telemetry: false,
-                            });
-                            cx.notify();
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(div().min_w_0().truncate().text_size(px(12.0)).font_weight(FontWeight::MEDIUM).text_color(theme.text).child(headline))
+                        .when_some(mirror, |d, m| {
+                            d.child(status_badge(m, BadgeTone::Info, false, theme))
                         }),
-                    ),
                 )
                 .child(
-                    button("consent-updates-only", "仅允许检查更新", ButtonVariant::Primary, theme)
-                        .on_click(cx.listener(|this, _ev, _w, cx| {
-                            this.controller().dispatch(StudioAction::SubmitUpdateConsent {
-                                allow_updates: true,
-                                allow_telemetry: false,
-                            });
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    button("consent-updates-tele", "允许更新 + 匿名心跳", ButtonVariant::Secondary, theme)
-                        .on_click(cx.listener(|this, _ev, _w, cx| {
-                            this.controller().dispatch(StudioAction::SubmitUpdateConsent {
-                                allow_updates: true,
-                                allow_telemetry: true,
-                            });
-                            cx.notify();
-                        })),
+                    mono_text(theme)
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.primary)
+                        .child(pct_text),
                 ),
         )
-}
-
-pub(super) fn render_model_slot_card(
-    updater: &UpdaterSnapshot,
-    theme: &FluentTheme,
-    cx: &mut Context<StudioAppShell>,
-) -> Div {
-    let mut actions = div()
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .justify_end()
-        .gap(px(8.0));
-    if updater.pinned_model_id.is_some() {
-        actions = actions.child(
-            button("upd-unpin-model", "取消钉选", ButtonVariant::Ghost, theme).on_click(
-                cx.listener(|this, _ev, _w, cx| {
-                    this.controller().dispatch(StudioAction::UnpinModel);
-                    cx.notify();
-                }),
-            ),
-        );
-    }
-    if updater.can_rollback_model {
-        actions = actions.child(
-            button("upd-rollback-model", "回滚上一模型", ButtonVariant::Secondary, theme).on_click(
-                cx.listener(|this, _ev, _w, cx| {
-                    this.controller().dispatch(StudioAction::RollbackModel);
-                    cx.notify();
-                }),
-            ),
-        );
-    }
-    if updater.latest_model_id.is_some() {
-        actions = actions.child(
-            button("upd-dl-model", "下载推荐模型", ButtonVariant::Primary, theme).on_click(
-                cx.listener(|this, _ev, _w, cx| {
-                    this.controller().dispatch(StudioAction::DownloadLatestModel);
-                    cx.notify();
-                }),
-            ),
-        );
-    }
-
-    let desc = match (&updater.latest_model_id, &updater.pinned_model_id) {
-        (Some(latest), Some(pin)) => format!("目录推荐 {latest}；当前已钉选 {pin}"),
-        (Some(latest), None) => format!("目录推荐更新至 {latest}"),
-        (None, Some(pin)) => format!("当前已手动钉选模型 {pin}，自动追新已暂停"),
-        (None, None) => "支持双槽位安全切换，升级异常时可一键回滚至上一模型".to_owned(),
-    };
-
-    settings_card(
-        Some(IconName::Layers),
-        "模型包更新与回滚槽位",
-        Some(desc.into()),
-        actions.into_any_element(),
-        None,
-        theme,
-    )
+        .child(slider_track(progress.ratio, theme))
 }
