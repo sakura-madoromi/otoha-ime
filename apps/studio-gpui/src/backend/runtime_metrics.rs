@@ -45,6 +45,8 @@ pub(super) fn parse_stats_report(val: &Value, range: StatsRange) -> StatsSnapsho
     let top1_hit_rate =
         (overview["top1_hit_rate_pct"].as_f64().unwrap_or(0.0) / 100.0).clamp(0.0, 1.0) as f32;
     let avg_latency_ms = overview["avg_latency_ms"].as_f64().unwrap_or(0.0) as f32;
+    let cpm = overview["cpm"].as_f64().unwrap_or(0.0) as f32;
+    let p95_latency_ms = overview["p95_latency_ms"].as_f64().unwrap_or(0.0) as f32;
 
     let trend = report["daily"]
         .as_array()
@@ -101,6 +103,9 @@ pub(super) fn parse_stats_report(val: &Value, range: StatsRange) -> StatsSnapsho
         trend,
         model_distribution: to_distribution(model_rows),
         source_distribution: to_distribution(source_rows),
+        cpm,
+        p95_latency_ms,
+        stats_paused: false,
     }
 }
 

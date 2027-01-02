@@ -10,14 +10,18 @@ use otoha_host::ipc;
 use otoha_protocol::types::{DoublePinyinDef, UserPhrase, ZeroInitialMode};
 use serde_json::{Value, json};
 
+use super::runtime_config_ext::{
+    parse_custom_keymap, parse_extended_config, parse_learning_status, parse_lexicon_info,
+    parse_observed_app_modes, parse_orp_details,
+};
 use super::runtime_parse::{
     bool_field, build_diagnostics, build_offline_snapshot, fetch_app_modes, fetch_learned_phrases,
-    fetch_raw_user_phrases, fetch_stats, fetch_user_phrases, non_empty_str,
-    normalize_app_mode_for_ui, parse_models, parse_packs, parse_sae_patches, parse_schemes,
-    str_field,
+    fetch_raw_user_phrases, fetch_stats, non_empty_str, normalize_app_mode_for_ui, parse_models,
+    parse_packs, parse_sae_patches, parse_schemes, str_field,
 };
 use crate::state::{
-    AppModeRule, ExtensionPackKind, StatsRange, StudioAction, StudioConfigSummary, StudioSnapshot,
+    AppModeRule, ExtensionPackKind, FullUserPhraseEntry, StatsRange, StudioAction,
+    StudioConfigSummary, StudioSnapshot, UserPhraseEntry,
 };
 
 const IPC_SHORT: Duration = Duration::from_secs(4);
@@ -49,6 +53,7 @@ pub(super) fn fetch_daemon_snapshot(endpoint: &str, range: StatsRange) -> Studio
         beam_width: cfg_obj["beam_width"].as_u64().unwrap_or(4).clamp(2, 8) as u8,
         input_scheme: non_empty_str(status, "input_scheme").unwrap_or_else(|| "full_pinyin".into()),
         app_modes: fetch_app_modes(endpoint),
+        extended: parse_extended_config(cfg_obj),
     };
     if config.app_modes.is_empty()
         && let Some(overrides) = cfg_obj["app_mode_overrides"].as_object()
@@ -69,6 +74,33 @@ pub(super) fn fetch_daemon_snapshot(endpoint: &str, range: StatsRange) -> Studio
     packs.extend(parse_packs(&raw["rule_packs"]["packs"], ExtensionPackKind::Rule));
 
     let daemon_diag = ipc::call_rpc(endpoint, &json!({"type": "diagnostics"}), IPC_SHORT).ok();
+    let app_modes_resp = ipc::call_rpc(endpoint, &json!({"type": "list_app_modes"}), IPC_SHORT).ok();
+    let custom_km_resp =
+        ipc::call_rpc(endpoint, &json!({"type": "get_custom_keymap"}), IPC_SHORT).ok();
+    let raw_phrases = fetch_raw_user_phrases(endpoint);
+    let user_phrases: Vec<UserPhraseEntry> = raw_phrases
+        .iter()
+        .map(|p| UserPhraseEntry {
+            code: p.code.clone(),
+            text: p.text.clone(),
+            weight: p.weight.max(0) as u32,
+        })
+        .collect();
+    let user_phrases_full: Vec<FullUserPhraseEntry> = raw_phrases
+        .into_iter()
+        .map(|p| FullUserPhraseEntry {
+            id: p.id,
+            code: p.code,
+            text: p.text,
+            weight: p.weight,
+            scheme_filter: p.scheme_filter,
+            enabled: p.enabled,
+        })
+        .collect();
+    let mut stats = fetch_stats(endpoint, range);
+    stats.stats_paused = config.privacy_mode || !config.extended.stats_enabled;
+    let studio_ver = env!("OTOHA_BUILD_VERSION");
+    let version_mismatch = !runtime_version.is_empty() && runtime_version != studio_ver;
 
     StudioSnapshot {
         runtime_online: true,
@@ -81,10 +113,24 @@ pub(super) fn fetch_daemon_snapshot(endpoint: &str, range: StatsRange) -> Studio
         packs,
         updater: Default::default(),
         schemes: parse_schemes(&raw["schemes"]["schemes"]),
-        user_phrases: fetch_user_phrases(endpoint),
+        user_phrases,
         learned_phrases: fetch_learned_phrases(endpoint),
-        stats: fetch_stats(endpoint, range),
+        stats,
         diagnostics: build_diagnostics(endpoint, true, &runtime_version, daemon_diag.as_ref()),
+        runtime_version,
+        version_mismatch,
+        observed_app_modes: app_modes_resp
+            .as_ref()
+            .map(parse_observed_app_modes)
+            .unwrap_or_default(),
+        custom_keymap: custom_km_resp.as_ref().and_then(parse_custom_keymap),
+        lexicon_info: parse_lexicon_info(&status["lexicon"]),
+        learning_status: parse_learning_status(&raw["learning"])
+            .or_else(|| parse_learning_status(&status["learning"])),
+        user_phrases_full,
+        orp_details: parse_orp_details(&raw["rule_packs"]["packs"]),
+        updater_ext: Default::default(),
+        last_export_content: None,
     }
 }
 

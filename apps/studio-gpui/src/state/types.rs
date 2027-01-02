@@ -7,9 +7,14 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::types_catalog::{OrpPackDetail, UpdaterExtendedSummary};
 use super::types_ext::{
     ExtensionPackSummary, LearnedPhraseEntry, SaePatchSummary, SchemeSummary, StatsSnapshot,
     UpdaterSnapshot, UserPhraseEntry,
+};
+use super::types_runtime::{
+    AppModeEntrySummary, CustomKeymapSummary, ExtendedConfigSummary, FullUserPhraseEntry,
+    LearningStatusSummary, LexiconInfoSummary,
 };
 
 /// 返回输入方案 ID 对应的中文显示名称。
@@ -105,7 +110,7 @@ pub struct AppModeRule {
 }
 
 /// 偏好设置页与托盘共享的核心配置摘要。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StudioConfigSummary {
     /// 神经整句推理总开关。
     pub enabled: bool,
@@ -125,6 +130,9 @@ pub struct StudioConfigSummary {
     pub input_scheme: String,
     /// 应用模式覆盖规则表。
     pub app_modes: Vec<AppModeRule>,
+    /// 完整扩展运行时配置（标点、矩阵、模糊音、高级解码、9 项快捷工具等）。
+    #[serde(default)]
+    pub extended: ExtendedConfigSummary,
 }
 
 impl Default for StudioConfigSummary {
@@ -139,6 +147,7 @@ impl Default for StudioConfigSummary {
             beam_width: 4,
             input_scheme: "full_pinyin".to_owned(),
             app_modes: Vec::new(),
+            extended: ExtendedConfigSummary::default(),
         }
     }
 }
@@ -174,6 +183,36 @@ pub struct StudioSnapshot {
     pub stats: StatsSnapshot,
     /// 最近一次系统诊断结果。
     pub diagnostics: DiagnosticReport,
+    /// 后台守护进程版本号（离线时为空）。
+    #[serde(default)]
+    pub runtime_version: String,
+    /// 守护进程版本与 Studio 版本是否失配（仅在线时有效）。
+    #[serde(default)]
+    pub version_mismatch: bool,
+    /// 已观测与手动钉选的完整应用初始模式清单。
+    #[serde(default)]
+    pub observed_app_modes: Vec<AppModeEntrySummary>,
+    /// 完整 27 键自定义双拼定义。
+    #[serde(default)]
+    pub custom_keymap: Option<CustomKeymapSummary>,
+    /// 内置经典 OLEX 词库详情。
+    #[serde(default)]
+    pub lexicon_info: Option<LexiconInfoSummary>,
+    /// 本地自学习 SQLite 库状态摘要。
+    #[serde(default)]
+    pub learning_status: Option<LearningStatusSummary>,
+    /// 完整用户自定义短语列表（含 ID、权重、方案过滤、单条启停）。
+    #[serde(default)]
+    pub user_phrases_full: Vec<FullUserPhraseEntry>,
+    /// 已安装 ORP 规则包的动态参数定义、生效值与熔断状态。
+    #[serde(default)]
+    pub orp_details: Vec<OrpPackDetail>,
+    /// 更新中心扩展状态（在线模型/包目录、OpenPGP 验签、公告、历史版本、心跳预览）。
+    #[serde(default)]
+    pub updater_ext: UpdaterExtendedSummary,
+    /// 最近一次统计脱敏导出文本（JSON 或 CSV）。
+    #[serde(default)]
+    pub last_export_content: Option<String>,
 }
 
 impl StudioSnapshot {

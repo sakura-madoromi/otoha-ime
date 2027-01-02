@@ -44,6 +44,27 @@ pub struct ExtensionPackSummary {
     pub enabled: bool,
     /// 包含词条或规则条目数。
     pub entry_count: u32,
+    /// 叠加执行优先级序号（启用时有效，越小越优先）。
+    #[serde(default)]
+    pub order_index: Option<u32>,
+    /// 简短描述。
+    #[serde(default)]
+    pub description: String,
+    /// 词库角色（OLP 专用，如 `"domain"` / `"patch"`）。
+    #[serde(default)]
+    pub role: String,
+    /// 包文件体积（字节）。
+    #[serde(default)]
+    pub size_bytes: u64,
+    /// 完整性校验是否通过。
+    #[serde(default)]
+    pub valid: bool,
+    /// 可选校验或加载错误描述。
+    #[serde(default)]
+    pub error: Option<String>,
+    /// 是否存在已触发熔断的 ORP 脚本。
+    #[serde(default)]
+    pub has_tripped_script: bool,
 }
 
 /// 在线更新发布通道。
@@ -288,4 +309,13 @@ pub struct StatsSnapshot {
     pub model_distribution: Vec<DistributionItem>,
     /// 候选来源（神经整句 / 自定义短语 / 自学习 / 基础词库）分布。
     pub source_distribution: Vec<DistributionItem>,
+    /// 平均输入速度（字符/分钟）。
+    #[serde(default)]
+    pub cpm: f32,
+    /// P95 神经推理延迟（毫秒）。
+    #[serde(default)]
+    pub p95_latency_ms: f32,
+    /// 统计当前是否因隐私模式或关闭 `stats_enabled` 而暂停。
+    #[serde(default)]
+    pub stats_paused: bool,
 }

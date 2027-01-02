@@ -58,6 +58,7 @@ impl StudioBackend for MemoryBackend {
                 | StudioAction::ApplyStagedAppUpdate
                 | StudioAction::UnpinModel
                 | StudioAction::SetStatsRange(_)
+                | StudioAction::Ext(_)
         );
         if needs_runtime && !snap.runtime_online {
             bail!("OtohaRuntime 当前离线，无法写入配置");
@@ -246,6 +247,7 @@ fn apply_action_inner(snap: &mut StudioSnapshot, action: &StudioAction) -> Resul
         StudioAction::RemoveAppMode(app_id) => {
             snap.config.app_modes.retain(|r| r.app_id != *app_id);
         }
+        StudioAction::Ext(ext) => super::memory_actions_ext::apply_ext_action(snap, ext)?,
     }
     Ok(())
 }

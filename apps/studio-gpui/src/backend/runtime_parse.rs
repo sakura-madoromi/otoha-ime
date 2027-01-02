@@ -14,7 +14,7 @@ use super::runtime_metrics::{parse_learned_entries, parse_stats_report};
 use crate::state::{
     AppModeRule, DiagnosticCheck, DiagnosticReport, DiagnosticSeverity, ExtensionPackKind,
     ExtensionPackSummary, KeyCapMeta, LearnedPhraseEntry, ModelSummary, SaePatchSummary,
-    SchemeSummary, StatsRange, StatsSnapshot, StudioSnapshot, UserPhraseEntry,
+    SchemeSummary, StatsRange, StatsSnapshot, StudioSnapshot,
 };
 
 const IPC_SHORT: Duration = Duration::from_secs(4);
@@ -118,9 +118,14 @@ pub(super) fn parse_sae_patches(val: &Value) -> Vec<SaePatchSummary> {
             arr.iter()
                 .filter_map(|p| {
                     let id = p["patch_id"].as_str()?.to_owned();
-                    let bytes = p["file_size_bytes"].as_u64().unwrap_or(0);
+                    let bytes = p["size_bytes"]
+                        .as_u64()
+                        .or_else(|| p["file_size_bytes"].as_u64())
+                        .unwrap_or(0);
                     Some(SaePatchSummary {
-                        name: non_empty_str(p, "display_name").unwrap_or_else(|| id.clone()),
+                        name: non_empty_str(p, "patch_name")
+                            .or_else(|| non_empty_str(p, "display_name"))
+                            .unwrap_or_else(|| id.clone()),
                         id,
                         target_model_id: str_field(p, "model_id"),
                         active: bool_field(p, "active", false),
@@ -139,13 +144,26 @@ pub(super) fn parse_packs(val: &Value, kind: ExtensionPackKind) -> Vec<Extension
             arr.iter()
                 .filter_map(|p| {
                     let id = p[id_key].as_str()?.to_owned();
+                    let has_tripped = p["health"]
+                        .as_array()
+                        .is_some_and(|hs| hs.iter().any(|h| bool_field(h, "tripped", false)));
                     Some(ExtensionPackSummary {
                         name: non_empty_str(p, "display_name").unwrap_or_else(|| id.clone()),
                         id,
                         kind,
                         version: non_empty_str(p, "version").unwrap_or_else(|| "1.0".into()),
                         enabled: bool_field(p, "enabled", false),
-                        entry_count: p["entry_count"].as_u64().unwrap_or(0) as u32,
+                        entry_count: p["entry_count"]
+                            .as_u64()
+                            .or_else(|| p["script_count"].as_u64())
+                            .unwrap_or(0) as u32,
+                        order_index: p["order_index"].as_u64().map(|v| v as u32),
+                        description: str_field(p, "description"),
+                        role: str_field(p, "role"),
+                        size_bytes: p["size_bytes"].as_u64().unwrap_or(0),
+                        valid: bool_field(p, "valid", true),
+                        error: non_empty_str(p, "error"),
+                        has_tripped_script: has_tripped,
                     })
                 })
                 .collect()
@@ -223,17 +241,6 @@ pub(super) fn fetch_raw_user_phrases(endpoint: &str) -> Vec<UserPhrase> {
         .ok()
         .and_then(|v| serde_json::from_value(v["phrases"].clone()).ok())
         .unwrap_or_default()
-}
-
-pub(super) fn fetch_user_phrases(endpoint: &str) -> Vec<UserPhraseEntry> {
-    fetch_raw_user_phrases(endpoint)
-        .into_iter()
-        .map(|p| UserPhraseEntry {
-            code: p.code,
-            text: p.text,
-            weight: p.weight.max(0) as u32,
-        })
-        .collect()
 }
 
 pub(super) fn fetch_learned_phrases(endpoint: &str) -> Vec<LearnedPhraseEntry> {

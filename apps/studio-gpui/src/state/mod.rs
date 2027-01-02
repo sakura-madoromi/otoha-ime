@@ -6,28 +6,45 @@
 //! - `StudioBackend`：解耦 `otoha-host` / `otoha-updater` 真实后端与测试桩 `MemoryBackend`；
 //! - `StudioState`：维护路由、快照、界面偏好、局部 UI 状态与轻提示。
 
+pub mod actions_ext;
+#[cfg(test)]
+mod memory_actions_ext;
 #[cfg(test)]
 pub mod memory_backend;
 #[cfg(test)]
 mod memory_fixtures;
 pub mod prefs;
+#[cfg(test)]
+mod stage3_tests;
 pub mod types;
+pub mod types_catalog;
 pub mod types_ext;
+pub mod types_runtime;
 
 use anyhow::Result;
 use otoha_fluent::ToastTone;
 use serde::{Deserialize, Serialize};
 
 use crate::platform::TrayAction;
+pub use actions_ext::{ExtendedConfigPatch, FluentUiPrefsPatch, StudioActionExt};
 use prefs::StudioUiPrefs;
 pub use types::{
     AppModeRule, DiagnosticCheck, DiagnosticReport, DiagnosticSeverity, ModelSummary,
     StudioConfigSummary, StudioSnapshot, scheme_display_name,
 };
+pub use types_catalog::{
+    AnnouncementSummary, AppReleaseHistoryItem, OnlineModelEntry, OnlinePackEntry, OrpPackDetail,
+    OrpScriptHealth, OrpSettingSchema, TelemetryPreviewSummary, UpdaterExtendedSummary,
+};
 pub use types_ext::{
     DailyTrendPoint, DistributionItem, ExtensionPackKind, ExtensionPackSummary, KeyCapMeta,
     LearnedPhraseEntry, LexiconTab, SaePatchSummary, SchemeSummary, StatsRange, StatsSnapshot,
     UpdateChannel, UpdaterProgress, UpdaterSnapshot, UserPhraseEntry,
+};
+pub use types_runtime::{
+    AppModeEntrySummary, CustomKeymapSummary, DEFAULT_PUNCT_AUTO_COMMIT_KEYS,
+    ExtendedConfigSummary, FUZZY_PINYIN_PAIRS, FullUserPhraseEntry, LearningStatusSummary,
+    LexiconInfoSummary, ToolsConfigSummary,
 };
 
 /// Otoha Studio 一级功能视图路由。
@@ -184,6 +201,8 @@ pub enum StudioAction {
     RemoveAppMode(String),
     /// 重启后台 `otoha-runtime` 守护进程。
     RestartRuntime,
+    /// Stage 3 扩展业务指令（完整偏好、方案、矩阵、模型/扩展包、词库、更新与导出）。
+    Ext(Box<StudioActionExt>),
 }
 
 /// 顶部或底部轻提示横幅状态。
@@ -270,6 +289,13 @@ impl StudioState {
 
     /// 执行后端业务动作并同步更新本地快照与轻提示。
     pub fn dispatch(&mut self, backend: &dyn StudioBackend, action: StudioAction) {
+        if let StudioAction::Ext(ref ext) = action
+            && let StudioActionExt::UpdateFluentUiPrefs(patch) = ext.as_ref()
+        {
+            patch.apply_to(&mut self.prefs);
+            self.toast = Some(StudioToast { message: "流畅候选框偏好已更新".into(), tone: ToastTone::Info });
+            return;
+        }
         let result = match &action {
             StudioAction::Refresh => backend.fetch_snapshot(),
             StudioAction::RestartRuntime => backend.restart_runtime(),
@@ -285,10 +311,7 @@ impl StudioState {
                 }
             }
             Err(err) => {
-                self.toast = Some(StudioToast {
-                    message: format!("操作失败：{err}"),
-                    tone: ToastTone::Error,
-                });
+                self.toast = Some(StudioToast { message: format!("操作失败：{err}"), tone: ToastTone::Error });
             }
         }
     }
@@ -299,12 +322,8 @@ impl StudioState {
         let action = match tray_action {
             TrayAction::TogglePrivacy => StudioAction::SetPrivacyMode(!cfg.privacy_mode),
             TrayAction::ToggleEnabled => StudioAction::SetEnabled(!cfg.enabled),
-            TrayAction::TogglePartialCompletion => {
-                StudioAction::SetPartialCompletion(!cfg.partial_completion_enabled)
-            }
-            TrayAction::ToggleTraditional => {
-                StudioAction::SetTraditional(!cfg.traditional_chinese)
-            }
+            TrayAction::TogglePartialCompletion => StudioAction::SetPartialCompletion(!cfg.partial_completion_enabled),
+            TrayAction::ToggleTraditional => StudioAction::SetTraditional(!cfg.traditional_chinese),
             TrayAction::SwitchScheme(id) => StudioAction::SetInputScheme(id),
             TrayAction::SwitchModel(id) => StudioAction::SwitchModel(id),
             TrayAction::RestartRuntime => StudioAction::RestartRuntime,

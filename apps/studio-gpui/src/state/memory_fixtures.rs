@@ -64,6 +64,13 @@ pub(super) fn build_online_snapshot() -> StudioSnapshot {
                 version: "2026.12".to_owned(),
                 enabled: true,
                 entry_count: 68_400,
+                order_index: Some(0),
+                description: "通用高频中文词库包".to_owned(),
+                role: "base".to_owned(),
+                size_bytes: 2_400_000,
+                valid: true,
+                error: None,
+                has_tripped_script: false,
             },
             ExtensionPackSummary {
                 id: "olp-dev-en-zh".to_owned(),
@@ -72,6 +79,13 @@ pub(super) fn build_online_snapshot() -> StudioSnapshot {
                 version: "2026.11".to_owned(),
                 enabled: true,
                 entry_count: 14_200,
+                order_index: Some(1),
+                description: "常见开发术语与命令".to_owned(),
+                role: "domain".to_owned(),
+                size_bytes: 640_000,
+                valid: true,
+                error: None,
+                has_tripped_script: false,
             },
             ExtensionPackSummary {
                 id: "orp-punct-smart".to_owned(),
@@ -80,6 +94,13 @@ pub(super) fn build_online_snapshot() -> StudioSnapshot {
                 version: "1.2.0".to_owned(),
                 enabled: true,
                 entry_count: 42,
+                order_index: Some(0),
+                description: "智能标点与日期宏脚本".to_owned(),
+                role: String::new(),
+                size_bytes: 48_000,
+                valid: true,
+                error: None,
+                has_tripped_script: false,
             },
         ],
         updater: UpdaterSnapshot {
@@ -144,6 +165,7 @@ pub(super) fn build_online_snapshot() -> StudioSnapshot {
                 },
             ],
         },
+        ..StudioSnapshot::default()
     }
 }
 
@@ -209,6 +231,9 @@ pub(super) fn stats_for_range(range: StatsRange) -> StatsSnapshot {
             DistributionItem { label: "自定义短语".to_owned(), count: 190 * scale, ratio: 0.08 },
             DistributionItem { label: "基础词库".to_owned(), count: 70 * scale, ratio: 0.03 },
         ],
+        cpm: 46.5,
+        p95_latency_ms: 14.2,
+        stats_paused: false,
     }
 }
 

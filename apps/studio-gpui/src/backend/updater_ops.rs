@@ -14,7 +14,10 @@ use otoha_updater::{
     poller::UpdaterHostCallbacks,
 };
 
-use crate::state::{StudioAction, UpdateChannel, UpdaterProgress, UpdaterSnapshot};
+use crate::state::{
+    ExtensionPackKind, StudioAction, StudioActionExt, UpdateChannel, UpdaterProgress,
+    UpdaterSnapshot,
+};
 
 /// 将 `otoha-updater` 完整状态快照映射为 Studio 视图强类型 `UpdaterSnapshot`。
 pub(super) fn map_updater_snapshot(
@@ -73,12 +76,10 @@ pub(super) fn apply_updater_action(
                 auto_update_model: None,
             })?;
             host.sync_updater_config(&updater.current_updater_config());
-            Ok(())
         }
         StudioAction::CheckUpdatesNow => {
             let (model_id, runtime_ver) = host.runtime_identity();
             tokio_rt.block_on(updater.check_now(&model_id, &runtime_ver, true))?;
-            Ok(())
         }
         StudioAction::UpdateUpdaterSettings {
             channel,
@@ -94,7 +95,6 @@ pub(super) fn apply_updater_action(
                 ..UpdaterSettingsPatch::default()
             })?;
             host.sync_updater_config(&updater.current_updater_config());
-            Ok(())
         }
         StudioAction::DownloadLatestModel => {
             let snap = updater.snapshot();
@@ -104,16 +104,7 @@ pub(super) fn apply_updater_action(
                 .map(|c| c.models.preferred_model_id.clone())
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| anyhow!("请先检查更新以获取最新签名目录"))?;
-            let (_, runtime_ver) = host.runtime_identity();
-            let (_entry, omp_path, _guard) = tokio_rt.block_on(
-                updater.download_model_to_cache(&model_id, &runtime_ver, |ev| {
-                    updater.publish_progress(ev);
-                }),
-            )?;
-            updater.clear_progress();
-            let (prev, new_id) = host.import_and_switch_model(&omp_path)?;
-            updater.record_auto_model_swap(prev, &new_id);
-            Ok(())
+            download_and_switch_model(tokio_rt, updater, &host, &model_id)?;
         }
         StudioAction::RollbackModel => {
             let prev = updater
@@ -121,12 +112,10 @@ pub(super) fn apply_updater_action(
                 .ok_or_else(|| anyhow!("没有可回滚的历史模型槽位"))?;
             let _ = host.switch_model(&prev)?;
             updater.note_manual_model_switch(&prev);
-            Ok(())
         }
         StudioAction::UnpinModel => {
             updater.unpin_model()?;
             host.sync_updater_config(&updater.current_updater_config());
-            Ok(())
         }
         StudioAction::DownloadAppUpdate => {
             let snap = updater.snapshot();
@@ -139,7 +128,6 @@ pub(super) fn apply_updater_action(
                 updater.publish_progress(ev);
             }))?;
             updater.clear_progress();
-            Ok(())
         }
         StudioAction::ApplyStagedAppUpdate => {
             let snap = updater.snapshot();
@@ -165,8 +153,82 @@ pub(super) fn apply_updater_action(
             };
             let _ = apply_linux_bundle(&opts)?;
             let _ = updater.clear_staged_app_update(Some(&staged_ver));
-            Ok(())
         }
+        StudioAction::Ext(ext) => apply_updater_ext_action(tokio_rt, updater, &host, ext)?,
         _ => bail!("非更新中心动作无法路由至 updater_ops"),
     }
+    Ok(())
+}
+
+fn apply_updater_ext_action(
+    tokio_rt: &tokio::runtime::Runtime,
+    updater: &Arc<UpdaterService>,
+    host: &Arc<DaemonIpcUpdaterHost>,
+    ext: &StudioActionExt,
+) -> Result<()> {
+    match ext {
+        StudioActionExt::DownloadOnlineModel(model_id) => {
+            download_and_switch_model(tokio_rt, updater, host, model_id)?;
+        }
+        StudioActionExt::DownloadOnlinePack { kind, id } => {
+            let (_, runtime_ver) = host.runtime_identity();
+            if *kind == ExtensionPackKind::Lexicon {
+                let (_e, path, _g) = tokio_rt.block_on(
+                    updater.download_lexicon_to_cache(id, &runtime_ver, |ev| {
+                        updater.publish_progress(ev);
+                    }),
+                )?;
+                updater.clear_progress();
+                let _ = host.import_lexicon_file(&path, true)?;
+            } else {
+                let (_e, path, _g) = tokio_rt.block_on(
+                    updater.download_rule_to_cache(id, &runtime_ver, |ev| {
+                        updater.publish_progress(ev);
+                    }),
+                )?;
+                updater.clear_progress();
+                let _ = host.import_rule_file(&path, true)?;
+            }
+        }
+        StudioActionExt::SetOfflineMode(offline) => {
+            updater.update_settings(UpdaterSettingsPatch {
+                update_check_enabled: Some(!*offline),
+                telemetry_enabled: if *offline { Some(false) } else { None },
+                ..UpdaterSettingsPatch::default()
+            })?;
+            host.sync_updater_config(&updater.current_updater_config());
+        }
+        StudioActionExt::SetAutoUpdatePacks(v) => {
+            updater.update_settings(UpdaterSettingsPatch {
+                auto_update_packs: Some(*v),
+                ..UpdaterSettingsPatch::default()
+            })?;
+            host.sync_updater_config(&updater.current_updater_config());
+        }
+        StudioActionExt::DismissAnnouncement(id) => {
+            updater.dismiss_announcement(id)?;
+        }
+        StudioActionExt::ResetTelemetryId => {
+            updater.reset_telemetry_id()?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn download_and_switch_model(
+    tokio_rt: &tokio::runtime::Runtime,
+    updater: &Arc<UpdaterService>,
+    host: &Arc<DaemonIpcUpdaterHost>,
+    model_id: &str,
+) -> Result<()> {
+    let (_, runtime_ver) = host.runtime_identity();
+    let (_entry, omp_path, _guard) =
+        tokio_rt.block_on(updater.download_model_to_cache(model_id, &runtime_ver, |ev| {
+            updater.publish_progress(ev);
+        }))?;
+    updater.clear_progress();
+    let (prev, new_id) = host.import_and_switch_model(&omp_path)?;
+    updater.record_auto_model_swap(prev, &new_id);
+    Ok(())
 }

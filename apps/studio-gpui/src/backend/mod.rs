@@ -8,11 +8,17 @@
 //! - `poller`：无窗托盘常驻期间运行的 6 小时轻量后台更新轮询线程（严格受隐私授权门控）。
 
 pub mod poller;
+mod runtime_config_ext;
+#[cfg(test)]
+mod runtime_config_tests;
+mod runtime_ext_rpc;
 mod runtime_metrics;
 mod runtime_parse;
 #[cfg(test)]
 mod runtime_parse_tests;
+mod runtime_patch_json;
 mod runtime_rpc;
+mod updater_catalog;
 mod updater_ops;
 
 use std::sync::{Arc, Mutex};
@@ -21,7 +27,7 @@ use anyhow::{Context, Result};
 use otoha_host::service;
 use otoha_updater::{UpdaterService, ipc_host::DaemonIpcUpdaterHost};
 
-use crate::state::{StatsRange, StudioAction, StudioBackend, StudioSnapshot};
+use crate::state::{StatsRange, StudioAction, StudioActionExt, StudioBackend, StudioSnapshot};
 
 /// 对接本机 `otoha-host` 与 `otoha-updater` 的真实控制面后端实现。
 pub struct LinuxRuntimeBackend {
@@ -30,6 +36,7 @@ pub struct LinuxRuntimeBackend {
     updater: Arc<UpdaterService>,
     tokio_rt: Arc<tokio::runtime::Runtime>,
     stats_range: Mutex<StatsRange>,
+    last_export_content: Mutex<Option<String>>,
 }
 
 impl LinuxRuntimeBackend {
@@ -55,6 +62,7 @@ impl LinuxRuntimeBackend {
             updater,
             tokio_rt,
             stats_range: Mutex::new(StatsRange::Days7),
+            last_export_content: Mutex::new(None),
         })
     }
 
@@ -92,6 +100,13 @@ impl StudioBackend for LinuxRuntimeBackend {
         let mut snap = runtime_rpc::fetch_daemon_snapshot(&self.endpoint, range);
         let upd_snap = self.updater.snapshot();
         snap.updater = updater_ops::map_updater_snapshot(&upd_snap, &self.updater);
+        snap.updater_ext = updater_catalog::map_updater_extended(
+            &upd_snap,
+            &self.updater,
+            snap.active_model_id.as_deref().unwrap_or(""),
+            &snap.runtime_version,
+        );
+        snap.last_export_content = self.last_export_content.lock().unwrap().clone();
         snap.available_update_version = upd_snap
             .app_update_available
             .then(|| {
@@ -129,6 +144,23 @@ impl StudioBackend for LinuxRuntimeBackend {
                 runtime_rpc::apply_daemon_action(&self.endpoint, action)?;
                 self.updater.note_manual_model_switch(model_id);
             }
+            StudioAction::Ext(ext) => {
+                if is_updater_ext(ext) {
+                    updater_ops::apply_updater_action(
+                        &self.tokio_rt,
+                        &self.updater,
+                        self.ipc_host(),
+                        &self.endpoint,
+                        action,
+                    )?;
+                } else if let Some(exported) = runtime_ext_rpc::apply_ext_daemon_action(
+                    &self.endpoint,
+                    ext,
+                    self.current_stats_range(),
+                )? {
+                    *self.last_export_content.lock().unwrap() = Some(exported);
+                }
+            }
             _ => {
                 runtime_rpc::apply_daemon_action(&self.endpoint, action)?;
             }
@@ -140,4 +172,16 @@ impl StudioBackend for LinuxRuntimeBackend {
         let _ = service::restart_runtime(&self.endpoint)?;
         self.fetch_snapshot()
     }
+}
+
+fn is_updater_ext(ext: &StudioActionExt) -> bool {
+    matches!(
+        ext,
+        StudioActionExt::DownloadOnlineModel(_)
+            | StudioActionExt::DownloadOnlinePack { .. }
+            | StudioActionExt::SetOfflineMode(_)
+            | StudioActionExt::SetAutoUpdatePacks(_)
+            | StudioActionExt::DismissAnnouncement(_)
+            | StudioActionExt::ResetTelemetryId
+    )
 }
