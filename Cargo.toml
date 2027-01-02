@@ -11,6 +11,7 @@ members = [
     "crates/control/otoha-updater",
     "crates/control/otoha-cli",
     "crates/ui/otoha-fluent",
+    "apps/studio-gpui",
     "apps/studio/src-tauri",
 ]
 

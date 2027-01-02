@@ -120,6 +120,7 @@ for crate_toml in [
     "crates/control/otoha-updater/Cargo.toml",
     "crates/control/otoha-cli/Cargo.toml",
     "crates/ui/otoha-fluent/Cargo.toml",
+    "apps/studio-gpui/Cargo.toml",
     "apps/studio/src-tauri/Cargo.toml",
 ]:
     txt = read_text(crate_toml)

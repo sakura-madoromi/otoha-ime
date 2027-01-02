@@ -32,6 +32,28 @@ jobs:
           cargo test --locked -p otoha-protocol --features ts-export export_studio_ts_types
           git diff --exit-code apps/studio/src/types/generated.ts
 
+  studio-gpui-linux:
+    name: Otoha Studio GPUI & otoha-fluent Tests, Clippy & Rustdoc (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install GPUI Linux lightweight build libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libxcb1-dev libxcb-xkb-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig-dev libfreetype-dev
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Run otoha-fluent & otoha-studio-gpui tests
+        run: cargo test --locked -p otoha-fluent -p otoha-studio-gpui
+      - name: Run otoha-fluent & otoha-studio-gpui clippy
+        run: cargo clippy --locked --all-targets -p otoha-fluent -p otoha-studio-gpui -- -D warnings
+      - name: Verify zero rustdoc warnings on otoha-fluent & otoha-studio-gpui
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --locked --no-deps -p otoha-fluent -p otoha-studio-gpui
+
   studio-frontend-and-rust:
     name: Otoha Studio Frontend & Tauri Tests (Linux)
     runs-on: ubuntu-latest

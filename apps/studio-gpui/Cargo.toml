@@ -1,0 +1,30 @@
+[package]
+name = "otoha-studio-gpui"
+version.workspace = true
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "Otoha Studio native desktop control plane built on GPUI 0.3 and otoha-fluent"
+
+[lib]
+name = "otoha_studio_gpui"
+path = "src/lib.rs"
+
+[[bin]]
+name = "otoha-studio-gpui"
+path = "src/main.rs"
+
+[dependencies]
+otoha-fluent = { path = "../../crates/ui/otoha-fluent" }
+otoha-protocol = { path = "../../crates/core/otoha-protocol" }
+otoha-host = { path = "../../crates/control/otoha-host" }
+otoha-updater = { path = "../../crates/control/otoha-updater" }
+gpui = "0.3.0"
+gpui_platform = { version = "0.3.0", features = ["wayland", "x11", "font-kit"] }
+async-channel = "2.5"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+anyhow = "1.0"
+tokio = { version = "1", features = ["rt-multi-thread", "time"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ksni = { version = "0.4.1", default-features = false, features = ["blocking", "zruntime"] }

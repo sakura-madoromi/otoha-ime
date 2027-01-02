@@ -2,7 +2,7 @@
 
 本文件是 Otoha IME 仓库的**单页活文档**，用于快速定位 5 层 crate 职责、零网络边界、核心契约与架构不变量。调整模块边界或跨进程协议时须同步更新本页。
 
-> **演进过渡说明**：仓库正按分阶段路线收敛至目标架构——Phase 0 完成 5 层目录与 crate 命名重组；Phase 1 将 `otoha-updater` 从 `otoha-daemon` 剥离以正式实现推理守护进程 100% 离线零网络；Phase 2–4 建设纯 Rust GPUI 版 Otoha Studio（`crates/ui/otoha-fluent` + `apps/studio-gpui`）并逐步替代过渡期暂留的 Tauri + Vue 实现。
+> **演进说明**：仓库已完成 5 层 crate 重组、`otoha-daemon` 彻底离线零网络化，以及纯 Rust GPUI 版 Otoha Studio（`crates/ui/otoha-fluent` + `apps/studio-gpui`）在 Linux 官方发版链路的正式切流；旧 `apps/studio` 暂留供 Windows 社区脚本过渡。
 
 ---
 
@@ -32,8 +32,8 @@ flowchart TB
     end
 
     subgraph Ui["5. ui/ & apps/（桌面控件与控制面板）"]
-        FLU["otoha-fluent（Phase 2 新增）\n纯 GPUI Fluent 2 控件库（零网络）"]
-        STU["otoha-studio（目标 GPUI / 过渡期 Tauri）\n单实例 + 托盘 + 直连控制面与更新器"]
+        FLU["otoha-fluent（零网络、零 #[cfg(target_os)]）\n纯 GPUI 0.3 Fluent 2 极简控件库"]
+        STU["otoha-studio-gpui（Linux 官方主力 / 暂留旧 Tauri）\n单实例 + ksni 托盘 + 6h 轮询 + 直连控制面与更新器"]
     end
 
     FC["frontends/fcitx5 & frontends/fcitx5-ui（Linux 官方主力）"]
@@ -69,8 +69,8 @@ flowchart TB
 | `control` | `crates/control/otoha-host` | `otoha-host`（原 `otoha-svc`） | Rust lib | 本机 IPC 客户端、二进制定位、体检与 `PlatformHost` 适配缝；**强制零网络、零 `pgp`** |
 | `control` | `crates/control/otoha-updater` | `otoha-updater` | Rust lib | **全仓唯一含网络/TLS/OpenPGP 验签依赖**：签名目录、离线验签、下载与原子安装切槽 |
 | `control` | `crates/control/otoha-cli` | `otoha-cli`（原 `otoha-ctl`） | `bin: otohactl` | 薄 CLI 壳，统一提供服务托管、诊断、便携包安装与更新 |
-| `ui` | `crates/ui/otoha-fluent` | `otoha-fluent`（Phase 2 新增） | Rust lib | 纯 GPUI Fluent 2 极简控件库；**强制零网络、零 `#[cfg(target_os)]`** |
-| `apps` | `apps/studio-gpui` / `apps/studio` | `otoha-studio` | `bin: otoha-studio` | 控制面板（Phase 2–3 新建 GPUI 版，Phase 4 正式切流替代旧 Tauri + Vue） |
+| `ui` | `crates/ui/otoha-fluent` | `otoha-fluent` | Rust lib | 纯 GPUI 0.3 Fluent 2 极简控件库；**强制零网络、零 `tokio`、零 `#[cfg(target_os)]`** |
+| `apps` | `apps/studio-gpui`（暂留 `apps/studio`） | `otoha-studio-gpui`（旧 `otoha-studio`） | `bin: otoha-studio` | 原生 GPUI 控制面板（Linux 发版主力：单实例 + `ksni` 无窗托盘 + 直连 `otoha-host` 与 `otoha-updater`） |
 | `frontends` | `frontends/fcitx5*`、`macos`、`windows-*` | C++ / Swift / C++ TSF | 平台输入法插件 | 官方仅维护 Linux `fcitx5` 与 `fcitx5-ui`；`macos` 与 `windows-tsf` 为社区维护前端 |
 
 ---
