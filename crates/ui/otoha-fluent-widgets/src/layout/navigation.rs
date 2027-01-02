@@ -173,7 +173,6 @@ where
             let hover_tint = theme.hover_tint;
             let active_tint = nav_active;
             let pressed_tint = nav_pressed;
-            let pressed_shadows = theme.pressed_btn_shadows();
             let hover_fg = theme.text;
             let icon_color = if is_active { theme.primary } else { theme.text_muted };
 
@@ -191,22 +190,15 @@ where
                 .line_height(relative(1.0))
                 .when(collapsed, |d| d.justify_center().px(px(0.0)))
                 .when(is_active, |d| {
-                    let shadows = pressed_shadows.clone();
                     d.bg(active_tint)
                         .text_color(theme.text)
                         .font_weight(FontWeight::MEDIUM)
-                        .active(move |s| s.top(px(1.0)).bg(pressed_tint).shadow(shadows).opacity(0.88))
+                        .active(move |s| s.bg(pressed_tint).opacity(0.92))
                 })
                 .when(!is_active, |d| {
                     d.text_color(theme.text_secondary)
                         .hover(move |s| s.bg(hover_tint).text_color(hover_fg))
-                        .active(move |s| {
-                            s.top(px(1.0))
-                                .bg(pressed_tint)
-                                .text_color(hover_fg)
-                                .shadow(pressed_shadows)
-                                .opacity(0.88)
-                        })
+                        .active(move |s| s.bg(pressed_tint).text_color(hover_fg).opacity(0.92))
                 })
                 .on_click(move |_ev, window, cx| {
                     cb(item_id.clone(), window, cx);

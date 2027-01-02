@@ -77,32 +77,21 @@ pub fn panel_interactive(theme: &FluentTheme) -> Div {
         .hover(move |style| style.border_color(hover_border).bg(hover_bg).shadow(hover_shadows))
 }
 
-/// 构造带完整悬停抬升与物理下压触感的可交互卡片（`Stateful<Div>`）。
+/// 构造带完整悬停抬升与克制按压反馈的可交互卡片（`Stateful<Div>`）。
 ///
 /// 适合方案选择卡、模型槽位卡等可点击卡片，可直接链式挂载 `.on_click(...)`；
-/// 按压时卡片下沉 `1px`、底部 `2px` 压边收薄为 `1px`、外投影塌陷并切入下沉表面底色。
+/// 保持标准 `1px` 边框与零位移，按压时仅收敛外投影并切入柔和下沉表面底色。
 pub fn panel_interactive_card(id: impl Into<ElementId>, theme: &FluentTheme) -> Stateful<Div> {
     let (hover_border, hover_bg) = (theme.border_strong, theme.bg_elevated);
     let hover_shadows = theme.card_shadows_hover();
-    let active_bg = theme.bg_sunken;
+    let (active_border, active_bg) = (theme.border, theme.bg_sunken);
     let active_shadows = theme.pressed_btn_shadows();
 
     panel_surface(theme)
         .id(id.into())
-        .relative()
-        .border_t_1()
-        .border_l_1()
-        .border_r_1()
-        .border_b_2()
         .cursor_pointer()
         .hover(move |s| s.border_color(hover_border).bg(hover_bg).shadow(hover_shadows))
-        .active(move |s| {
-            s.top(px(1.0))
-                .border_b_1()
-                .border_color(hover_border)
-                .bg(active_bg)
-                .shadow(active_shadows)
-        })
+        .active(move |s| s.border_color(active_border).bg(active_bg).shadow(active_shadows))
 }
 
 /// 构造下沉凹槽容器（`--c-bg-sunken`）。
@@ -150,10 +139,10 @@ pub fn keycap_surface(theme: &FluentTheme, active: bool) -> Div {
     }
 }
 
-/// 构造可交互双拼实体键帽按钮（机械键帽斜边 + 选中高亮 + `;` 警示色 + `2px` 实体下压行程）。
+/// 构造可交互双拼实体键帽按钮（克制键帽斜边 + 选中高亮 + `;` 警示色 + `1px` 轻快下压行程）。
 ///
-/// 常态具备 `3px` 机械键帽底唇与外投影；按压时底唇塌陷为 `1px`、整枚键帽下沉 `2px`
-/// 并切入深凹阴影，调用方可继续链式挂载 `.on_hover(...)` 与 `.on_click(...)`。
+/// 常态具备 `2px` 实体键帽底唇与柔和接地外投影；按压时底唇收薄为 `1px`、整枚键帽微沉 `1px`
+/// 并收敛外投影，调用方可继续链式挂载 `.on_hover(...)` 与 `.on_click(...)`。
 pub fn keycap_button(
     id: impl Into<ElementId>,
     active: bool,
@@ -166,7 +155,7 @@ pub fn keycap_button(
             theme.primary,
             theme.primary_bg,
             theme.primary,
-            theme.primary.opacity(0.24),
+            theme.primary.opacity(0.20),
             theme.primary_active,
         )
     } else if is_semicolon {
@@ -175,7 +164,7 @@ pub fn keycap_button(
             theme.warning.opacity(0.45),
             theme.warning_bg,
             theme.warning,
-            theme.warning.opacity(0.24),
+            theme.warning.opacity(0.20),
             theme.warning,
         )
     } else {
@@ -201,7 +190,7 @@ pub fn keycap_button(
         .border_t_1()
         .border_l_1()
         .border_r_1()
-        .border_b_3()
+        .border_b_2()
         .border_color(border)
         .bg(bg)
         .shadow(theme.keycap_shadows())
@@ -212,10 +201,8 @@ pub fn keycap_button(
         .cursor_pointer()
         .hover(move |s| s.bg(hover_bg).border_color(hover_border))
         .active(move |s| {
-            s.top(px(2.0))
+            s.top(px(1.0))
                 .border_b_1()
-                .pt(px(7.0))
-                .pb(px(4.0))
                 .bg(pressed_bg)
                 .border_color(pressed_border)
                 .shadow(pressed_shadows)
