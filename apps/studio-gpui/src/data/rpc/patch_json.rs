@@ -22,6 +22,10 @@ pub(crate) fn build_config_patch_json(endpoint: &str, patch: &ExtendedConfigPatc
             json!({ "double_pinyin_preedit_mode": v })
         }
         ExtendedConfigPatch::CandidateUnderline(v) => json!({ "candidate_underline": v }),
+        ExtendedConfigPatch::AdaptiveCandidateCount(v) => {
+            json!({ "adaptive_candidate_count": v })
+        }
+        ExtendedConfigPatch::TabBeamWidth(v) => json!({ "tab_beam_width": (*v).min(16) }),
         ExtendedConfigPatch::SentenceCycleKey(v) => json!({ "sentence_cycle_key": v }),
         ExtendedConfigPatch::SentenceCycleDiffBadge(v) => json!({ "sentence_cycle_diff_badge": v }),
         ExtendedConfigPatch::SentenceCycleHintMarginX100(v) => {

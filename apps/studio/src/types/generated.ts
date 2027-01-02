@@ -105,7 +105,7 @@ export type TraceKeyInfo = { fingerprint: string, primary_uid: string, encryptio
 
 export type TraceStatus = { enabled: boolean, active: boolean, paused_by_privacy: boolean, recipient_fingerprint: string, recipient_uid: string, recipient_key_alg: string, consented_at: string | null, consent_manifest_version: number, max_disk_mib: number, record_intermediate_composes: boolean, blocked_keyword_count: number, buffered_records: number, buffered_bytes: number, blocked_by_keyword_total: number, dropped_queue_full_total: number, written_records_total: number, disk_files: number, disk_bytes: number, storage_dir: string, last_flush_at?: string | null, last_error?: string | null, };
 
-export type RuntimeConfig = { enabled: boolean, active_model_id: string, 
+export type RuntimeConfig = { active_model_id: string, 
 /**
  * 当前活跃输入方案：`full_pinyin` | `flypy` | `zrm` | `mspy` | `sogou` | `abc` | `ziguang` | `jiajia` | `custom`
  */
@@ -114,6 +114,10 @@ input_scheme: string,
  * 束搜索宽度：`0` 表示自动跟随当前模型清单推荐值（清单缺省时回落 `5`），`1..=16` 为用户手动覆写。
  */
 beam_width: number, 
+/**
+ * Tab / 反引号轮换整句时的深搜束宽：`0` 表示关闭 Tab 深搜，`1..=16` 在首次按 Tab 时临时扩大束宽并放宽剪枝（默认 `10`）。
+ */
+tab_beam_width: number, 
 /**
  * 自适应 Beam 剪枝阈值（nats；`0.0` 表示关闭，推荐 `5.5`）：非末步时裁剪落后最优路径超过该阈值的分支。
  */
@@ -186,6 +190,10 @@ brace_punct_mode: BracePunctMode,
  * 候选栏每页显示的候选词个数（范围 `3..=9`，默认 `7`）
  */
 candidate_page_size: number, 
+/**
+ * 是否根据首选整句长度逐步精简同页其余候选词数量（上限仍受 `candidate_page_size` 约束，默认开启）
+ */
+adaptive_candidate_count: boolean, 
 /**
  * 双拼候选窗顶部预编辑显示风格：`expanded`（展开完整全拼，默认）| `compact`（紧凑双拼原码分段）
  */
@@ -287,7 +295,7 @@ active_sae_patches: Record<string, string>,
  */
 updater: UpdaterConfig, };
 
-export type ConfigPatch = { enabled?: boolean, input_scheme?: string, beam_width?: number, beam_prune_gap?: number, beam_prune_gap_auto?: boolean, max_segmentation_paths?: number, second_sentence_margin?: number, second_sentence_margin_auto?: boolean, max_word_candidates?: number, partial_completion_enabled?: boolean, abbr_pinyin_enabled?: boolean, fuzzy_pinyin_mask?: number, typo_1edit_enabled?: boolean, sentence_cycle_key?: "tab" | "grave" | "off", sentence_cycle_diff_badge?: boolean, sentence_cycle_hint_margin?: number, sentence_cycle_hint_delay_ms?: number, traditional_chinese?: boolean, punct_auto_commit?: boolean, punct_auto_commit_keys?: Array<string>, smart_number_punct?: boolean, comma_period_paging?: boolean, select_char_brackets?: boolean, brace_punct_mode?: BracePunctMode, candidate_page_size?: number, double_pinyin_preedit_mode?: "expanded" | "compact", candidate_underline?: boolean, chunk_grid_enabled?: boolean, chunk_grid_trigger_key?: "ctrl_down" | "tab" | "down" | "shift_tab" | "off", chunk_repredict_mode?: ChunkRepredictMode, chunk_low_margin_threshold?: number, auto_punct_enabled?: boolean, auto_punct_commit_key?: "ctrl_enter" | "shift_space" | "off", auto_punct_ghost_preview?: boolean, tools_enabled?: ToolsConfig, stats_enabled?: boolean, learning_enabled?: boolean, context_disambiguation_enabled?: boolean, privacy_mode?: boolean, auto_app_mode_enabled?: boolean, app_mode_overrides?: Record<string, "zh" | "en">, excluded_apps?: Array<string>, stats_excluded_apps?: Array<string>, trace_capture?: TraceCaptureConfigPatch, enabled_lexicon_packs?: Array<string>, enabled_rule_packs?: Array<string>, rule_pack_settings?: Record<string, Record<string, unknown>>, updater?: UpdaterConfigPatch, };
+export type ConfigPatch = { input_scheme?: string, beam_width?: number, tab_beam_width?: number, beam_prune_gap?: number, beam_prune_gap_auto?: boolean, max_segmentation_paths?: number, second_sentence_margin?: number, second_sentence_margin_auto?: boolean, max_word_candidates?: number, partial_completion_enabled?: boolean, abbr_pinyin_enabled?: boolean, fuzzy_pinyin_mask?: number, typo_1edit_enabled?: boolean, sentence_cycle_key?: "tab" | "grave" | "off", sentence_cycle_diff_badge?: boolean, sentence_cycle_hint_margin?: number, sentence_cycle_hint_delay_ms?: number, traditional_chinese?: boolean, punct_auto_commit?: boolean, punct_auto_commit_keys?: Array<string>, smart_number_punct?: boolean, comma_period_paging?: boolean, select_char_brackets?: boolean, brace_punct_mode?: BracePunctMode, candidate_page_size?: number, adaptive_candidate_count?: boolean, double_pinyin_preedit_mode?: "expanded" | "compact", candidate_underline?: boolean, chunk_grid_enabled?: boolean, chunk_grid_trigger_key?: "ctrl_down" | "tab" | "down" | "shift_tab" | "off", chunk_repredict_mode?: ChunkRepredictMode, chunk_low_margin_threshold?: number, auto_punct_enabled?: boolean, auto_punct_commit_key?: "ctrl_enter" | "shift_space" | "off", auto_punct_ghost_preview?: boolean, tools_enabled?: ToolsConfig, stats_enabled?: boolean, learning_enabled?: boolean, context_disambiguation_enabled?: boolean, privacy_mode?: boolean, auto_app_mode_enabled?: boolean, app_mode_overrides?: Record<string, "zh" | "en">, excluded_apps?: Array<string>, stats_excluded_apps?: Array<string>, trace_capture?: TraceCaptureConfigPatch, enabled_lexicon_packs?: Array<string>, enabled_rule_packs?: Array<string>, rule_pack_settings?: Record<string, Record<string, unknown>>, updater?: UpdaterConfigPatch, };
 
 export type LearnedEntry = { pinyin_key: string, word: string, abbr_key: string, explicit_count: number, default_count: number, required_count: number, reject_count: number, consecutive_rejects: number, 
 /**

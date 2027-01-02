@@ -55,6 +55,12 @@ pub(crate) fn parse_extended_config(cfg: &Value) -> ExtendedConfigSummary {
         double_pinyin_preedit_mode: non_empty_str(cfg, "double_pinyin_preedit_mode")
             .unwrap_or(def.double_pinyin_preedit_mode),
         candidate_underline: bool_field(cfg, "candidate_underline", def.candidate_underline),
+        adaptive_candidate_count: bool_field(
+            cfg,
+            "adaptive_candidate_count",
+            def.adaptive_candidate_count,
+        ),
+        tab_beam_width: u8_or("tab_beam_width", def.tab_beam_width).min(16),
         sentence_cycle_key: non_empty_str(cfg, "sentence_cycle_key")
             .unwrap_or(def.sentence_cycle_key),
         sentence_cycle_diff_badge: bool_field(

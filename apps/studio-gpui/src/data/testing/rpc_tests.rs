@@ -140,7 +140,8 @@ fn parse_extended_config_reads_all_stage3_fields() {
         "punct_auto_commit": false, "punct_auto_commit_keys": [",", ";"],
         "smart_number_punct": false, "comma_period_paging": true, "select_char_brackets": false,
         "brace_punct_mode": "double_corner", "double_pinyin_preedit_mode": "compact",
-        "candidate_underline": false, "sentence_cycle_key": "grave", "sentence_cycle_diff_badge": false,
+        "candidate_underline": false, "adaptive_candidate_count": false, "tab_beam_width": 12,
+        "sentence_cycle_key": "grave", "sentence_cycle_diff_badge": false,
         "sentence_cycle_hint_margin": 1.75, "sentence_cycle_hint_delay_ms": 650,
         "chunk_grid_enabled": false, "chunk_grid_trigger_key": "shift_tab",
         "chunk_repredict_mode": "explicit", "chunk_low_margin_threshold": 0.9,
@@ -155,6 +156,7 @@ fn parse_extended_config_reads_all_stage3_fields() {
 
     let cfg = parse_extended_config(&raw);
     assert!(!cfg.punct_auto_commit && cfg.punct_auto_commit_keys == vec![",", ";"]);
+    assert!(!cfg.adaptive_candidate_count && cfg.tab_beam_width == 12);
     assert_eq!((cfg.brace_punct_mode.as_str(), cfg.double_pinyin_preedit_mode.as_str()), ("double_corner", "compact"));
     assert_eq!((cfg.sentence_cycle_key.as_str(), cfg.chunk_grid_trigger_key.as_str(), cfg.chunk_repredict_mode.as_str()), ("grave", "shift_tab", "explicit"));
     assert_eq!(cfg.excluded_apps, vec!["keepassxc"]);

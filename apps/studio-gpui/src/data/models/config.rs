@@ -193,6 +193,10 @@ pub struct ExtendedConfigSummary {
     pub double_pinyin_preedit_mode: String,
     /// 是否为神经预测候选绘制底线下划线标识。
     pub candidate_underline: bool,
+    /// 是否根据首选整句长度逐步精简同页其余候选词数量。
+    pub adaptive_candidate_count: bool,
+    /// Tab / 反引号整句轮换时的宽束深搜宽度（`0` 表示关闭，`1..=16` 启用）。
+    pub tab_beam_width: u8,
     /// 整句轮换键：`"tab"` / `"grave"` / `"off"`。
     pub sentence_cycle_key: String,
     /// 是否展示整句轮换差异角标。
@@ -273,6 +277,8 @@ impl Default for ExtendedConfigSummary {
             brace_punct_mode: "corner".to_owned(),
             double_pinyin_preedit_mode: "expanded".to_owned(),
             candidate_underline: true,
+            adaptive_candidate_count: true,
+            tab_beam_width: 10,
             sentence_cycle_key: "tab".to_owned(),
             sentence_cycle_diff_badge: true,
             sentence_cycle_hint_margin: 1.0,

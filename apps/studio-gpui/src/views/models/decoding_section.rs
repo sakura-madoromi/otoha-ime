@@ -1,8 +1,8 @@
-//! 推理引擎 6 项高级解码超参折叠区（对齐 `ModelsView.vue` 与无嵌套卡片规范）。
+//! 推理引擎 7 项高级解码超参折叠区（对齐 `ModelsView.vue` 与无嵌套卡片规范）。
 //!
-//! 完整覆盖 `beam_width`（`0..=8`，`0` 显示 `自动(N)`）、`beam_prune_gap`（`0..=10` 步进 `0.5`）、
-//! `max_segmentation_paths`（V2.1 DAG 门控）、`second_sentence_margin`（`0..=3` 步进 `0.05`）、
-//! `max_word_candidates`（`0..=8`）与 `partial_completion_enabled`。
+//! 完整覆盖 `beam_width`（`0..=8`，`0` 显示 `自动(N)`）、`tab_beam_width`（`0..=16`，`0` 显示 `关闭`）、
+//! `beam_prune_gap`（`0..=10` 步进 `0.5`）、`max_segmentation_paths`（V2.1 DAG 门控）、
+//! `second_sentence_margin`（`0..=3` 步进 `0.05`）、`max_word_candidates`（`0..=8`）与 `partial_completion_enabled`。
 
 use gpui::{
     AnyElement, Context, Div, FontWeight, InteractiveElement, IntoElement, ParentElement,
@@ -31,6 +31,8 @@ pub(super) fn render_decoding_section(
     let rec_beam = if ext.model_recommended_beam_width > 0 { ext.model_recommended_beam_width } else { 5 };
     let eff_beam = if ext.effective_beam_width > 0 { ext.effective_beam_width } else { rec_beam };
     let beam_label = if beam == 0 { format!("自动({eff_beam})") } else { beam.to_string() };
+    let tab_beam = ext.tab_beam_width.min(16);
+    let tab_beam_label = if tab_beam == 0 { "关闭".to_owned() } else { tab_beam.to_string() };
 
     let prune_x100 = (ext.effective_beam_prune_gap.clamp(0.0, 10.0) * 100.0).round() as u16;
     let prune_label = if prune_x100 == 0 { "关闭".to_owned() } else { format!("{:.1}", f32::from(prune_x100) / 100.0) };
@@ -41,6 +43,7 @@ pub(super) fn render_decoding_section(
     let partial_enabled = cfg.partial_completion_enabled;
 
     let (sh_b_dec, sh_b_inc) = (cx.entity().clone(), cx.entity().clone());
+    let (sh_tb_dec, sh_tb_inc) = (cx.entity().clone(), cx.entity().clone());
     let (sh_p_dec, sh_p_inc) = (cx.entity().clone(), cx.entity().clone());
     let (sh_s_dec, sh_s_inc) = (cx.entity().clone(), cx.entity().clone());
     let (sh_m_dec, sh_m_inc) = (cx.entity().clone(), cx.entity().clone());
@@ -54,6 +57,24 @@ pub(super) fn render_decoding_section(
             "dec-beam", beam_label, f32::from(beam) / 8.0, online && beam > 0, online && beam < 8, theme,
             move |_w, cx| sh_b_dec.update(cx, |s, cx| { s.controller().dispatch(StudioAction::SetBeamWidth(beam.saturating_sub(1))); cx.notify(); }),
             move |_w, cx| sh_b_inc.update(cx, |s, cx| { s.controller().dispatch(StudioAction::SetBeamWidth(beam.saturating_add(1).min(8))); cx.notify(); }),
+        ).into_any_element(),
+        theme,
+    );
+
+    let row_tab_beam = param_row(
+        true, false,
+        title_text("Tab 轮换深搜束宽", theme),
+        "首次按 Tab 轮换整句时临时扩大束宽并放宽剪枝（0 为关闭，默认 10）".to_owned(),
+        slider_row(
+            "dec-tab-beam", tab_beam_label, f32::from(tab_beam) / 16.0, online && tab_beam > 0, online && tab_beam < 16, theme,
+            move |_w, cx| sh_tb_dec.update(cx, |s, cx| {
+                s.controller().dispatch_ext(StudioActionExt::PatchConfig(ExtendedConfigPatch::TabBeamWidth(tab_beam.saturating_sub(1))));
+                cx.notify();
+            }),
+            move |_w, cx| sh_tb_inc.update(cx, |s, cx| {
+                s.controller().dispatch_ext(StudioActionExt::PatchConfig(ExtendedConfigPatch::TabBeamWidth(tab_beam.saturating_add(1).min(16))));
+                cx.notify();
+            }),
         ).into_any_element(),
         theme,
     );
@@ -146,14 +167,14 @@ pub(super) fn render_decoding_section(
     );
 
     let rows = div().w_full().min_w_0().flex().flex_col()
-        .child(row_beam).child(row_prune).child(row_seg)
+        .child(row_beam).child(row_tab_beam).child(row_prune).child(row_seg)
         .child(row_margin).child(row_words).child(row_partial);
 
     div().w_full().min_w_0().child(disclosure_section_toned(
         "models-decoding-fold",
         Some(IconName::Sliders),
         "高级解码参数",
-        Some("6 项算法调优 · 默认配置已适配绝大多数场景".into()),
+        Some("7 项算法调优 · 默认配置已适配绝大多数场景".into()),
         None,
         CardTone::Default,
         expanded,

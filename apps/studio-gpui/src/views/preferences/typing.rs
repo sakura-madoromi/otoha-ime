@@ -39,6 +39,7 @@ pub(super) fn render_typing_group(
 ) -> Div {
     let ext = &cfg.extended;
     let page_size = cfg.candidate_page_size;
+    let adaptive_count = ext.adaptive_candidate_count;
     let traditional = cfg.traditional_chinese;
     let punct_on = ext.punct_auto_commit;
     let punct_keys = ext.punct_auto_commit_keys.clone();
@@ -170,6 +171,24 @@ pub(super) fn render_typing_group(
             "每页候选词数量",
             Some("支持数字键 1–9 快速选词，默认 7 个".into()),
             page_bar.into_any_element(),
+            None,
+            theme,
+        )
+        .into_any_element(),
+        settings_card(
+            Some(IconName::Sliders),
+            "长句自动精简候选数量",
+            Some("首选整句较长时逐步减少同页其余候选词数量，避免单行候选栏过宽（上限仍受上方数量约束）".into()),
+            toggle_switch("pref-adaptive-cand-count", adaptive_count, !online, theme)
+                .on_click(cx.listener(move |this, _ev, _w, cx| {
+                    if online {
+                        this.controller().dispatch_ext(StudioActionExt::PatchConfig(
+                            ExtendedConfigPatch::AdaptiveCandidateCount(!adaptive_count),
+                        ));
+                        cx.notify();
+                    }
+                }))
+                .into_any_element(),
             None,
             theme,
         )

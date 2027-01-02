@@ -14,6 +14,8 @@ pub(super) fn apply_config_patch(snap: &mut StudioSnapshot, patch: &ExtendedConf
         ExtendedConfigPatch::BracePunctMode(v) => ext.brace_punct_mode = v.clone(),
         ExtendedConfigPatch::DoublePinyinPreeditMode(v) => ext.double_pinyin_preedit_mode = v.clone(),
         ExtendedConfigPatch::CandidateUnderline(v) => ext.candidate_underline = *v,
+        ExtendedConfigPatch::AdaptiveCandidateCount(v) => ext.adaptive_candidate_count = *v,
+        ExtendedConfigPatch::TabBeamWidth(v) => ext.tab_beam_width = (*v).min(16),
         ExtendedConfigPatch::SentenceCycleKey(v) => ext.sentence_cycle_key = v.clone(),
         ExtendedConfigPatch::SentenceCycleDiffBadge(v) => ext.sentence_cycle_diff_badge = *v,
         ExtendedConfigPatch::SentenceCycleHintMarginX100(v) => {

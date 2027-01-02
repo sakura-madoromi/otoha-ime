@@ -83,6 +83,10 @@ pub enum ExtendedConfigPatch {
     DoublePinyinPreeditMode(String),
     /// 神经预测候选下划线标识。
     CandidateUnderline(bool),
+    /// 按首选整句长度逐步精简同页其余候选数量开关。
+    AdaptiveCandidateCount(bool),
+    /// Tab / 反引号整句轮换深搜束宽（`0` 表示关闭，`1..=16`）。
+    TabBeamWidth(u8),
     /// 整句轮换键（`"tab"` / `"grave"` / `"off"`）。
     SentenceCycleKey(String),
     /// 整句轮换差异角标开关。
