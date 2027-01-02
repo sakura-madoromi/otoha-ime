@@ -1,7 +1,7 @@
 //! Otoha Studio 主窗口壳层（`StudioAppShell`）与跨窗口控制器。
 //!
 //! 1:1 对齐旧版 `App.vue` + `DESIGN.md` 双轨融合结构：
-//! - 左侧全高 3 组 Magpie `sidebar_nav`（`概览` / `输入设置` / `系统`，含更新与公告圆点、点击式引擎卡）；
+//! - 左侧全高 3 组 Magpie `sidebar_nav`（`概览` / `输入设置` / `系统`，含更新与公告圆点、AI 原生神经引擎状态卡）；
 //! - 右侧 `52px` 轻顶栏 + 圆角内嵌工作画布（默认路由 `Route::Stats`，工作区 `1160px` / 偏好页 `920px`）；
 //! - 后台非阻塞慢操作执行 + `150ms` 实时进度条同步 + `snapshot_epoch` 8s 轮询防覆盖 + 优雅退出；
 //! - 全局 5 类状态横幅、顶锚定 `CommandPalette`（键盘导航）、首次联网 `ConsentDialog` 与 Trace 删密文确认弹窗。
@@ -192,9 +192,8 @@ impl Render for StudioAppShell {
         let controls = window.window_controls();
         let sys_reduced = cx.reduce_motion();
         let mode = self.controller.effective_theme_mode();
-        let busy = self.controller.is_busy();
 
-        let (route, theme, collapsed, online, neural_enabled, runtime_ver, has_updates_badge, consent_decided, toast) =
+        let (route, theme, collapsed, online, model_ready, runtime_ver, has_updates_badge, consent_decided, toast) =
             self.controller.with_state(|s| {
                 let reduced = effective_reduced_motion(sys_reduced, s.prefs.fcitx5_fluent_ui_reduced_motion);
                 let has_badge = s.snapshot.available_update_version.is_some()
@@ -205,7 +204,7 @@ impl Render for StudioAppShell {
                     FluentTheme::for_mode(mode).with_reduced_motion(reduced),
                     s.prefs.sidebar_collapsed,
                     s.snapshot.runtime_online,
-                    s.snapshot.config.enabled,
+                    s.snapshot.model_ready,
                     s.snapshot.runtime_version.clone(),
                     has_badge,
                     s.snapshot.updater.consent_decided,
@@ -232,7 +231,7 @@ impl Render for StudioAppShell {
                 render_brand_header(collapsed, &runtime_ver, &theme, decorations, controls)
                     .into_any_element(),
             ),
-            Some(render_sidebar_footer(collapsed, online, neural_enabled, busy, &theme, cx).into_any_element()),
+            Some(render_sidebar_footer(collapsed, online, model_ready, &theme, cx).into_any_element()),
             &theme,
             move |id: SharedString, _window, cx| {
                 if let Some(target) = Route::from_key(id.as_ref()) {

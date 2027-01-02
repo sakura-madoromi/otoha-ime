@@ -15,8 +15,6 @@ use crate::data::models::{AppModeRule, StatsRange, UpdateChannel};
 pub enum StudioAction {
     /// 刷新全量状态快照与诊断项。
     Refresh,
-    /// 更新神经推理总开关。
-    SetEnabled(bool),
     /// 更新未完音节续写预览开关。
     SetPartialCompletion(bool),
     /// 更新繁体中文输出开关。

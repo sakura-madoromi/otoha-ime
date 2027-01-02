@@ -13,7 +13,6 @@ pub(super) enum PaletteAction {
     Navigate(Route),
     OpenLearnedLexicon,
     SwitchScheme(String),
-    ToggleNeural,
     ToggleTraditional,
     TogglePrivacy,
     ToggleLearning,
@@ -116,15 +115,6 @@ fn build_entries(shell: &StudioAppShell) -> Vec<PaletteEntry> {
                 action: PaletteAction::OpenLearnedLexicon,
             },
             PaletteEntry {
-                id: "act-neural".into(),
-                group: "引擎",
-                label: if cfg.enabled { "暂停神经解码" } else { "恢复神经解码" }.into(),
-                hint: if cfg.enabled { "ON -> OFF" } else { "OFF -> ON" }.into(),
-                keywords: "decode neural toggle enable disable 神经 解码".into(),
-                active: cfg.enabled,
-                action: PaletteAction::ToggleNeural,
-            },
-            PaletteEntry {
                 id: "act-trad".into(),
                 group: "引擎",
                 label: if cfg.traditional_chinese { "切换为简体输出" } else { "切换为繁体输出" }.into(),
@@ -214,10 +204,6 @@ pub(super) fn execute_entry(
         }
         PaletteAction::SwitchScheme(id) if online => {
             shell.controller().dispatch(StudioAction::SetInputScheme(id));
-            cx.notify();
-        }
-        PaletteAction::ToggleNeural if online => {
-            shell.controller().dispatch(StudioAction::SetEnabled(!cfg.enabled));
             cx.notify();
         }
         PaletteAction::ToggleTraditional if online => {

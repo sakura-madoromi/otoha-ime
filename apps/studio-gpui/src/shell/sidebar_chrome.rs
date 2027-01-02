@@ -7,7 +7,7 @@ use gpui::{
 };
 use otoha_fluent_widgets::{FluentTheme, IconName, icon, mono_text};
 
-use crate::data::StudioAction;
+use crate::data::Route;
 use crate::shell::StudioAppShell;
 use crate::shell::window_resize::attach_csd_drag_handlers;
 
@@ -86,17 +86,19 @@ pub(super) fn render_brand_header(
     attach_csd_drag_handlers(header, decorations, controls)
 }
 
-/// 渲染侧栏底部精炼引擎状态卡（对齐 `AppSidebar.vue`）。
+/// 渲染侧栏底部 AI 原生神经引擎状态卡（点击跳转至对应模型或诊断页）。
 pub(super) fn render_sidebar_footer(
     collapsed: bool,
     online: bool,
-    neural_enabled: bool,
-    busy: bool,
+    model_ready: bool,
     theme: &FluentTheme,
     cx: &mut Context<StudioAppShell>,
 ) -> Div {
     if !online {
+        let hover_bg = theme.error.opacity(0.18);
+        let hover_border = theme.error.opacity(0.42);
         let mut offline_card = div()
+            .id("sidebar-engine-card")
             .w_full()
             .h(px(36.0))
             .rounded(px(7.0))
@@ -107,7 +109,12 @@ pub(super) fn render_sidebar_footer(
             .items_center()
             .text_size(px(11.5))
             .line_height(relative(1.0))
-            .text_color(theme.error);
+            .text_color(theme.error)
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover_bg).border_color(hover_border))
+            .on_click(cx.listener(|this, _ev, _w, cx| {
+                this.open_route(Route::Diagnostics, cx);
+            }));
 
         if collapsed {
             offline_card = offline_card
@@ -130,37 +137,49 @@ pub(super) fn render_sidebar_footer(
         return div().w_full().child(offline_card);
     }
 
-    let accent = if neural_enabled { theme.signal } else { theme.text_muted };
-    let hover_bg = theme.nav_active();
-    let hover_border = theme.border;
+    let (accent, base_bg, base_border, hover_bg, hover_border, status_text) = if model_ready {
+        (
+            theme.signal,
+            theme.hover_tint,
+            theme.border_subtle,
+            theme.nav_active(),
+            theme.border,
+            "就绪",
+        )
+    } else {
+        (
+            theme.warning,
+            theme.warning_bg,
+            theme.warning.opacity(0.32),
+            theme.warning.opacity(0.18),
+            theme.warning.opacity(0.45),
+            "待导入",
+        )
+    };
 
-    let mut btn = div()
-        .id("sidebar-neural-card")
+    let mut card = div()
+        .id("sidebar-engine-card")
         .w_full()
         .h(px(36.0))
         .rounded(px(7.0))
-        .bg(theme.hover_tint)
+        .bg(base_bg)
         .border_1()
-        .border_color(theme.border_subtle)
+        .border_color(base_border)
         .flex()
         .items_center()
         .text_size(px(12.0))
         .line_height(relative(1.0))
-        .when(busy, |d| d.opacity(0.5))
-        .when(!busy, |d| {
-            d.cursor_pointer()
-                .hover(move |s| s.bg(hover_bg).border_color(hover_border))
-                .active(move |s| s.bg(hover_bg))
-                .on_click(cx.listener(move |this, _ev, _w, cx| {
-                    this.controller().dispatch(StudioAction::SetEnabled(!neural_enabled));
-                    cx.notify();
-                }))
-        });
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg).border_color(hover_border))
+        .active(move |s| s.bg(hover_bg))
+        .on_click(cx.listener(|this, _ev, _w, cx| {
+            this.open_route(Route::Models, cx);
+        }));
 
     if collapsed {
-        btn = btn.justify_center().child(icon(IconName::Zap, px(15.0), accent));
+        card = card.justify_center().child(icon(IconName::Zap, px(15.0), accent));
     } else {
-        btn = btn
+        card = card
             .justify_between()
             .px(px(10.0))
             .child(
@@ -174,7 +193,7 @@ pub(super) fn render_sidebar_footer(
                             .pb(px(1.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.text)
-                            .child("神经整句"),
+                            .child("神经引擎"),
                     ),
             )
             .child(
@@ -186,9 +205,9 @@ pub(super) fn render_sidebar_footer(
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(accent)
                     .child(div().w(px(6.0)).h(px(6.0)).rounded(px(999.0)).bg(accent))
-                    .child(div().pb(px(1.0)).child(if neural_enabled { "运行中" } else { "已暂停" })),
+                    .child(div().pb(px(1.0)).child(status_text)),
             );
     }
 
-    div().w_full().child(btn)
+    div().w_full().child(card)
 }

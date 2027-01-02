@@ -12,8 +12,7 @@ pub fn success_toast_for(action: &StudioAction) -> Option<(&'static str, ToastTo
         StudioAction::Refresh
         | StudioAction::SetStatsRange(_)
         | StudioAction::SetAutoPrivacyOnPassword(_) => None,
-        StudioAction::SetEnabled(_)
-        | StudioAction::SetPartialCompletion(_)
+        StudioAction::SetPartialCompletion(_)
         | StudioAction::SetTraditional(_)
         | StudioAction::SetPrivacyMode(_)
         | StudioAction::SetCandidatePageSize(_)

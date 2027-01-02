@@ -86,7 +86,6 @@ impl StudioBackend for MemoryBackend {
 fn apply_action_inner(snap: &mut StudioSnapshot, action: &StudioAction) -> Result<()> {
     match action {
         StudioAction::Refresh | StudioAction::RestartRuntime => {}
-        StudioAction::SetEnabled(v) => snap.config.enabled = *v,
         StudioAction::SetPartialCompletion(v) => snap.config.partial_completion_enabled = *v,
         StudioAction::SetTraditional(v) => snap.config.traditional_chinese = *v,
         StudioAction::SetPrivacyMode(v) => snap.config.privacy_mode = *v,

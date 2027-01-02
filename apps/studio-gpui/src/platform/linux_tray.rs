@@ -2,7 +2,7 @@
 //!
 //! 零 GTK3 / AppIndicator / Tokio 依赖，默认启用 `.assume_sni_available(true)` 以容忍
 //! 登录自启阶段面板托盘宿主晚于应用就绪；菜单完整覆盖状态摘要、打开主窗、
-//! 隐私无痕/神经推理/续写/繁体开关、9 种输入方案热切子菜单、模型切换子菜单与退出。
+//! 隐私无痕/续写/繁体开关、9 种输入方案热切子菜单、模型切换子菜单与退出。
 
 use anyhow::Result;
 use async_channel::Sender;
@@ -29,21 +29,25 @@ struct OtohaLinuxTray {
     cmd_tx: Sender<ActivationCommand>,
 }
 
+/// 根据当前运行态快照生成托盘顶部状态行与悬停提示文案。
+fn format_tray_status(snap: &StudioSnapshot) -> String {
+    let scheme = scheme_display_name(&snap.config.input_scheme);
+    if !snap.runtime_online {
+        "守护进程离线".to_owned()
+    } else if !snap.model_ready {
+        format!("等待导入模型 · {scheme}")
+    } else if snap.config.privacy_mode {
+        format!("运行中 · {scheme} · 隐私无痕（ZDR）")
+    } else if let Some(model) = snap.active_model_id.as_deref().filter(|s| !s.is_empty()) {
+        format!("运行中 · {scheme} · {model}")
+    } else {
+        format!("运行中 · {scheme}")
+    }
+}
+
 impl OtohaLinuxTray {
     fn status_line(&self) -> String {
-        let snap = &self.snapshot;
-        let scheme = scheme_display_name(&snap.config.input_scheme);
-        if !snap.runtime_online {
-            "状态：OtohaRuntime 离线".to_owned()
-        } else if !snap.model_ready {
-            format!("待机中 · 未安装模型包 · {scheme}")
-        } else if snap.config.privacy_mode {
-            format!("隐私无痕中（ZDR） · {scheme} · {}", snap.active_model_label())
-        } else if snap.config.enabled {
-            format!("运行中 · {scheme} · {}", snap.active_model_label())
-        } else {
-            format!("神经已暂停 · {scheme}")
-        }
+        format_tray_status(&self.snapshot)
     }
 
     fn send(&self, cmd: ActivationCommand) {
@@ -116,18 +120,6 @@ impl ksni::Tray for OtohaLinuxTray {
                 checked: cfg.privacy_mode,
                 activate: Box::new(|this: &mut Self, _| {
                     this.send(ActivationCommand::Tray(TrayAction::TogglePrivacy));
-                }),
-                ..Default::default()
-            }
-            .into(),
-        );
-        items.push(
-            CheckmarkItem {
-                label: "启用神经整句推理".to_owned(),
-                enabled: online,
-                checked: cfg.enabled,
-                activate: Box::new(|this: &mut Self, _| {
-                    this.send(ActivationCommand::Tray(TrayAction::ToggleEnabled));
                 }),
                 ..Default::default()
             }
@@ -281,5 +273,27 @@ pub(super) fn spawn_linux_tray(
     match tray.assume_sni_available(true).spawn() {
         Ok(handle) => Ok(Some(Box::new(LinuxTrayHandle { handle }))),
         Err(_) => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tray_status_reflects_ai_native_states() {
+        let mut snap = StudioSnapshot::default();
+        snap.config.input_scheme = "flypy".to_owned();
+        assert_eq!(format_tray_status(&snap), "守护进程离线");
+
+        snap.runtime_online = true;
+        assert_eq!(format_tray_status(&snap), "等待导入模型 · 小鹤双拼");
+
+        snap.model_ready = true;
+        snap.active_model_id = Some("otoha-v2.1-flash".to_owned());
+        assert_eq!(format_tray_status(&snap), "运行中 · 小鹤双拼 · otoha-v2.1-flash");
+
+        snap.config.privacy_mode = true;
+        assert_eq!(format_tray_status(&snap), "运行中 · 小鹤双拼 · 隐私无痕（ZDR）");
     }
 }

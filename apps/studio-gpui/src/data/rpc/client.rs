@@ -73,7 +73,6 @@ pub(crate) fn fetch_daemon_snapshot(endpoint: &str, range: StatsRange) -> Studio
     }
 
     let config = StudioConfigSummary {
-        enabled: bool_field(status, "enabled", true),
         partial_completion_enabled: bool_field(status, "partial_completion_enabled", true),
         traditional_chinese: bool_field(status, "traditional_chinese", false),
         privacy_mode: bool_field(status, "privacy_mode", false),
@@ -167,7 +166,6 @@ pub(crate) fn apply_daemon_action(endpoint: &str, action: &StudioAction) -> Resu
         StudioAction::Refresh | StudioAction::RestartRuntime | StudioAction::SetStatsRange(_) => {
             Ok(())
         }
-        StudioAction::SetEnabled(v) => patch_config(endpoint, json!({"enabled": v})),
         StudioAction::SetPartialCompletion(v) => {
             patch_config(endpoint, json!({"partial_completion_enabled": v}))
         }

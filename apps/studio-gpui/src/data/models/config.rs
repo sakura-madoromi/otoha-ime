@@ -135,8 +135,6 @@ impl ToolsConfigSummary {
 /// 偏好设置页与托盘共享的核心配置摘要。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StudioConfigSummary {
-    /// 神经整句推理总开关。
-    pub enabled: bool,
     /// 未完音节续写预览开关。
     pub partial_completion_enabled: bool,
     /// 繁体中文输出开关。
@@ -162,7 +160,6 @@ pub struct StudioConfigSummary {
 impl Default for StudioConfigSummary {
     fn default() -> Self {
         Self {
-            enabled: true,
             partial_completion_enabled: true,
             traditional_chinese: false,
             privacy_mode: false,

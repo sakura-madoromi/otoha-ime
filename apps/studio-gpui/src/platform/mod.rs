@@ -40,8 +40,6 @@ pub enum ActivationCommand {
 pub enum TrayAction {
     /// 切换隐私无痕模式（ZDR）。
     TogglePrivacy,
-    /// 切换神经整句推理总开关。
-    ToggleEnabled,
     /// 切换未完音节续写预览开关。
     TogglePartialCompletion,
     /// 切换繁体中文输出开关。

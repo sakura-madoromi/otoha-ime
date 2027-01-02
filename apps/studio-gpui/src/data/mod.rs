@@ -253,7 +253,6 @@ impl StudioState {
         let cfg = &self.snapshot.config;
         let action = match tray_action {
             TrayAction::TogglePrivacy => StudioAction::SetPrivacyMode(!cfg.privacy_mode),
-            TrayAction::ToggleEnabled => StudioAction::SetEnabled(!cfg.enabled),
             TrayAction::TogglePartialCompletion => {
                 StudioAction::SetPartialCompletion(!cfg.partial_completion_enabled)
             }
