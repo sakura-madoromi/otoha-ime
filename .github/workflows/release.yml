@@ -54,7 +54,7 @@ jobs:
           # 1. 清空更新环境变量，构建零网络依赖的离线推理守护进程 otoha-runtime 与纯 std 会话库 otoha-session
           env -u OTOHA_UPDATE_BASE_URL -u OTOHA_UPDATE_PGP_KEYS_JSON -u OTOHA_GITHUB_VARS_JSON \
             cargo build --release --locked -p otoha-daemon -p otoha-session
-          # 2. 仅向控制面装配了 otoha-updater 的 otohactl 与 GPUI 版 otoha-studio-gpui 注入更新基址与受信任 OpenPGP 公钥环
+          # 2. 仅向控制面装配了 otoha-updater 的 otohactl 与默认 GPUI 版 otoha-studio 注入更新基址与受信任 OpenPGP 公钥环
           UPDATE_URL="${OTOHA_UPDATE_BASE_URL:-https://api.otoha.madoromi.dev}"
           PGP_JSON="$(python3 - <<'PY'
           import json, os, re
@@ -84,10 +84,10 @@ jobs:
           )"
           OTOHA_UPDATE_BASE_URL="$UPDATE_URL" \
           OTOHA_UPDATE_PGP_KEYS_JSON="$PGP_JSON" \
-            cargo build --release --locked -p otoha-cli -p otoha-studio-gpui
+            cargo build --release --locked -p otoha-cli -p otoha-studio
           ./target/release/otoha-runtime --version
           ./target/release/otohactl --version
-          ./target/release/otoha-studio-gpui --version
+          ./target/release/otoha-studio --version
       - name: Build native fcitx5-otoha plugin
         env:
           OTOHA_GIT_COMMIT: ${{ steps.ver.outputs.git_commit }}
@@ -122,8 +122,7 @@ jobs:
             "$STAGE/share/applications" \
             "$STAGE/share/icons/hicolor/scalable/apps" \
             "$STAGE/licenses"
-          cp target/release/otoha-runtime target/release/otohactl "$STAGE/bin/"
-          cp target/release/otoha-studio-gpui "$STAGE/bin/otoha-studio"
+          cp target/release/otoha-runtime target/release/otohactl target/release/otoha-studio "$STAGE/bin/"
           cp frontends/fcitx5/build/libotoha.so "$STAGE/lib/fcitx5/libotoha.so"
           cp frontends/fcitx5/otoha-addon.conf "$STAGE/share/fcitx5/addon/otoha.conf"
           cp frontends/fcitx5/otoha-im.conf "$STAGE/share/fcitx5/inputmethod/otoha.conf"

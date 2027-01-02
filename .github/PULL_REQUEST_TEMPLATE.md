@@ -12,7 +12,8 @@
 
 - [ ] `cargo test --locked -p otoha-protocol -p otoha-runtime -p otoha-ctl`
 - [ ] `cargo clippy --locked --all-targets -p otoha-protocol -p otoha-runtime -p otoha-ctl -- -D warnings`
-- [ ] `(cd apps/studio && pnpm install --frozen-lockfile && pnpm build)` 与 `cargo test --locked -p otoha-studio`
+- [ ] `cargo test --locked -p otoha-fluent-widgets -p otoha-studio`（默认 GPUI 版 Otoha Studio）
+- [ ] `(cd apps/studio && pnpm install --frozen-lockfile && pnpm build)` 与 `cargo test --locked -p otoha-studio-tauri`（涉及历史 Tauri 参照版时）
 - [ ] Linux `cmake -S frontends/fcitx5 ... && ctest --test-dir frontends/fcitx5/build --output-on-failure`（涉及 `frontends/fcitx5/` 或 `frontends/common/` 时）
 - [ ] Windows 脚本 UTF-8 BOM 校验（涉及 `packaging/windows/` 时）
 

@@ -431,12 +431,7 @@ install_linux() {
     try_reload_fcitx5 reload
   fi
 
-  # 检测可选 Otoha Studio 运行库（仅提示，不影响打字）
-  if [ -f "$OTOHA_HOME/current/bin/otoha-studio" ] && command -v ldconfig >/dev/null 2>&1; then
-    if ! ldconfig -p 2>/dev/null | grep -q 'libwebkit2gtk-4\.1\.so\.0'; then
-      log_warn "未检测到 libwebkit2gtk-4.1.so.0（可选的 Otoha Studio 图形控制面板依赖，不影响打字与 otohactl）。"
-    fi
-  fi
+  # 默认 GPUI 版 Otoha Studio 零 WebKitGTK / GTK3 依赖，无需额外浏览器内核检查
 
   printf '\nOtoha 音羽输入法 v%s 安装完成！（纯 Rust SIMD，零 ONNX Runtime 依赖）\n' "$VERSION"
   printf '  安装目录：%s\n' "$OTOHA_HOME"

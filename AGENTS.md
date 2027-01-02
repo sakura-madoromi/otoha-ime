@@ -21,8 +21,8 @@
    - **`crates/ui/`（桌面控件层：纯 GPUI，严格零网络、零 `#[cfg(target_os = ...)]`）**
      - `crates/ui/otoha-fluent-widgets/`（Phase 2 新增）：自研极简 Fluent 2 GPUI 控件原语库，不含平台分支与网络依赖。
    - **`apps/`（桌面控制面板）**
-     - `apps/studio-gpui/`（Phase 2–3 建设，Phase 4 正式接管 `apps/studio`，产出二进制 `otoha-studio`）：纯 Rust GPUI 控制面板 + 单实例 Unix Socket + `ksni` 无窗常驻托盘，直连 `otoha-host` 与 `otoha-updater`。
-     - `apps/studio/`（过渡期暂留的旧 Tauri + Vue 实现，用于保护社区 `frontends/windows-tsf/` 平滑过渡）。
+     - `apps/studio-gpui/`（**默认 Otoha Studio**，crate 与产出二进制名 `otoha-studio`）：纯 Rust GPUI 控制面板 + 单实例 Unix Socket + `ksni` 无窗常驻托盘，直连 `otoha-host` 与 `otoha-updater`。
+     - `apps/studio/`（保留供参照的旧 Tauri + Vue 实现，crate 名 `otoha-studio-tauri`，供对照功能细节及社区 `frontends/windows-tsf/` 参考）。
    - **零网络审计硬约束**：`otoha-inference`、`otoha-session`、`otoha-candidate-ui`、`otoha-storage`、`otoha-protocol`、`otoha-host`、`otoha-daemon`（Phase 1 断网后）与 `otoha-fluent-widgets`（新增后）必须全部通过 `./tools/check-release-consistency.sh --check-zero-net` 的 `cargo tree` 零网络审计。
 
 2. **单文件体量预算（防止巨型文件与 AI 堆砌）**

@@ -1,9 +1,9 @@
 [package]
-name = "otoha-studio"
+name = "otoha-studio-tauri"
 version.workspace = true
 edition = "2024"
 license = "GPL-3.0-or-later"
-description = "Otoha 音羽输入法可选 Linux 图形控制面板（直连 otoha-runtime 本地 Socket 与控制面 otoha-updater）"
+description = "Otoha 音羽输入法历史 Tauri + Vue 参照版图形控制面板（默认版已切换为 apps/studio-gpui 下的 GPUI 版 otoha-studio）"
 
 [lib]
 name = "otoha_studio_lib"

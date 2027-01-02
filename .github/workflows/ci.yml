@@ -45,17 +45,17 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - name: Run otoha-fluent-widgets & otoha-studio-gpui tests
-        run: cargo test --locked -p otoha-fluent-widgets -p otoha-studio-gpui
-      - name: Run otoha-fluent-widgets & otoha-studio-gpui clippy
-        run: cargo clippy --locked --all-targets -p otoha-fluent-widgets -p otoha-studio-gpui -- -D warnings
-      - name: Verify zero rustdoc warnings on otoha-fluent-widgets & otoha-studio-gpui
+      - name: Run otoha-fluent-widgets & default GPUI otoha-studio tests
+        run: cargo test --locked -p otoha-fluent-widgets -p otoha-studio
+      - name: Run otoha-fluent-widgets & default GPUI otoha-studio clippy
+        run: cargo clippy --locked --all-targets -p otoha-fluent-widgets -p otoha-studio -- -D warnings
+      - name: Verify zero rustdoc warnings on otoha-fluent-widgets & default GPUI otoha-studio
         env:
           RUSTDOCFLAGS: -D warnings
-        run: cargo doc --locked --no-deps -p otoha-fluent-widgets -p otoha-studio-gpui
+        run: cargo doc --locked --no-deps -p otoha-fluent-widgets -p otoha-studio
 
   studio-frontend-and-rust:
-    name: Otoha Studio Frontend & Tauri Tests (Linux)
+    name: Otoha Studio Legacy Tauri Reference Tests (Linux)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -83,10 +83,10 @@ jobs:
           pnpm build
       - name: Audit otoha-studio zero network dependencies & full 8-crate audit
         run: ./tools/check-release-consistency.sh --check-zero-net
-      - name: Run Tauri Rust tests & clippy
+      - name: Run legacy Tauri reference Rust tests & clippy
         run: |
-          cargo test --locked -p otoha-studio
-          cargo clippy --locked --all-targets -p otoha-studio -- -D warnings
+          cargo test --locked -p otoha-studio-tauri
+          cargo clippy --locked --all-targets -p otoha-studio-tauri -- -D warnings
 
   update-server-tests:
     name: Update & Telemetry Worker Tests (Cloudflare Workers + D1)

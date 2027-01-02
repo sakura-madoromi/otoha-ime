@@ -16,10 +16,10 @@ use gpui::{
 use otoha_fluent_widgets::ThemeMode;
 use otoha_fluent_widgets::foundation::fonts::init_typography;
 
-use otoha_studio_gpui::data::prefs::StudioUiPrefs;
-use otoha_studio_gpui::data::{LinuxRuntimeBackend, Route};
-use otoha_studio_gpui::platform::{ActivationCommand, DesktopHost, default_host};
-use otoha_studio_gpui::shell::{ShellController, StudioAppShell};
+use otoha_studio::data::prefs::StudioUiPrefs;
+use otoha_studio::data::{LinuxRuntimeBackend, Route};
+use otoha_studio::platform::{ActivationCommand, DesktopHost, default_host};
+use otoha_studio::shell::{ShellController, StudioAppShell};
 
 type ActiveWindowSlot = Rc<RefCell<Option<(WindowId, WindowHandle<StudioAppShell>)>>>;
 

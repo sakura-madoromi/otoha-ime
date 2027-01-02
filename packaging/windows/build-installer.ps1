@@ -79,8 +79,8 @@ if ($HasPrebuiltRust) {
     Remove-Item Env:OTOHA_UPDATE_PUBKEYS_JSON -ErrorAction SilentlyContinue
     Remove-Item Env:OTOHA_UPDATE_PGP_KEYS_JSON -ErrorAction SilentlyContinue
 
-    & cargo build --release --locked -p otoha-daemon -p otoha-studio --manifest-path (Join-Path $RepoRoot "Cargo.toml")
-    if ($LASTEXITCODE -ne 0) { throw "编译 otoha-runtime / otoha-studio 失败" }
+    & cargo build --release --locked -p otoha-daemon -p otoha-studio-tauri --manifest-path (Join-Path $RepoRoot "Cargo.toml")
+    if ($LASTEXITCODE -ne 0) { throw "编译 otoha-runtime / otoha-studio-tauri 失败" }
     & cargo build --release --locked -p otoha-cli --bin otoha-launch --manifest-path (Join-Path $RepoRoot "Cargo.toml")
     if ($LASTEXITCODE -ne 0) { throw "编译 otoha-launch 失败" }
 
@@ -109,7 +109,7 @@ if ($HasPrebuiltRust) {
   Copy-Item -Force (Join-Path $RepoRoot "target\release\otoha-runtime.exe") (Join-Path $StageDir "bin\otoha-runtime.exe")
   Copy-Item -Force (Join-Path $RepoRoot "target\release\otohactl.exe") (Join-Path $StageDir "bin\otohactl.exe")
   Copy-Item -Force (Join-Path $RepoRoot "target\release\otoha-launch.exe") (Join-Path $StageDir "bin\otoha-launch.exe")
-  Copy-Item -Force (Join-Path $RepoRoot "target\release\otoha-studio.exe") (Join-Path $StageDir "bin\otoha-studio.exe")
+  Copy-Item -Force (Join-Path $RepoRoot "target\release\otoha-studio-tauri.exe") (Join-Path $StageDir "bin\otoha-studio.exe")
   $BuiltWv2 = Join-Path $RepoRoot "target\release\WebView2Loader.dll"
   if (Test-Path $BuiltWv2) {
     Copy-Item -Force $BuiltWv2 (Join-Path $StageDir "bin\WebView2Loader.dll")

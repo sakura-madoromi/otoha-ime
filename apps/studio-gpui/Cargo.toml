@@ -1,16 +1,16 @@
 [package]
-name = "otoha-studio-gpui"
+name = "otoha-studio"
 version.workspace = true
 edition = "2024"
 license = "GPL-3.0-or-later"
 description = "Otoha Studio native desktop control plane built on GPUI 0.3 and otoha-fluent-widgets"
 
 [lib]
-name = "otoha_studio_gpui"
+name = "otoha_studio"
 path = "src/lib.rs"
 
 [[bin]]
-name = "otoha-studio-gpui"
+name = "otoha-studio"
 path = "src/main.rs"
 
 [dependencies]

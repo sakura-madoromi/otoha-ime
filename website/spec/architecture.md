@@ -42,7 +42,7 @@ flowchart TB
 
     subgraph Ui["5. ui/ & apps/（桌面控件与控制面板）"]
         FLU["otoha-fluent-widgets（零网络、零 #[cfg(target_os)]）\n纯 GPUI 0.3 Fluent 2 极简控件库"]
-        STU["otoha-studio-gpui（Linux 官方主力 / 暂留旧 Tauri）\n单实例 + ksni 托盘 + 6h 轮询 + 直连控制面与更新器"]
+        STU["otoha-studio（apps/studio-gpui 默认版；保留 otoha-studio-tauri 参照）\n单实例 + ksni 托盘 + 6h 轮询 + 直连控制面与更新器"]
     end
 
     FC["frontends/fcitx5 & frontends/fcitx5-ui（Linux 官方主力）"]
@@ -79,7 +79,7 @@ flowchart TB
 | `control` | `crates/control/otoha-updater` | `otoha-updater` | Rust lib | **全仓唯一含网络/TLS/OpenPGP 验签依赖**：签名目录、离线验签、下载与原子安装切槽 |
 | `control` | `crates/control/otoha-cli` | `otoha-cli`（原 `otoha-ctl`） | `bin: otohactl` | 薄 CLI 壳，统一提供服务托管、诊断、便携包安装与更新 |
 | `ui` | `crates/ui/otoha-fluent-widgets` | `otoha-fluent-widgets` | Rust lib | 纯 GPUI 0.3 Fluent 2 极简控件库；**强制零网络、零 `tokio`、零 `#[cfg(target_os)]`** |
-| `apps` | `apps/studio-gpui`（暂留 `apps/studio`） | `otoha-studio-gpui`（旧 `otoha-studio`） | `bin: otoha-studio` | 原生 GPUI 控制面板（Linux 发版主力：单实例 + `ksni` 无窗托盘 + 直连 `otoha-host` 与 `otoha-updater`） |
+| `apps` | `apps/studio-gpui`（保留 `apps/studio` 供参照） | `otoha-studio`（参照版 `otoha-studio-tauri`） | `bin: otoha-studio` | 默认原生 GPUI 控制面板（单实例 + `ksni` 无窗托盘 + 直连 `otoha-host` 与 `otoha-updater`） |
 | `frontends` | `frontends/fcitx5*`、`macos`、`windows-*` | C++ / Swift / C++ TSF | 平台输入法插件 | 官方仅维护 Linux `fcitx5` 与 `fcitx5-ui`；`macos` 与 `windows-tsf` 为社区维护前端 |
 
 ---
