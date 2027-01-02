@@ -23,7 +23,7 @@ if ($LASTEXITCODE) { throw '前端构建或测试失败。' }
 $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../..')).Path
 $meta = cargo metadata --locked --no-deps --format-version 1 --manifest-path (Join-Path $root 'Cargo.toml')
 if ($LASTEXITCODE) { throw '读取工作区版本失败。' }
-$version = (($meta | ConvertFrom-Json).packages | Where-Object { $_.name -eq 'otoha-rt' }).version
+$version = (($meta | ConvertFrom-Json).packages | Where-Object { $_.name -eq 'otoha-inference' }).version
 if ($version -notmatch '^\d+\.\d+\.\d+[-.a-zA-Z0-9]*$') { throw '工作区版本无效。' }
 $bin = Join-Path $build 'Release'
 $out = Join-Path $build 'installer'

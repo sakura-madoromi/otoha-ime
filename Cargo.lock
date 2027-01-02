@@ -3336,7 +3336,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 
 [[package]]
-name = "otoha-ctl"
+name = "otoha-candidate-ui"
+version = "0.5.0"
+dependencies = [
+ "cosmic-text",
+ "png 0.17.16",
+ "tiny-skia",
+]
+
+[[package]]
+name = "otoha-cli"
 version = "0.5.0"
 dependencies = [
  "anyhow",
@@ -3344,8 +3353,8 @@ dependencies = [
  "clap",
  "flate2",
  "libc",
+ "otoha-host",
  "otoha-protocol",
- "otoha-svc",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -3354,26 +3363,44 @@ dependencies = [
 ]
 
 [[package]]
-name = "otoha-protocol"
-version = "0.5.0"
-dependencies = [
- "anyhow",
- "serde",
- "serde_json",
- "ts-rs",
- "windows-sys 0.59.0",
- "zeroize",
-]
-
-[[package]]
-name = "otoha-rt"
+name = "otoha-daemon"
 version = "0.5.0"
 dependencies = [
  "anyhow",
  "chrono",
+ "libc",
+ "otoha-inference",
+ "otoha-protocol",
+ "otoha-storage",
+ "otoha-updater",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
+name = "otoha-host"
+version = "0.5.0"
+dependencies = [
+ "anyhow",
+ "libc",
+ "otoha-protocol",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "otoha-inference"
+version = "0.5.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "otoha-candidate-ui",
  "otoha-protocol",
  "otoha-session",
- "otoha-ui-renderer",
  "pulp",
  "rand_core 0.6.4",
  "rayon",
@@ -3393,21 +3420,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "otoha-runtime"
+name = "otoha-protocol"
 version = "0.5.0"
 dependencies = [
  "anyhow",
- "chrono",
- "libc",
- "otoha-protocol",
- "otoha-rt",
- "otoha-storage",
- "otoha-updater",
  "serde",
  "serde_json",
- "sha2 0.10.9",
- "tokio",
- "uuid",
+ "ts-rs",
+ "windows-sys 0.59.0",
  "zeroize",
 ]
 
@@ -3422,8 +3442,8 @@ dependencies = [
  "anyhow",
  "chrono",
  "libc",
+ "otoha-inference",
  "otoha-protocol",
- "otoha-rt",
  "pgp",
  "rand_core 0.6.4",
  "rusqlite",
@@ -3439,33 +3459,13 @@ name = "otoha-studio"
 version = "0.5.0"
 dependencies = [
  "anyhow",
+ "otoha-host",
  "otoha-protocol",
- "otoha-svc",
  "serde",
  "serde_json",
  "tauri",
  "tauri-build",
  "tokio",
-]
-
-[[package]]
-name = "otoha-svc"
-version = "0.5.0"
-dependencies = [
- "anyhow",
- "libc",
- "otoha-protocol",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "otoha-ui-renderer"
-version = "0.5.0"
-dependencies = [
- "cosmic-text",
- "png 0.17.16",
- "tiny-skia",
 ]
 
 [[package]]

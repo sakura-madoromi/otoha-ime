@@ -724,7 +724,7 @@ pub async fn apply_app_update(app: AppHandle, version: String) -> Result<Value, 
     //    （绕开 otoha-worker.service 的 NoNewPrivileges=true 沙箱，使 KDE/GNOME Polkit 正常弹出一次授权框）
     let ver_for_apply = version.clone();
     let res = tokio::task::spawn_blocking(move || -> Result<Value, String> {
-        let ctl_bin = otoha_svc::service::locate_ctl_bin();
+        let ctl_bin = otoha_host::service::locate_ctl_bin();
         let output = std::process::Command::new(&ctl_bin)
             .args([
                 "--json",

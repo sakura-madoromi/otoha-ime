@@ -30,7 +30,7 @@ for arg in "$@"; do
   esac
 done
 
-echo "[1/5] 编译 otoha-runtime、otoha-session、otoha-ui-renderer 与控制面 otohactl（release）..."
+echo "[1/5] 编译 otoha-runtime、otoha-session、otoha-candidate-ui 与控制面 otohactl（release）..."
 KEYS_JSON="$ROOT/packaging/otoha-release-keys.json"
 RT_UPDATE_URL="${OTOHA_UPDATE_BASE_URL:-https://api.otoha.madoromi.dev}"
 RT_PGP_KEYS="${OTOHA_UPDATE_PGP_KEYS_JSON:-}"
@@ -40,11 +40,11 @@ fi
 OTOHA_UPDATE_BASE_URL="$RT_UPDATE_URL" \
 OTOHA_UPDATE_PGP_KEYS_JSON="$RT_PGP_KEYS" \
 OTOHA_UPDATE_PUBKEYS_JSON="${OTOHA_UPDATE_PUBKEYS_JSON:-}" \
-  cargo build --release --locked --manifest-path "$ROOT/Cargo.toml" -p otoha-runtime
+  cargo build --release --locked --manifest-path "$ROOT/Cargo.toml" -p otoha-daemon
 env -u OTOHA_UPDATE_BASE_URL -u OTOHA_UPDATE_PUBKEYS_JSON -u OTOHA_UPDATE_PGP_KEYS_JSON \
-  cargo build --release --locked --manifest-path "$ROOT/Cargo.toml" -p otoha-session -p otoha-ui-renderer
+  cargo build --release --locked --manifest-path "$ROOT/Cargo.toml" -p otoha-session -p otoha-candidate-ui
 env -u OTOHA_UPDATE_BASE_URL -u OTOHA_UPDATE_PUBKEYS_JSON -u OTOHA_UPDATE_PGP_KEYS_JSON \
-  cargo build --release --locked --manifest-path "$ROOT/Cargo.toml" -p otoha-ctl --bin otohactl
+  cargo build --release --locked --manifest-path "$ROOT/Cargo.toml" -p otoha-cli --bin otohactl
 
 echo "[2/5] 组装 Otoha.app 目录结构与图标资源..."
 rm -rf "$APP_BUNDLE"

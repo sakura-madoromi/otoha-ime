@@ -1,5 +1,5 @@
 //! Windows 用户习惯。只记录确认上屏的短词与按应用切换的中英文状态。
-use otoha_rt::learning::{LearnedPhraseRecord, LearningIndex, types::*};
+use otoha_inference::learning::{LearnedPhraseRecord, LearningIndex, types::*};
 use otoha_session::session_fsm::{FsmCandidate, FsmCommitKind, FsmCommitRecord};
 use serde::{Deserialize, Serialize};
 use std::{

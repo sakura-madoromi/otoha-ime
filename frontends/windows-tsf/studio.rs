@@ -2,7 +2,7 @@
 //! 许可证：GPL-3.0-or-later
 use super::{Preferences, memory, preferences};
 use anyhow::{Context, Result, ensure};
-use otoha_rt::pinyin::{
+use otoha_inference::pinyin::{
     DoublePinyinDef, list_builtin_scheme_metas, load_custom_double_pinyin,
     save_custom_double_pinyin,
 };

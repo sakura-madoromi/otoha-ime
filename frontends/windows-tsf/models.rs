@@ -1,7 +1,7 @@
 //! Windows 本地模型库。安装目录只读，导入与选择仅作用于当前用户。
 //! 许可证：GPL-3.0-or-later
 use anyhow::{Result, ensure};
-use otoha_rt::{
+use otoha_inference::{
     config::RuntimeConfig,
     inference::{LoadedPack, ModelInfo},
     model_spec::{

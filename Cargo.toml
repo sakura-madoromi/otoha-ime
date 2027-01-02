@@ -1,15 +1,15 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/otoha-protocol",
-    "crates/otoha-session",
-    "crates/otoha-ui-renderer",
-    "crates/otoha-rt",
-    "crates/otoha-storage",
-    "crates/otoha-updater",
-    "crates/otoha-runtime",
-    "crates/otoha-svc",
-    "crates/otoha-ctl",
+    "crates/core/otoha-protocol",
+    "crates/core/otoha-inference",
+    "crates/core/otoha-storage",
+    "crates/ime-sdk/otoha-session",
+    "crates/ime-sdk/otoha-candidate-ui",
+    "crates/daemon/otoha-daemon",
+    "crates/control/otoha-host",
+    "crates/control/otoha-updater",
+    "crates/control/otoha-cli",
     "apps/studio/src-tauri",
 ]
 

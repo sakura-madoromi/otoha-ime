@@ -7,7 +7,7 @@
 
 use anyhow::{Result, anyhow, bail};
 use otoha_protocol::types::ServiceStatus;
-use otoha_svc::{ipc, service};
+use otoha_host::{ipc, service};
 use serde_json::Value;
 use std::time::Duration;
 

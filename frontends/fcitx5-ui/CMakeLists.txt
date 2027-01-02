@@ -15,10 +15,10 @@ find_package(Fcitx5ModuleNotificationItem QUIET)
 find_package(nlohmann_json QUIET)
 find_package(PkgConfig REQUIRED)
 
-# 定位或按需编译纯 Rust 渲染与动效静态库 crates/otoha-ui-renderer（复用共享 CMake 模块，强制 --locked）
+# 定位或按需编译纯 Rust 渲染与动效静态库 crates/ime-sdk/otoha-candidate-ui（复用共享 CMake 模块，强制 --locked）
 set(_otoha_repo_root "${CMAKE_CURRENT_SOURCE_DIR}/../..")
 include("${CMAKE_CURRENT_SOURCE_DIR}/../cmake/OtohaCommon.cmake")
-otoha_resolve_cargo_staticlib(_otoha_ui_lib_resolved otoha-ui-renderer otoha_ui_renderer OTOHA_UI_RENDERER_LIB "${_otoha_repo_root}")
+otoha_resolve_cargo_staticlib(_otoha_ui_lib_resolved otoha-candidate-ui otoha_ui_renderer OTOHA_UI_RENDERER_LIB "${_otoha_repo_root}")
 otoha_resolve_build_version(_otoha_build_ver _otoha_git_commit "${PROJECT_VERSION}" "${_otoha_repo_root}")
 
 set(_otoha_ui_sources
@@ -35,7 +35,7 @@ set(_otoha_ui_defs)
 set(_otoha_ui_includes
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
     "${CMAKE_CURRENT_SOURCE_DIR}/../common"
-    "${_otoha_repo_root}/crates/otoha-ui-renderer/include"
+    "${_otoha_repo_root}/crates/ime-sdk/otoha-candidate-ui/include"
     "${CMAKE_CURRENT_BINARY_DIR}/protocols"
 )
 
@@ -130,7 +130,7 @@ option(BUILD_TESTING "构建无头 Fcitx5 UI 插件冒烟测试" ON)
 if(BUILD_TESTING)
     add_executable(test_otoha_ui_ffi src/test_otoha_ui_ffi.cpp)
     target_include_directories(test_otoha_ui_ffi PRIVATE
-        "${_otoha_repo_root}/crates/otoha-ui-renderer/include"
+        "${_otoha_repo_root}/crates/ime-sdk/otoha-candidate-ui/include"
     )
     target_link_libraries(test_otoha_ui_ffi PRIVATE
         "${_otoha_ui_lib_resolved}"

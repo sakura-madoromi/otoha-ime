@@ -110,15 +110,15 @@ versions: dict[str, str] = {
 
 # 确认全部 10 个 Rust 工作区 crate 均继承 version.workspace = true（避免各 crate 独立漂移）
 for crate_toml in [
-    "crates/otoha-rt/Cargo.toml",
-    "crates/otoha-session/Cargo.toml",
-    "crates/otoha-ui-renderer/Cargo.toml",
-    "crates/otoha-storage/Cargo.toml",
-    "crates/otoha-protocol/Cargo.toml",
-    "crates/otoha-updater/Cargo.toml",
-    "crates/otoha-runtime/Cargo.toml",
-    "crates/otoha-svc/Cargo.toml",
-    "crates/otoha-ctl/Cargo.toml",
+    "crates/core/otoha-inference/Cargo.toml",
+    "crates/core/otoha-storage/Cargo.toml",
+    "crates/core/otoha-protocol/Cargo.toml",
+    "crates/ime-sdk/otoha-session/Cargo.toml",
+    "crates/ime-sdk/otoha-candidate-ui/Cargo.toml",
+    "crates/daemon/otoha-daemon/Cargo.toml",
+    "crates/control/otoha-host/Cargo.toml",
+    "crates/control/otoha-updater/Cargo.toml",
+    "crates/control/otoha-cli/Cargo.toml",
     "apps/studio/src-tauri/Cargo.toml",
 ]:
     txt = read_text(crate_toml)
@@ -334,20 +334,20 @@ if [[ "$check_zero_net" -eq 1 ]]; then
   fi
   echo "  [OK      ] otoha-session 零外部依赖审计通过（纯 std）"
 
-  rt_tree="$(cd "$repo_root" && cargo tree -p otoha-rt --locked)"
+  rt_tree="$(cd "$repo_root" && cargo tree -p otoha-inference --locked)"
   if printf '%s\n' "$rt_tree" | grep -iE '\b(reqwest|hyper|rustls|native-tls|tokio|rusqlite|ort|libloading|curl|ureq|surf|isahc|otoha-updater)\b'; then
-    echo "错误：检测到 otoha-rt 引入了网络、异步、SQLite、ORT 或更新器依赖！" >&2
+    echo "错误：检测到 otoha-inference 引入了网络、异步、SQLite、ORT 或更新器依赖！" >&2
     exit 1
   fi
-  echo "  [OK      ] otoha-rt 纯推理核心零网络/零异步/零 ORT 审计通过"
+  echo "  [OK      ] otoha-inference 纯推理核心零网络/零异步/零 ORT 审计通过"
 
-  for pkg in otoha-ui-renderer otoha-storage otoha-protocol otoha-svc otoha-ctl otoha-studio; do
+  for pkg in otoha-candidate-ui otoha-storage otoha-protocol otoha-host otoha-cli otoha-studio; do
     pkg_tree="$(cd "$repo_root" && cargo tree -p "$pkg" --locked)"
     if printf '%s\n' "$pkg_tree" | grep -iE '\b(reqwest|hyper|rustls|native-tls|curl|ureq|surf|isahc|otoha-updater)\b'; then
       echo "错误：检测到 ${pkg} 引入了网络或更新器依赖！" >&2
       exit 1
     fi
-    if [[ "$pkg" == "otoha-studio" || "$pkg" == "otoha-svc" ]] && printf '%s\n' "$pkg_tree" | grep -iE '\bpgp\b'; then
+    if [[ "$pkg" == "otoha-studio" || "$pkg" == "otoha-host" ]] && printf '%s\n' "$pkg_tree" | grep -iE '\bpgp\b'; then
       echo "错误：检测到 ${pkg} 引入了直接 OpenPGP 依赖！" >&2
       exit 1
     fi

@@ -23,7 +23,7 @@ try {
     try {
         $flags = if ($previous) { $previous } else { ($env:RUSTFLAGS -split '\s+' | Where-Object { $_ }) -join [char]31 }
         $env:CARGO_ENCODED_RUSTFLAGS = (@($flags, '-Ctarget-feature=+crt-static') | Where-Object { $_ }) -join [char]31
-        cargo build --locked --release --target $triple -p otoha-rt --example otoha-tsf-engine
+        cargo build --locked --release --target $triple -p otoha-inference --example otoha-tsf-engine
         if ($LASTEXITCODE) { throw '离线引擎编译失败。' }
     } finally {
         $env:CARGO_ENCODED_RUSTFLAGS = $previous

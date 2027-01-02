@@ -1,5 +1,5 @@
 //! 核心载荷转换为会话层的词块与单字列，保留原始编码范围。
-use otoha_rt::protocol;
+use otoha_inference::protocol;
 use otoha_session::matrix_state as session;
 
 pub fn payload(m: protocol::ComposeMatrixPayload) -> session::ComposeMatrixPayload {
@@ -46,7 +46,7 @@ pub fn pin(p: &session::PinnedChunkSpan) -> protocol::PinnedChunkSpan {
     }
 }
 
-pub fn config(cfg: &otoha_rt::config::RuntimeConfig, external: bool) -> session::MatrixConfig {
+pub fn config(cfg: &otoha_inference::config::RuntimeConfig, external: bool) -> session::MatrixConfig {
     use session::{MatrixRepredictMode as Mode, MatrixTriggerKey as Key};
     session::MatrixConfig {
         chunk_grid_enabled: external && cfg.chunk_grid_enabled,
@@ -58,8 +58,8 @@ pub fn config(cfg: &otoha_rt::config::RuntimeConfig, external: bool) -> session:
             _ => Key::CtrlDown,
         },
         chunk_repredict_mode: match cfg.chunk_repredict_mode {
-            otoha_rt::config::ChunkRepredictMode::Explicit => Mode::Explicit,
-            otoha_rt::config::ChunkRepredictMode::LockLeftAuto => Mode::LockLeftAuto,
+            otoha_inference::config::ChunkRepredictMode::Explicit => Mode::Explicit,
+            otoha_inference::config::ChunkRepredictMode::LockLeftAuto => Mode::LockLeftAuto,
         },
         ..Default::default()
     }

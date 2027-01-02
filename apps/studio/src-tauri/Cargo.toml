@@ -18,8 +18,8 @@ custom-protocol = ["tauri/custom-protocol"]
 
 [dependencies]
 anyhow = "1"
-otoha-protocol = { path = "../../../crates/otoha-protocol" }
-otoha-svc = { path = "../../../crates/otoha-svc" }
+otoha-protocol = { path = "../../../crates/core/otoha-protocol" }
+otoha-host = { path = "../../../crates/control/otoha-host" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tauri = { version = "2", features = ["tray-icon", "image-png"] }

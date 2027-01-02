@@ -1,7 +1,7 @@
 //! Windows 社区前端的独立会话和常驻推理。
 //! 许可证：GPL-3.0-or-later
 use anyhow::{Result, ensure};
-use otoha_rt::{
+use otoha_inference::{
     config::RuntimeConfig,
     protocol::{ComposeRequest, VERSION},
 };
@@ -581,8 +581,8 @@ fn main() -> Result<()> {
             .nth(2)
             .ok_or_else(|| anyhow::anyhow!("请传入新建的模型目录名"))?;
         std::fs::create_dir(&dest)?;
-        otoha_rt::omp_archive::extract_omp_to_dir(&path, Path::new(&dest))?;
-        otoha_rt::inference::LoadedPack::load(Path::new(&dest))?;
+        otoha_inference::omp_archive::extract_omp_to_dir(&path, Path::new(&dest))?;
+        otoha_inference::inference::LoadedPack::load(Path::new(&dest))?;
         return Ok(());
     }
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--check")) {

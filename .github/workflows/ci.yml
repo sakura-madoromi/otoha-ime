@@ -24,9 +24,9 @@ jobs:
       - name: Run release consistency & 8-crate zero-network audit
         run: ./tools/check-release-consistency.sh --check-zero-net
       - name: Run unit & integration tests (core workspace crates)
-        run: cargo test --locked -p otoha-rt -p otoha-session -p otoha-ui-renderer -p otoha-storage -p otoha-protocol -p otoha-svc -p otoha-updater -p otoha-runtime -p otoha-ctl
+        run: cargo test --locked -p otoha-inference -p otoha-session -p otoha-candidate-ui -p otoha-storage -p otoha-protocol -p otoha-host -p otoha-updater -p otoha-daemon -p otoha-cli
       - name: Run clippy (core workspace crates)
-        run: cargo clippy --locked --all-targets -p otoha-rt -p otoha-session -p otoha-ui-renderer -p otoha-storage -p otoha-protocol -p otoha-svc -p otoha-updater -p otoha-runtime -p otoha-ctl -- -D warnings
+        run: cargo clippy --locked --all-targets -p otoha-inference -p otoha-session -p otoha-candidate-ui -p otoha-storage -p otoha-protocol -p otoha-host -p otoha-updater -p otoha-daemon -p otoha-cli -- -D warnings
       - name: Verify Studio TypeScript types match otoha-protocol (ts-rs zero-drift)
         run: |
           cargo test --locked -p otoha-protocol --features ts-export export_studio_ts_types
@@ -96,8 +96,8 @@ jobs:
         run: |
           pacman -Syu --noconfirm --needed base-devel cmake ninja fcitx5 nlohmann-json wayland libxcb xcb-util-wm ttf-dejavu git rust
       - uses: actions/checkout@v4
-      - name: Build otoha-session & otoha-ui-renderer static libraries
-        run: cargo build --release --locked -p otoha-session -p otoha-ui-renderer
+      - name: Build otoha-session & otoha-candidate-ui static libraries
+        run: cargo build --release --locked -p otoha-session -p otoha-candidate-ui
       - name: Configure, build and test fcitx5-otoha
         env:
           OTOHA_GIT_COMMIT: ${{ github.sha }}

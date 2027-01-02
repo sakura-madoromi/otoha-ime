@@ -79,9 +79,9 @@ if ($HasPrebuiltRust) {
     Remove-Item Env:OTOHA_UPDATE_PUBKEYS_JSON -ErrorAction SilentlyContinue
     Remove-Item Env:OTOHA_UPDATE_PGP_KEYS_JSON -ErrorAction SilentlyContinue
 
-    & cargo build --release --locked -p otoha-runtime -p otoha-studio --manifest-path (Join-Path $RepoRoot "Cargo.toml")
+    & cargo build --release --locked -p otoha-daemon -p otoha-studio --manifest-path (Join-Path $RepoRoot "Cargo.toml")
     if ($LASTEXITCODE -ne 0) { throw "编译 otoha-runtime / otoha-studio 失败" }
-    & cargo build --release --locked -p otoha-ctl --bin otoha-launch --manifest-path (Join-Path $RepoRoot "Cargo.toml")
+    & cargo build --release --locked -p otoha-cli --bin otoha-launch --manifest-path (Join-Path $RepoRoot "Cargo.toml")
     if ($LASTEXITCODE -ne 0) { throw "编译 otoha-launch 失败" }
 
     # 仅在编译 otohactl.exe 时注入更新服务地址与受信任 OpenPGP 公钥环
@@ -99,7 +99,7 @@ if ($HasPrebuiltRust) {
     } elseif (Test-Path $KeysJsonPath) {
       $env:OTOHA_UPDATE_PGP_KEYS_JSON = (Get-Content -Raw -Encoding UTF8 $KeysJsonPath)
     }
-    & cargo build --release --locked -p otoha-ctl --bin otohactl --manifest-path (Join-Path $RepoRoot "Cargo.toml")
+    & cargo build --release --locked -p otoha-cli --bin otohactl --manifest-path (Join-Path $RepoRoot "Cargo.toml")
     if ($LASTEXITCODE -ne 0) { throw "编译 otohactl 失败" }
   } finally {
     if ($null -eq $SavedUrl) { Remove-Item Env:OTOHA_UPDATE_BASE_URL -ErrorAction SilentlyContinue } else { $env:OTOHA_UPDATE_BASE_URL = $SavedUrl }

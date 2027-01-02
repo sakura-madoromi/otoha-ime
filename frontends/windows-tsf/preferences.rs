@@ -1,5 +1,5 @@
 //! 只读用户主动保存的前端选项，不把运行时状态或打字历史写回配置。
-use otoha_rt::{
+use otoha_inference::{
     composer::UserPhraseLookup,
     config::{ConfigPatch, RuntimeConfig, ToolsConfig, UserPhrase},
 };
@@ -46,7 +46,7 @@ pub struct Preferences {
 pub struct Advanced {
     pub chunk_grid_enabled: Option<bool>,
     pub chunk_grid_trigger_key: Option<String>,
-    pub chunk_repredict_mode: Option<otoha_rt::config::ChunkRepredictMode>,
+    pub chunk_repredict_mode: Option<otoha_inference::config::ChunkRepredictMode>,
     pub chunk_low_margin_threshold: Option<f32>,
     pub beam_width: Option<usize>,
     pub beam_prune_gap: Option<f32>,

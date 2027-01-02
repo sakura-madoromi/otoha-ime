@@ -2,7 +2,7 @@
 //! 许可证：GPL-3.0-or-later
 use super::{Preferences, memory::Memory, models, preferences};
 use anyhow::{Context, Result, ensure};
-use otoha_rt::{
+use otoha_inference::{
     composer::{ComposeLruCache, run_compose},
     config::RuntimeConfig,
     inference::LoadedPack,
@@ -123,7 +123,7 @@ impl Pool {
         let custom = home
             .map(|dir| dir.join("custom_double_pinyin.json"))
             .filter(|_| prefs.scheme == "custom" && stamp[1].is_some_and(|(_, n)| n < 65536))
-            .map(|file| otoha_rt::pinyin::load_custom_double_pinyin(&file))
+            .map(|file| otoha_inference::pinyin::load_custom_double_pinyin(&file))
             .unwrap_or_else(|| builtin_double_pinyin_defs().remove(0));
         let mut cfg = prefs.runtime();
         let (syllables, pinyin, prefix_limit) = {

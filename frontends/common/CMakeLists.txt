@@ -18,7 +18,7 @@ if(NOT TARGET otoha_common)
   )
   target_include_directories(otoha_common PUBLIC
     "${CMAKE_CURRENT_LIST_DIR}"
-    "${CMAKE_CURRENT_LIST_DIR}/../../crates/otoha-session/include"
+    "${CMAKE_CURRENT_LIST_DIR}/../../crates/ime-sdk/otoha-session/include"
   )
 
   # 定位或按需编译零外部依赖 Rust 静态库 otoha-session（复用共享 CMake 模块）
