@@ -13,7 +13,7 @@ pub mod linux;
 mod linux_tray;
 pub mod unsupported;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use async_channel::Sender;
@@ -87,6 +87,11 @@ pub trait DesktopHost: Send + Sync {
     /// 在系统文件管理器中打开已存在的本地目录。
     fn open_local_dir(&self, dir: &Path) -> Result<()>;
 
+    /// 返回分享卡片默认导出目录（优先 `XDG_PICTURES_DIR` -> `~/Pictures` -> `~/Downloads` -> `$HOME`，拼接 `Otoha`）。
+    fn share_card_dir(&self) -> Result<PathBuf> {
+        default_share_card_dir()
+    }
+
     /// 启动系统托盘图标与菜单，并把交互事件投递至 `cmd_tx`。
     fn spawn_tray(
         &self,
@@ -105,6 +110,92 @@ pub fn default_host() -> Box<dyn DesktopHost> {
     {
         Box::new(unsupported::UnsupportedDesktopHost)
     }
+}
+
+/// 解析分享卡片默认导出目录：`XDG_PICTURES_DIR`（含 `user-dirs.dirs`）-> `~/Pictures` -> `~/Downloads` -> `$HOME`，再拼接 `Otoha`。
+pub fn default_share_card_dir() -> Result<PathBuf> {
+    let home = std::env::var("HOME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+    let xdg_config = std::env::var("XDG_CONFIG_HOME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+    let xdg_pictures = std::env::var("XDG_PICTURES_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    resolve_share_card_dir_with(home.as_deref(), xdg_config.as_deref(), xdg_pictures.as_deref())
+}
+
+/// 按给定环境变量解析分享卡片目录（供生产实现与单元测试共用）。
+pub fn resolve_share_card_dir_with(
+    home: Option<&Path>,
+    xdg_config_home: Option<&Path>,
+    xdg_pictures_env: Option<&str>,
+) -> Result<PathBuf> {
+    if let Some(raw) = xdg_pictures_env
+        && let Some(p) = expand_xdg_dir_value(raw, home)
+    {
+        return Ok(p.join("Otoha"));
+    }
+    let cfg_dir = xdg_config_home
+        .map(Path::to_path_buf)
+        .or_else(|| home.map(|h| h.join(".config")));
+    if let Some(user_dirs) = cfg_dir.map(|d| d.join("user-dirs.dirs"))
+        && let Ok(content) = std::fs::read_to_string(user_dirs)
+        && let Some(pic) = parse_xdg_user_dirs_pictures(&content, home)
+    {
+        return Ok(pic.join("Otoha"));
+    }
+    let Some(home_dir) = home else {
+        anyhow::bail!("无法定位系统图片或下载目录（HOME 未设置）");
+    };
+    let pictures = home_dir.join("Pictures");
+    if pictures.is_dir() {
+        return Ok(pictures.join("Otoha"));
+    }
+    let downloads = home_dir.join("Downloads");
+    if downloads.is_dir() {
+        return Ok(downloads.join("Otoha"));
+    }
+    Ok(pictures.join("Otoha"))
+}
+
+/// 从 `~/.config/user-dirs.dirs` 内容中解析 `XDG_PICTURES_DIR`。
+pub(crate) fn parse_xdg_user_dirs_pictures(content: &str, home: Option<&Path>) -> Option<PathBuf> {
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('#') {
+            continue;
+        }
+        let Some(val) = trimmed.strip_prefix("XDG_PICTURES_DIR=") else {
+            continue;
+        };
+        let unquoted = val.trim().trim_matches('"').trim_matches('\'');
+        if let Some(path) = expand_xdg_dir_value(unquoted, home) {
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn expand_xdg_dir_value(raw: &str, home: Option<&Path>) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix("$HOME/") {
+        return home.map(|h| h.join(rest));
+    }
+    if trimmed == "$HOME" {
+        return home.map(Path::to_path_buf);
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        return home.map(|h| h.join(rest));
+    }
+    let path = PathBuf::from(trimmed);
+    path.is_absolute().then_some(path)
 }
 
 /// 将 `ActivationCommand` 编码为单实例 Unix Socket 单行协议消息。

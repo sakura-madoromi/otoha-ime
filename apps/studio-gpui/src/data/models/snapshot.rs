@@ -1,8 +1,9 @@
-//! 全量视图快照（`StudioSnapshot`）与更新中心核心状态快照（`UpdaterSnapshot`）。
+//! 全量视图快照（`StudioSnapshot`）、更新中心快照与实时下载进度模型。
 //!
 //! 作为后端 `StudioBackend::fetch_snapshot` 产出的唯一只读状态根对象，
-//! 聚合守护进程在线态、配置、模型/扩展包、词库、统计、更新中心与系统诊断。
+//! 聚合守护进程在线态、配置、模型/扩展包、词库、统计、Trace 采集、更新中心与系统诊断。
 
+use otoha_protocol::types::UpdateProgressEvent;
 use serde::{Deserialize, Serialize};
 
 use super::catalog::{
@@ -16,6 +17,7 @@ use super::lexicon::{
     UserPhraseEntry,
 };
 use super::stats::{DiagnosticReport, StatsSnapshot};
+use super::trace::{TraceCaptureConfig, TraceKeyInfo, TraceStatus};
 
 /// 在线更新发布通道。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -37,15 +39,81 @@ impl UpdateChannel {
     }
 }
 
-/// 下载或安装阶段实时进度状态。
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// 跨线程实时非阻塞下载/导入进度快照（完整保留协议全部 8 个字段，防止模型/词库/应用进度互串）。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LiveProgress {
+    /// 任务类别（`"model"` / `"lexicon"` / `"rule"` / `"app"` / `"catalog"`）。
+    pub kind: String,
+    /// 目标资产标识（如模型 ID、扩展包 ID 或应用版本号）。
+    pub target_id: String,
+    /// 当前命中镜像名称。
+    pub mirror_name: String,
+    /// 已下载字节数。
+    pub downloaded_bytes: u64,
+    /// 总字节数（未知时为 `0`）。
+    pub total_bytes: u64,
+    /// 百分比进度（`0.0..=100.0`）。
+    pub percent: f64,
+    /// 当前阶段（`"downloading"` / `"verifying"` / `"importing"` 等）。
+    pub stage: String,
+    /// 人类可读状态文案。
+    pub message: String,
+}
+
+impl From<UpdateProgressEvent> for LiveProgress {
+    fn from(ev: UpdateProgressEvent) -> Self {
+        Self {
+            kind: ev.kind,
+            target_id: ev.target_id,
+            mirror_name: ev.mirror_name,
+            downloaded_bytes: ev.downloaded_bytes,
+            total_bytes: ev.total_bytes,
+            percent: ev.percent,
+            stage: ev.stage,
+            message: ev.message,
+        }
+    }
+}
+
+/// 下载或安装阶段实时进度状态（挂在 `UpdaterSnapshot::progress`，兼容既有三字段并补充完整元数据）。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct UpdaterProgress {
-    /// 阶段描述（如 `"下载应用更新包"`）。
+    /// 阶段描述（如 `"downloading"` / `"importing"`）。
     pub stage: String,
     /// 归一化进度 `0.0..=1.0`。
     pub ratio: f32,
     /// 附加明细（如 `"18.4 / 29.0 MiB"`）。
     pub detail: String,
+    /// 任务类别（`"model"` / `"lexicon"` / `"rule"` / `"app"`）。
+    pub kind: String,
+    /// 目标资产标识。
+    pub target_id: String,
+    /// 当前命中镜像名称。
+    pub mirror_name: String,
+    /// 已下载字节数。
+    pub downloaded_bytes: u64,
+    /// 总字节数。
+    pub total_bytes: u64,
+    /// 原始百分比 `0.0..=100.0`。
+    pub percent: f64,
+}
+
+impl From<&LiveProgress> for UpdaterProgress {
+    fn from(lp: &LiveProgress) -> Self {
+        Self {
+            stage: lp.stage.clone(),
+            ratio: (lp.percent / 100.0).clamp(0.0, 1.0) as f32,
+            detail: lp.message.clone(),
+            kind: lp.kind.clone(),
+            target_id: lp.target_id.clone(),
+            mirror_name: lp.mirror_name.clone(),
+            downloaded_bytes: lp.downloaded_bytes,
+            total_bytes: lp.total_bytes,
+            percent: lp.percent,
+        }
+    }
 }
 
 /// 更新中心状态快照（严格遵循先授权后联网的隐私门控）。
@@ -129,7 +197,7 @@ pub struct StudioSnapshot {
     pub user_phrases: Vec<UserPhraseEntry>,
     /// 本地自学习短语列表。
     pub learned_phrases: Vec<LearnedPhraseEntry>,
-    /// 瘦身版输入与推理统计数据快照。
+    /// 输入与推理统计数据快照（内含完整 `report: StatsReport`）。
     pub stats: StatsSnapshot,
     /// 最近一次系统诊断结果。
     pub diagnostics: DiagnosticReport,
@@ -139,6 +207,21 @@ pub struct StudioSnapshot {
     /// 守护进程版本与 Studio 版本是否失配（仅在线时有效）。
     #[serde(default)]
     pub version_mismatch: bool,
+    /// 当前活跃模型是否支持 V2.1 DAG 联合解码（映射自 `status.supports_dag`）。
+    #[serde(default)]
+    pub supports_dag: bool,
+    /// OpenPGP 加密输入诊断语料采集当前是否实际处于激活录制态（映射自 `status.trace_capture_active`）。
+    #[serde(default)]
+    pub trace_capture_active: bool,
+    /// OpenPGP 加密输入诊断语料采集配置（映射自 `config.trace_capture`）。
+    #[serde(default)]
+    pub trace_capture: TraceCaptureConfig,
+    /// OpenPGP 加密输入诊断语料采集运行态与磁盘占用摘要（映射自 `get_trace_status`）。
+    #[serde(default)]
+    pub trace_status: Option<TraceStatus>,
+    /// 最近一次通过校验的 OpenPGP 公钥摘要。
+    #[serde(default)]
+    pub last_validated_trace_key: Option<TraceKeyInfo>,
     /// 已观测与手动钉选的完整应用初始模式清单。
     #[serde(default)]
     pub observed_app_modes: Vec<AppModeEntrySummary>,
@@ -163,6 +246,12 @@ pub struct StudioSnapshot {
     /// 最近一次统计脱敏导出文本（JSON 或 CSV）。
     #[serde(default)]
     pub last_export_content: Option<String>,
+    /// 最近一次批量导入自定义短语成功的条数。
+    #[serde(default)]
+    pub last_imported_phrase_count: Option<u64>,
+    /// 当应用暂存升级包已成功交由 `otohactl apply-bundle --relaunch-studio` 接管时置 `true`，提示壳层退出。
+    #[serde(default)]
+    pub exit_requested: bool,
 }
 
 impl StudioSnapshot {

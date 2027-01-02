@@ -36,6 +36,9 @@ pub(crate) fn build_config_patch_json(endpoint: &str, patch: &ExtendedConfigPatc
         ExtendedConfigPatch::ChunkLowMarginThresholdX100(v) => {
             json!({ "chunk_low_margin_threshold": f64::from(*v) / 100.0 })
         }
+        ExtendedConfigPatch::AutoPunctEnabled(v) => json!({ "auto_punct_enabled": v }),
+        ExtendedConfigPatch::AutoPunctCommitKey(v) => json!({ "auto_punct_commit_key": v }),
+        ExtendedConfigPatch::AutoPunctGhostPreview(v) => json!({ "auto_punct_ghost_preview": v }),
         ExtendedConfigPatch::StatsEnabled(v) => json!({ "stats_enabled": v }),
         ExtendedConfigPatch::LearningEnabled(v) => json!({ "learning_enabled": v }),
         ExtendedConfigPatch::ContextDisambiguationEnabled(v) => {

@@ -3,7 +3,7 @@
 //! 保持零未用代码与清晰错误契约，便于 macOS / Windows 社区贡献者参照
 //! `DesktopHost` trait 在独立文件中实现各自平台的单实例锁、开机自启与托盘集成。
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
 use async_channel::Sender;
@@ -37,6 +37,10 @@ impl DesktopHost for UnsupportedDesktopHost {
 
     fn open_local_dir(&self, _dir: &Path) -> Result<()> {
         bail!("当前平台尚未实现本地目录打开，请参考 platform/linux.rs 补充适配器")
+    }
+
+    fn share_card_dir(&self) -> Result<PathBuf> {
+        super::default_share_card_dir()
     }
 
     fn spawn_tray(

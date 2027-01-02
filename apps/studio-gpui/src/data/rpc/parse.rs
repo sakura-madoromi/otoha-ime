@@ -1,7 +1,6 @@
 //! 离线守护进程 JSON 响应解析器（模型、SAE、扩展包、方案、短语、统计与诊断）。
 //!
-//! 从 `backend::runtime_rpc` 拆出以保持每个模块精炼（≤ 300 行），
-//! 纯值映射与只读查询，不包含写副作用。
+//! 完整解析 17 字段 `ModelInfo`、`InstalledSaePatch`、`InstalledLexiconPack`、`InstalledRulePack`。
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -14,7 +13,7 @@ use super::metrics::{parse_learned_entries, parse_stats_report};
 use crate::data::{
     AppModeRule, DiagnosticCheck, DiagnosticReport, DiagnosticSeverity, ExtensionPackKind,
     ExtensionPackSummary, KeyCapMeta, LearnedPhraseEntry, ModelSummary, SaePatchSummary,
-    SchemeSummary, StatsRange, StatsSnapshot, StudioSnapshot,
+    SchemeSummary, StatsRange, StatsSnapshot, StudioSnapshot, format_byte_size,
 };
 
 const IPC_SHORT: Duration = Duration::from_secs(4);
@@ -95,16 +94,33 @@ fn parse_diagnostic_check(raw: &Value) -> DiagnosticCheck {
     }
 }
 
+/// 解析全部 17 项 `ModelInfo` 协议字段。
 pub(crate) fn parse_models(val: &Value) -> Vec<ModelSummary> {
     val.as_array()
         .map(|arr| {
             arr.iter()
                 .filter_map(|m| {
+                    let id = m["id"].as_str()?.to_owned();
                     Some(ModelSummary {
-                        id: m["id"].as_str()?.to_owned(),
+                        display_name: non_empty_str(m, "display_name")
+                            .unwrap_or_else(|| id.clone()),
+                        id,
                         active: bool_field(m, "active", false),
                         valid: bool_field(m, "valid", true),
                         compatible: bool_field(m, "compatible", true),
+                        path: str_field(m, "path"),
+                        spec_version: str_field(m, "spec_version"),
+                        format_version: m["format_version"].as_u64().unwrap_or(2) as u32,
+                        size_bytes: m["size_bytes"].as_u64().unwrap_or(0),
+                        checkpoint_sha256: str_field(m, "checkpoint_sha256"),
+                        incompatibility_reason: non_empty_str(m, "incompatibility_reason"),
+                        required_capabilities: str_vec_field(m, "required_capabilities"),
+                        source: str_field(m, "source"),
+                        read_only: bool_field(m, "read_only", false),
+                        min_runtime_version: str_field(m, "min_runtime_version"),
+                        license: str_field(m, "license"),
+                        lexicon_sha256_prefix: str_field(m, "lexicon_sha256_prefix"),
+                        step: m["step"].as_u64().unwrap_or(0),
                     })
                 })
                 .collect()
@@ -112,6 +128,7 @@ pub(crate) fn parse_models(val: &Value) -> Vec<ModelSummary> {
         .unwrap_or_default()
 }
 
+/// 解析完整 `InstalledSaePatch` 协议字段并自适应格式化体积（`B` / `KiB` / `MiB`）。
 pub(crate) fn parse_sae_patches(val: &Value) -> Vec<SaePatchSummary> {
     val.as_array()
         .map(|arr| {
@@ -129,7 +146,14 @@ pub(crate) fn parse_sae_patches(val: &Value) -> Vec<SaePatchSummary> {
                         id,
                         target_model_id: str_field(p, "model_id"),
                         active: bool_field(p, "active", false),
-                        size_label: format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0)),
+                        size_label: format_byte_size(bytes),
+                        source: non_empty_str(p, "source").unwrap_or_else(|| "external".to_owned()),
+                        sites: str_vec_field(p, "sites"),
+                        total_features: p["total_features"].as_u64().unwrap_or(0) as usize,
+                        checkpoint_sha256: str_field(p, "checkpoint_sha256"),
+                        size_bytes: bytes,
+                        edits_json: non_empty_str(p, "edits_json"),
+                        imported_at: non_empty_str(p, "imported_at"),
                     })
                 })
                 .collect()
@@ -137,6 +161,7 @@ pub(crate) fn parse_sae_patches(val: &Value) -> Vec<SaePatchSummary> {
         .unwrap_or_default()
 }
 
+/// 解析完整 OLP / ORP 扩展包元数据。
 pub(crate) fn parse_packs(val: &Value, kind: ExtensionPackKind) -> Vec<ExtensionPackSummary> {
     let id_key = if kind == ExtensionPackKind::Lexicon { "lexicon_id" } else { "rule_id" };
     val.as_array()
@@ -147,6 +172,7 @@ pub(crate) fn parse_packs(val: &Value, kind: ExtensionPackKind) -> Vec<Extension
                     let has_tripped = p["health"]
                         .as_array()
                         .is_some_and(|hs| hs.iter().any(|h| bool_field(h, "tripped", false)));
+                    let script_count = p["script_count"].as_u64().unwrap_or(0) as u32;
                     Some(ExtensionPackSummary {
                         name: non_empty_str(p, "display_name").unwrap_or_else(|| id.clone()),
                         id,
@@ -164,6 +190,13 @@ pub(crate) fn parse_packs(val: &Value, kind: ExtensionPackKind) -> Vec<Extension
                         valid: bool_field(p, "valid", true),
                         error: non_empty_str(p, "error"),
                         has_tripped_script: has_tripped,
+                        author: str_field(p, "author"),
+                        license: str_field(p, "license"),
+                        min_runtime_version: str_field(p, "min_runtime_version"),
+                        domain_tags: str_vec_field(p, "domain_tags"),
+                        permissions: str_vec_field(p, "permissions"),
+                        path: str_field(p, "path"),
+                        script_count,
                     })
                 })
                 .collect()
@@ -184,14 +217,7 @@ pub(crate) fn parse_schemes(val: &Value) -> Vec<SchemeSummary> {
                                     Some(KeyCapMeta {
                                         key: k["key"].as_str()?.to_owned(),
                                         initial: str_field(k, "initial"),
-                                        finals: k["finals"]
-                                            .as_array()
-                                            .map(|f| {
-                                                f.iter()
-                                                    .filter_map(|x| x.as_str().map(str::to_owned))
-                                                    .collect()
-                                            })
-                                            .unwrap_or_default(),
+                                        finals: str_vec_field(k, "finals"),
                                     })
                                 })
                                 .collect()
@@ -209,13 +235,6 @@ pub(crate) fn parse_schemes(val: &Value) -> Vec<SchemeSummary> {
                 })
                 .collect()
         })
-        .unwrap_or_default()
-}
-
-pub(crate) fn fetch_app_modes(endpoint: &str) -> Vec<AppModeRule> {
-    ipc::call_rpc(endpoint, &json!({"type": "list_app_modes"}), IPC_SHORT)
-        .ok()
-        .map(|v| parse_app_modes(&v))
         .unwrap_or_default()
 }
 
@@ -275,6 +294,13 @@ pub(crate) fn normalize_app_mode_for_ui(mode: &str) -> &'static str {
 
 pub(crate) fn str_field(v: &Value, key: &str) -> String {
     v[key].as_str().unwrap_or("").to_owned()
+}
+
+pub(crate) fn str_vec_field(v: &Value, key: &str) -> Vec<String> {
+    v[key]
+        .as_array()
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect())
+        .unwrap_or_default()
 }
 
 pub(crate) fn non_empty_str(v: &Value, key: &str) -> Option<String> {

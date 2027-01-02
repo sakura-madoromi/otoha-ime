@@ -7,5 +7,6 @@
 //! - `poller`：无窗托盘常驻期间运行的 6 小时轻量后台轮询器。
 
 pub(crate) mod catalog;
+pub(crate) mod downloads;
 pub(crate) mod ops;
 pub mod poller;

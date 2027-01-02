@@ -79,6 +79,19 @@ pub(crate) fn parse_extended_config(cfg: &Value) -> ExtendedConfigSummary {
             "chunk_low_margin_threshold",
             def.chunk_low_margin_threshold,
         ),
+        auto_punct_enabled: bool_field(cfg, "auto_punct_enabled", def.auto_punct_enabled),
+        auto_punct_commit_key: non_empty_str(cfg, "auto_punct_commit_key")
+            .unwrap_or(def.auto_punct_commit_key),
+        auto_punct_ghost_preview: bool_field(
+            cfg,
+            "auto_punct_ghost_preview",
+            def.auto_punct_ghost_preview,
+        ),
+        model_supports_auto_punct: bool_field(
+            cfg,
+            "model_supports_auto_punct",
+            def.model_supports_auto_punct,
+        ),
         stats_enabled: bool_field(cfg, "stats_enabled", def.stats_enabled),
         learning_enabled: bool_field(cfg, "learning_enabled", def.learning_enabled),
         context_disambiguation_enabled: bool_field(
@@ -221,10 +234,20 @@ pub(crate) fn custom_keymap_to_protocol(k: &CustomKeymapSummary) -> Result<Doubl
     };
     let mut finals = BTreeMap::new();
     for (fin, keys) in &k.finals {
-        let chars: Vec<char> = keys.iter().filter_map(|s| s.chars().next()).collect();
+        let chars: Vec<char> = keys
+            .iter()
+            .filter_map(|s| s.chars().next().map(|c| c.to_ascii_lowercase()))
+            .collect();
         if !chars.is_empty() {
             finals.insert(fin.clone(), chars);
         }
+    }
+    // `ve` 未单独配置 `ue` 时自动镜像回写，保证 `jue/que/xue/yue` 与 `nve/lve` 正常切分。
+    if let Some(ve_keys) = finals.get("ve").cloned()
+        && !ve_keys.is_empty()
+        && finals.get("ue").is_none_or(|v| v.is_empty())
+    {
+        finals.insert("ue".to_owned(), ve_keys);
     }
     Ok(DoublePinyinDef {
         id: if k.id.trim().is_empty() { "custom".to_owned() } else { k.id.clone() },

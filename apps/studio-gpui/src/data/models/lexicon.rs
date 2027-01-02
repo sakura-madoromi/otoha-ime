@@ -1,8 +1,9 @@
 //! 用户短语、内置经典词库与本地自学习状态领域模型。
 //!
 //! 对齐 `otoha-protocol::types::{UserPhrase, LearningStatus}` 及内置 `OLEX` 词库元信息，
-//! 纯 Rust 无 GPUI 依赖，供词库与短语视图及 RPC 解析器使用。
+//! 并提供 TSV 备份正确列序（`text\tcode\tweight`）转义、短语校验与自学习来源中文映射。
 
+use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
 /// 词库页当前选中的子标签。
@@ -52,7 +53,7 @@ pub struct LearnedPhraseEntry {
     pub text: String,
     /// 累计显式上屏频次（映射自协议 `explicit_count`）。
     pub freq: u32,
-    /// 最近使用日期描述（由协议 `updated_at` 格式化）。
+    /// 最近使用日期描述（`YYYY-MM-DD`，由协议 `updated_at` 格式化）。
     pub last_used: String,
     /// 毕业所需显式确认次数（映射自协议 `required_count`）。
     #[serde(default)]
@@ -69,6 +70,78 @@ pub struct LearnedPhraseEntry {
     /// 最近更新 Unix 时间戳（秒，映射自协议 `updated_at`）。
     #[serde(default)]
     pub updated_at: i64,
+    /// 简码索引（映射自协议 `abbr_key`）。
+    #[serde(default)]
+    pub abbr_key: String,
+    /// 精确到分钟的最近使用时间描述（`YYYY-MM-DD HH:MM`）。
+    #[serde(default)]
+    pub last_used_time: String,
+}
+
+impl LearnedPhraseEntry {
+    /// 判断自学习词条是否已毕业生效（兼容 `stage == "active"` 与显式次数兜底）。
+    pub fn is_active(&self) -> bool {
+        self.stage == "active" || (self.required_count > 0 && self.freq >= self.required_count)
+    }
+}
+
+/// 将自学习词条 `origin` 映射为面向用户的中文来源标签。
+pub fn learned_origin_label(origin: &str) -> &'static str {
+    match origin {
+        "oov_segment" | "segment" => "分段造词",
+        "oov_correct" => "纠错新词",
+        "oov_pair" | "pair" => "凑对造词",
+        "rare_lex" => "冷门专名",
+        _ => "个人新词",
+    }
+}
+
+/// 对自定义短语正文执行 TSV 备份安全转义（与后端 `parse_import_text` 严格对称）：
+/// 剔除 `\r`，并依次转义 `\`、`\n`、`\t`。
+pub fn escape_backup_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\r' => {}
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// 按后端 `parse_import_text` 期望列序导出自定义短语 TSV 备份：`escape(text)\tcode\tweight`。
+pub fn format_user_phrases_tsv(phrases: &[FullUserPhraseEntry]) -> String {
+    phrases
+        .iter()
+        .map(|p| format!("{}\t{}\t{}", escape_backup_text(&p.text), p.code, p.weight))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// 校验并归一化单条用户自定义短语的触发编码与正文：
+/// - `code` 去除空白并转小写，须满足 `^[a-z0-9;]{1,32}$`；
+/// - `text` 非空且不超过 256 个 Unicode 字符。
+pub fn validate_user_phrase(code: &str, text: &str) -> Result<(String, String)> {
+    let norm_code = code.trim().to_ascii_lowercase();
+    if norm_code.is_empty()
+        || norm_code.len() > 32
+        || !norm_code
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b';')
+    {
+        bail!("触发编码仅支持 1–32 位小写字母、数字或分号 ;");
+    }
+    let trimmed_text = text.trim();
+    if trimmed_text.is_empty() {
+        bail!("短语正文不能为空");
+    }
+    if trimmed_text.chars().count() > 256 {
+        bail!("短语正文长度不能超过 256 个字符");
+    }
+    Ok((norm_code, trimmed_text.to_owned()))
 }
 
 /// 内置经典 OLEX 词库详情摘要（镜像 `status.lexicon`）。

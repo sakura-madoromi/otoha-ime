@@ -1,14 +1,37 @@
-//! 模型包、SAE 补丁、扩展包目录、官方公告、版本历史与心跳预览模型。
+//! 本地模型包、SAE 补丁、扩展包与 ORP 动态参数模型（并重导出在线目录模型）。
 //!
-//! 对齐 `otoha-protocol` 的模型/扩展包与更新目录结构，纯 Rust 无 GPUI 依赖，
-//! 供「推理引擎」「检查更新」及全局公告横幅消费。
+//! 完整对齐 `otoha-protocol` 与 `otoha-inference` 的全部 17 项 `ModelInfo` 字段、
+//! `InstalledSaePatch`、`InstalledLexiconPack` 与 `InstalledRulePack`。
 
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-/// 本地已安装模型包摘要。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub use super::updater_models::{
+    AnnouncementSummary, AppReleaseHistoryItem, OnlineModelEntry, OnlinePackEntry,
+    TelemetryPreviewSummary, UpdaterExtendedSummary,
+};
+
+/// 自适应字节体积格式化（`B` / `KiB` / `MiB` / `GiB`），避免小补丁显示 `0.0 MiB`。
+pub fn format_byte_size(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if b < MIB {
+        format!("{:.1} KiB", b / KIB)
+    } else if b < GIB {
+        format!("{:.1} MiB", b / MIB)
+    } else {
+        format!("{:.2} GiB", b / GIB)
+    }
+}
+
+/// 本地已安装模型包摘要（完整覆盖 `ModelInfo` 全部 17 项协议字段）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ModelSummary {
     /// 模型唯一标识符。
     pub id: String,
@@ -18,10 +41,62 @@ pub struct ModelSummary {
     pub valid: bool,
     /// 与当前推理引擎版本是否兼容。
     pub compatible: bool,
+    /// 模型展示名称。
+    pub display_name: String,
+    /// 本地模型包目录路径。
+    pub path: String,
+    /// OMP 规范版本（如 `"2.0"` / `"2.1"`）。
+    pub spec_version: String,
+    /// 二进制格式主版本号（`1` 或 `2`）。
+    pub format_version: u32,
+    /// 模型包总字节体积。
+    pub size_bytes: u64,
+    /// 权重检查点 SHA-256 哈希。
+    pub checkpoint_sha256: String,
+    /// 与当前运行时不兼容的原因详情。
+    pub incompatibility_reason: Option<String>,
+    /// 模型声明的运行时能力需求清单（如 `"dag_v2_1"` / `"auto_punct_v1"`）。
+    pub required_capabilities: Vec<String>,
+    /// 模型来源标识（`"user"` 或 `"bundled"`）。
+    pub source: String,
+    /// 是否位于安装包只读目录。
+    pub read_only: bool,
+    /// 最低要求运行时版本号。
+    pub min_runtime_version: String,
+    /// 模型许可证标识。
+    pub license: String,
+    /// 内嵌基础词库 SHA-256 前缀。
+    pub lexicon_sha256_prefix: String,
+    /// 模型训练检查点步数。
+    pub step: u64,
 }
 
-/// 本地 SAE 微调补丁摘要。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+impl ModelSummary {
+    /// 返回用于界面展示的友好名称（缺失时回落 `id`）。
+    pub fn title(&self) -> &str {
+        if self.display_name.trim().is_empty() {
+            &self.id
+        } else {
+            &self.display_name
+        }
+    }
+
+    /// 判断模型是否声明支持 V2.1 DAG 联合解码。
+    pub fn supports_dag(&self) -> bool {
+        self.required_capabilities
+            .iter()
+            .any(|c| c.contains("dag"))
+    }
+
+    /// 判断模型是否来自随安装包内置只读目录。
+    pub fn is_bundled(&self) -> bool {
+        self.read_only || self.source == "bundled"
+    }
+}
+
+/// 本地 SAE 微调补丁摘要（对齐 `InstalledSaePatch` 全量字段）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SaePatchSummary {
     /// 补丁唯一标识。
     pub id: String,
@@ -31,8 +106,22 @@ pub struct SaePatchSummary {
     pub target_model_id: String,
     /// 当前是否处于激活挂载状态。
     pub active: bool,
-    /// 磁盘占用说明（如 `"4.2 MiB"`）。
+    /// 自适应格式化后的磁盘占用说明（如 `"48.2 KiB"` / `"4.2 MiB"`）。
     pub size_label: String,
+    /// 补丁来源：`"external"`（用户目录）或 `"embedded"`（模型内嵌，不可删除）。
+    pub source: String,
+    /// 挂载位点列表。
+    pub sites: Vec<String>,
+    /// 稀疏特征总数。
+    pub total_features: usize,
+    /// 绑定的基础模型权重 SHA-256 哈希。
+    pub checkpoint_sha256: String,
+    /// 补丁文件字节体积。
+    pub size_bytes: u64,
+    /// 可选原始编辑配置 JSON。
+    pub edits_json: Option<String>,
+    /// 可选导入时间戳字符串。
+    pub imported_at: Option<String>,
 }
 
 /// 扩展包类别（OLP 词库包 / ORP 规则包）。
@@ -57,7 +146,7 @@ pub struct ExtensionPackSummary {
     pub version: String,
     /// 是否已启用。
     pub enabled: bool,
-    /// 包含词条或规则条目数。
+    /// 包含词条数或脚本数（兼容旧字段）。
     pub entry_count: u32,
     /// 叠加执行优先级序号（启用时有效，越小越优先）。
     #[serde(default)]
@@ -80,64 +169,27 @@ pub struct ExtensionPackSummary {
     /// 是否存在已触发熔断的 ORP 脚本。
     #[serde(default)]
     pub has_tripped_script: bool,
-}
-
-/// 在线官方模型库条目（来自已验签 `CatalogPayload::models`）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OnlineModelEntry {
-    /// 模型唯一标识符。
-    pub model_id: String,
-    /// 展示名称。
-    pub display_name: String,
-    /// 语义化版本号。
-    pub version: String,
-    /// 发布轨道（如 `"balanced"` / `"lite"` / `"accurate"`）。
-    pub track: String,
-    /// 是否为全局首选推荐模型。
-    pub preferred: bool,
-    /// 是否为当前轨道推荐模型。
-    pub recommended_for_track: bool,
-    /// 是否已退役归档。
-    pub deprecated: bool,
-    /// 替代模型 ID（退役时给出）。
-    pub superseded_by: Option<String>,
-    /// 与当前运行时版本是否兼容。
-    pub compatible: bool,
-    /// 不兼容原因描述。
-    pub incompatibility_reason: Option<String>,
-    /// 安装包字节体积。
-    pub size_bytes: u64,
-    /// 简短摘要。
-    pub summary: String,
-    /// 更新说明 Markdown。
-    pub notes_md: String,
-}
-
-/// 在线官方 OLP 词库包 / ORP 规则包目录条目。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OnlinePackEntry {
-    /// 包唯一标识符（`lexicon_id` 或 `rule_id`）。
-    pub id: String,
-    /// 包类别（词库或规则）。
-    pub kind: ExtensionPackKind,
-    /// 展示名称。
-    pub display_name: String,
-    /// 版本号。
-    pub version: String,
-    /// 词库角色（如 `"domain"` / `"patch"`；规则包为空）。
-    pub role: String,
-    /// 是否已退役归档。
-    pub deprecated: bool,
-    /// 下载包体积（字节）。
-    pub size_bytes: u64,
-    /// 与当前运行时版本是否兼容。
-    pub compatible: bool,
-    /// 简介摘要。
-    pub summary: String,
+    /// 作者署名。
+    #[serde(default)]
+    pub author: String,
+    /// 许可证标识。
+    #[serde(default)]
+    pub license: String,
+    /// 最低要求运行时版本号。
+    #[serde(default)]
+    pub min_runtime_version: String,
     /// 领域标签（OLP 词库包）。
+    #[serde(default)]
     pub domain_tags: Vec<String>,
     /// 申请权限清单（ORP 规则包）。
+    #[serde(default)]
     pub permissions: Vec<String>,
+    /// 本地安装目录路径。
+    #[serde(default)]
+    pub path: String,
+    /// 脚本数量（ORP 专用）。
+    #[serde(default)]
+    pub script_count: u32,
 }
 
 /// ORP 规则包动态设置项定义。
@@ -185,99 +237,4 @@ pub struct OrpPackDetail {
     pub effective_settings: BTreeMap<String, String>,
     /// 各脚本运行健康与熔断状态。
     pub health: Vec<OrpScriptHealth>,
-}
-
-/// 官方签名公告条目摘要。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AnnouncementSummary {
-    /// 公告唯一标识。
-    pub id: String,
-    /// 级别（`"info"` / `"warn"` / `"critical"`）。
-    pub level: String,
-    /// 标题。
-    pub title: String,
-    /// 正文内容。
-    pub body: String,
-    /// 可选行动按钮文案。
-    pub action_label: Option<String>,
-    /// 可选安全外链 URL。
-    pub action_url: Option<String>,
-    /// 是否允许用户关闭/折叠。
-    pub dismissible: bool,
-}
-
-/// 历史应用版本发布条目摘要。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AppReleaseHistoryItem {
-    /// 语义化版本号。
-    pub version: String,
-    /// 发布通道（`"stable"` / `"beta"`）。
-    pub channel: String,
-    /// 发布日期 ISO 字符串。
-    pub published_at: String,
-    /// 是否为当前推荐首选版本。
-    pub preferred: bool,
-    /// 是否已撤回。
-    pub yanked: bool,
-    /// 是否含安全修复。
-    pub security_fix: bool,
-    /// Markdown 更新日志正文。
-    pub notes_md: String,
-    /// 可选发行说明外链。
-    pub release_page_url: Option<String>,
-    /// 可选非自托管 Linux 升级提示或命令。
-    pub linux_hint: Option<String>,
-}
-
-/// 严格 6 字段匿名活跃心跳载荷预览（零网络副作用）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TelemetryPreviewSummary {
-    /// 可重置随机 UUIDv4（关闭态为占位说明）。
-    pub client_id: String,
-    /// 操作系统标识。
-    pub os: String,
-    /// CPU 架构标识。
-    pub arch: String,
-    /// Studio 版本号。
-    pub app_version: String,
-    /// 当前活跃模型 ID（无模型时为 `"none"`）。
-    pub model_id: String,
-    /// 更新通道名称。
-    pub channel: String,
-}
-
-/// 更新中心与在线目录扩展状态（挂在 `StudioSnapshot::updater_ext`）。
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct UpdaterExtendedSummary {
-    /// 后台是否自动更新已安装的 OLP/ORP 扩展包。
-    pub auto_update_packs: bool,
-    /// 已验证目录签名体系（如 `"openpgp"`）。
-    pub verified_sig_format: Option<String>,
-    /// 已验证签名公钥 ID / 指纹后缀。
-    pub verified_key_id: Option<String>,
-    /// 已验证目录单调序列号。
-    pub verified_catalog_seq: u64,
-    /// 当前安装方式是否支持应用内自托管更新。
-    pub can_auto_update_app: bool,
-    /// 最近一次更新或校验错误信息。
-    pub last_error: Option<String>,
-    /// 当前匿名心跳 UUID（仅开启遥测时存在）。
-    pub client_id: Option<String>,
-    /// 上次发送心跳的 UTC 日期。
-    pub last_telemetry_utc_day: Option<String>,
-    /// 严格 6 字段匿名心跳载荷预览。
-    pub telemetry_preview: Option<TelemetryPreviewSummary>,
-    /// 当前未折叠且匹配本机的官方公告列表。
-    pub active_announcements: Vec<AnnouncementSummary>,
-    /// 目录中的全部历史版本与更新说明表。
-    pub app_releases: Vec<AppReleaseHistoryItem>,
-    /// 目录中的官方在线模型列表。
-    pub online_models: Vec<OnlineModelEntry>,
-    /// 目录中的官方在线 OLP 词库包列表。
-    pub online_lexicons: Vec<OnlinePackEntry>,
-    /// 目录中的官方在线 ORP 规则包列表。
-    pub online_rules: Vec<OnlinePackEntry>,
-    /// 非自托管 Linux 安装渠道推荐的升级命令或说明。
-    pub non_self_hosted_upgrade_cmd: Option<String>,
 }

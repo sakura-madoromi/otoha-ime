@@ -1,12 +1,16 @@
 //! 离线守护进程统计报表（`StatsReport`）与自学习词条（`LearnedEntry`）解析器。
 //!
-//! 从 `backend::runtime_parse` 拆出以维持单文件体量 ≤ 350 行；
-//! 字段名与 `otoha-protocol` / `otoha-storage` 真实 JSON 协议严格对齐。
+//! 完整解析 `otoha-storage::stats::report::StatsReport` 的全部 38 项 `StatsOverview`、
+//! 6 项 `SourceBreakdown`、3 组直方图（`latency_histogram[12]`、`margin_histogram[8]`、`length_histogram[6]`）、
+//! `daily[]`、`hourly[24]`、`models[]`、`schemes[]`，同时填充 `StatsSnapshot` 兼容字段。
 
 use serde_json::Value;
 
 use super::parse::str_field;
-use crate::data::{DailyTrendPoint, DistributionItem, LearnedPhraseEntry, StatsRange, StatsSnapshot};
+use crate::data::{
+    DailyTrendPoint, DistributionItem, HourlyPoint, LearnedPhraseEntry, StatsRange, StatsReport,
+    StatsSnapshot,
+};
 
 /// 解析守护进程 `list_learned_entries` RPC 响应或裸数组。
 pub(crate) fn parse_learned_entries(val: &Value) -> Vec<LearnedPhraseEntry> {
@@ -29,6 +33,8 @@ pub(crate) fn parse_learned_entries(val: &Value) -> Vec<LearnedPhraseEntry> {
                     origin: str_field(e, "origin"),
                     stage: str_field(e, "stage"),
                     updated_at,
+                    abbr_key: str_field(e, "abbr_key"),
+                    last_used_time: format_unix_minute(updated_at),
                 })
             })
             .collect()
@@ -36,57 +42,51 @@ pub(crate) fn parse_learned_entries(val: &Value) -> Vec<LearnedPhraseEntry> {
     .unwrap_or_default()
 }
 
-/// 解析守护进程 `get_stats` RPC 响应（支持外层 `{ "report": ... }` 包裹或裸报表）。
+/// 解析守护进程 `get_stats` RPC 响应（支持外层 `{ "report": ... }` 包裹或裸报表），
+/// 保留完整 `StatsReport` 并同步填充向后兼容的精简汇总字段。
 pub(crate) fn parse_stats_report(val: &Value, range: StatsRange) -> StatsSnapshot {
-    let report = if val.get("report").is_some() { &val["report"] } else { val };
-    let overview = &report["overview"];
-    let total_chars = overview["chars_total"].as_u64().unwrap_or(0);
-    let total_keystrokes = overview["keystrokes_total"].as_u64().unwrap_or(0);
-    let top1_hit_rate =
-        (overview["top1_hit_rate_pct"].as_f64().unwrap_or(0.0) / 100.0).clamp(0.0, 1.0) as f32;
-    let avg_latency_ms = overview["avg_latency_ms"].as_f64().unwrap_or(0.0) as f32;
-    let cpm = overview["cpm"].as_f64().unwrap_or(0.0) as f32;
-    let p95_latency_ms = overview["p95_latency_ms"].as_f64().unwrap_or(0.0) as f32;
+    let raw_report = if val.get("report").is_some() { &val["report"] } else { val };
+    let mut report: StatsReport = serde_json::from_value(raw_report.clone()).unwrap_or_default();
+    if report.range.trim().is_empty() {
+        report.range = range.as_key().to_owned();
+    }
+    normalize_hourly_buckets(&mut report);
 
-    let trend = report["daily"]
-        .as_array()
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|p| {
-                    Some(DailyTrendPoint {
-                        label: p["day"].as_str()?.to_owned(),
-                        chars: p["chars"].as_u64().unwrap_or(0),
-                    })
-                })
-                .collect()
+    let ov = &report.overview;
+    let total_chars = ov.chars_total;
+    let total_keystrokes = ov.keystrokes_total;
+    let top1_hit_rate = (ov.top1_hit_rate_pct / 100.0).clamp(0.0, 1.0) as f32;
+    let avg_latency_ms = ov.avg_latency_ms as f32;
+    let cpm = ov.cpm as f32;
+    let p95_latency_ms = ov.p95_latency_ms as f32;
+
+    let trend: Vec<DailyTrendPoint> = report
+        .daily
+        .iter()
+        .map(|p| DailyTrendPoint {
+            label: p.day.clone(),
+            chars: p.chars,
         })
-        .unwrap_or_default();
+        .collect();
 
-    let model_rows: Vec<(String, u64)> = report["models"]
-        .as_array()
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|m| {
-                    Some((m["model_id"].as_str()?.to_owned(), m["chars"].as_u64().unwrap_or(0)))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let model_rows: Vec<(String, u64)> = report
+        .models
+        .iter()
+        .map(|m| (m.model_id.clone(), m.chars))
+        .collect();
 
-    let sources = &report["sources"];
+    let s = &report.sources;
     let source_rows: Vec<(String, u64)> = [
-        ("otoha_top1", "神经整句首选"),
-        ("otoha_alt", "神经整句次选"),
-        ("otoha_word", "神经候选词"),
-        ("user_phrase", "自定义短语"),
-        ("utility", "快捷工具"),
-        ("rime_fallback", "基础词库"),
+        ("神经整句首选", s.otoha_top1),
+        ("神经整句次选", s.otoha_alt),
+        ("神经候选词", s.otoha_word),
+        ("自定义短语", s.user_phrase),
+        ("快捷工具", s.utility),
+        ("基础词库", s.rime_fallback),
     ]
     .into_iter()
-    .filter_map(|(key, label)| {
-        let count = sources[key].as_u64().unwrap_or(0);
-        (count > 0).then(|| (label.to_owned(), count))
-    })
+    .filter(|&(_, count)| count > 0)
+    .map(|(label, count)| (label.to_owned(), count))
     .collect();
 
     StatsSnapshot {
@@ -106,7 +106,35 @@ pub(crate) fn parse_stats_report(val: &Value, range: StatsRange) -> StatsSnapsho
         cpm,
         p95_latency_ms,
         stats_paused: false,
+        report,
     }
+}
+
+fn normalize_hourly_buckets(report: &mut StatsReport) {
+    if report.hourly.len() == 24
+        && report
+            .hourly
+            .iter()
+            .enumerate()
+            .all(|(idx, pt)| pt.hour == idx as u32)
+    {
+        return;
+    }
+    let mut buckets = [(0u64, 0u64); 24];
+    for pt in &report.hourly {
+        if (pt.hour as usize) < 24 {
+            let slot = &mut buckets[pt.hour as usize];
+            slot.0 = slot.0.saturating_add(pt.chars);
+            slot.1 = slot.1.saturating_add(pt.commits);
+        }
+    }
+    report.hourly = (0..24)
+        .map(|h| HourlyPoint {
+            hour: h as u32,
+            chars: buckets[h].0,
+            commits: buckets[h].1,
+        })
+        .collect();
 }
 
 fn to_distribution(rows: Vec<(String, u64)>) -> Vec<DistributionItem> {
@@ -123,10 +151,7 @@ fn to_distribution(rows: Vec<(String, u64)>) -> Vec<DistributionItem> {
         .collect()
 }
 
-fn format_unix_day(unix_secs: i64) -> String {
-    if unix_secs <= 0 {
-        return "-".to_owned();
-    }
+fn unix_secs_to_ymd(unix_secs: i64) -> (i64, u64, u64) {
     let z = unix_secs.div_euclid(86_400) + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097) as u64;
@@ -136,6 +161,25 @@ fn format_unix_day(unix_secs: i64) -> String {
     let mp = (5 * doy + 2) / 153;
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = y + i64::from(m <= 2);
+    (y + i64::from(m <= 2), m, d)
+}
+
+fn format_unix_day(unix_secs: i64) -> String {
+    if unix_secs <= 0 {
+        return "-".to_owned();
+    }
+    let (y, m, d) = unix_secs_to_ymd(unix_secs);
     format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// 将 Unix 秒时间戳格式化为精确到分钟的 `YYYY-MM-DD HH:MM`。
+pub(crate) fn format_unix_minute(unix_secs: i64) -> String {
+    if unix_secs <= 0 {
+        return "-".to_owned();
+    }
+    let (y, m, d) = unix_secs_to_ymd(unix_secs);
+    let rem = unix_secs.rem_euclid(86_400);
+    let hh = rem / 3_600;
+    let mm = (rem % 3_600) / 60;
+    format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}")
 }

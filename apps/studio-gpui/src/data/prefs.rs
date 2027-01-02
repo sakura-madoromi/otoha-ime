@@ -2,6 +2,7 @@
 //!
 //! 负责管理与输入法引擎配置相互独立的桌面界面偏好：
 //! - 主题模式（深色 Graphite / 浅色 Cool Alabaster）；
+//! - 统计仪表板 12 模块自定义布局（`dashboard_layout`，兼容 3 套预设与归一化）；
 //! - 关闭窗口时最小化驻留托盘（`minimize_to_tray`）；
 //! - 开机自动最小化驻留托盘（`autostart_tray`）；
 //! - 左侧导航栏折叠状态（`sidebar_collapsed`）；
@@ -20,9 +21,17 @@ use otoha_fluent_widgets::foundation::ThemeMode;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::data::models::dashboard_layout::{
+    DashboardPresetId, WidgetLayoutItem, build_dashboard_preset, normalize_layout,
+};
+
 const DEFAULT_FLUENT_UI_FONT_SIZE: f64 = 17.5;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn default_dashboard_layout() -> Vec<WidgetLayoutItem> {
+    build_dashboard_preset(DashboardPresetId::Minimal)
+}
 
 /// 持久化主题模式枚举，序列化为 `"dark"` / `"light"`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -59,6 +68,9 @@ impl From<ThemeMode> for PersistedThemeMode {
 pub struct StudioUiPrefs {
     /// 界面主题明暗模式。
     pub theme: PersistedThemeMode,
+    /// 统计仪表板 12 模块自定义布局（与旧版 `studio_ui.json` 100% 字段兼容）。
+    #[serde(default = "default_dashboard_layout")]
+    pub dashboard_layout: Vec<WidgetLayoutItem>,
     /// 关闭主窗口时是否隐藏到系统托盘而不退出进程。
     pub minimize_to_tray: bool,
     /// 登录桌面后是否自动最小化驻留系统托盘。
@@ -75,7 +87,7 @@ pub struct StudioUiPrefs {
     pub fcitx5_fluent_ui_font_size: f64,
     /// 流畅候选框是否开启减弱动效。
     pub fcitx5_fluent_ui_reduced_motion: bool,
-    /// 未知扩展字段透传（如 `dashboard_layout` 及未来新增键），避免保存时被静默清空。
+    /// 未知扩展字段透传（供未来新增键无损保留），避免保存时被静默清空。
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }
@@ -84,6 +96,7 @@ impl Default for StudioUiPrefs {
     fn default() -> Self {
         Self {
             theme: PersistedThemeMode::default(),
+            dashboard_layout: default_dashboard_layout(),
             minimize_to_tray: false,
             autostart_tray: false,
             sidebar_collapsed: false,
@@ -114,12 +127,14 @@ impl StudioUiPrefs {
         PathBuf::from(home).join(".config/otoha/studio_ui.json")
     }
 
-    /// 从指定路径读取界面偏好；文件不存在或解析失败时返回默认值。
+    /// 从指定路径读取界面偏好并对 `dashboard_layout` 执行归一化；文件不存在或损坏时返回默认值。
     pub fn load_from(path: &Path) -> Self {
-        fs::read_to_string(path)
+        let mut prefs: Self = fs::read_to_string(path)
             .ok()
             .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        prefs.dashboard_layout = normalize_layout(&prefs.dashboard_layout);
+        prefs
     }
 
     /// 以「临时文件写入 + `sync_all` + 原子重命名」方式将偏好保存至指定路径。
@@ -129,11 +144,7 @@ impl StudioUiPrefs {
                 .with_context(|| format!("创建配置目录失败: {}", parent.display()))?;
         }
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp_name = format!(
-            ".studio_ui.{}.{}.tmp",
-            std::process::id(),
-            seq
-        );
+        let tmp_name = format!(".studio_ui.{}.{}.tmp", std::process::id(), seq);
         let tmp_path = path
             .parent()
             .unwrap_or_else(|| Path::new("."))
@@ -187,7 +198,6 @@ mod tests {
         prefs.save_to(&path).expect("atomic save should succeed");
         assert_eq!(StudioUiPrefs::load_from(&path), prefs);
 
-        // 损坏文件时安全回落至默认值。
         fs::write(&path, "{broken json").unwrap();
         assert_eq!(StudioUiPrefs::load_from(&path), StudioUiPrefs::default());
 
@@ -195,7 +205,7 @@ mod tests {
     }
 
     #[test]
-    fn prefs_preserve_fluent_ui_fields_and_unknown_keys_across_save() {
+    fn prefs_preserve_fluent_ui_fields_layout_and_unknown_keys_across_save() {
         let dir = std::env::temp_dir().join(format!(
             "otoha-studio-prefs-preserve-{}",
             std::process::id()
@@ -224,10 +234,12 @@ mod tests {
         assert_eq!(loaded.fcitx5_fluent_ui_palette, "sakura");
         assert_eq!(loaded.fcitx5_fluent_ui_font_size, 19.0);
         assert!(loaded.fcitx5_fluent_ui_reduced_motion);
-        assert!(loaded.extra.contains_key("dashboard_layout"));
+        assert_eq!(loaded.dashboard_layout.len(), 12);
+        assert_eq!(loaded.dashboard_layout[0].id, "speed_kpi");
+        assert_eq!(loaded.dashboard_layout[0].span, 6);
+        assert!(loaded.dashboard_layout[0].enabled);
         assert!(loaded.extra.contains_key("future_plugin_flag"));
 
-        // 模拟在 GPUI 中切换主题与侧栏后保存，校验 5 个候选框字段与未知键均完好保留。
         loaded.theme = PersistedThemeMode::Light;
         loaded.sidebar_collapsed = true;
         loaded.save_to(&path).unwrap();
@@ -240,7 +252,8 @@ mod tests {
         assert_eq!(raw["fcitx5_fluent_ui_palette"], "sakura");
         assert_eq!(raw["fcitx5_fluent_ui_font_size"], 19.0);
         assert_eq!(raw["fcitx5_fluent_ui_reduced_motion"], true);
-        assert_eq!(raw["dashboard_layout"], seed["dashboard_layout"]);
+        assert_eq!(raw["dashboard_layout"][0]["id"], "speed_kpi");
+        assert_eq!(raw["dashboard_layout"][0]["span"], 6);
         assert_eq!(raw["future_plugin_flag"], seed["future_plugin_flag"]);
 
         let _ = fs::remove_dir_all(&dir);
@@ -255,6 +268,7 @@ mod tests {
         assert_eq!(parsed.fcitx5_fluent_ui_palette, "otoha");
         assert_eq!(parsed.fcitx5_fluent_ui_font_size, 17.5);
         assert!(!parsed.fcitx5_fluent_ui_reduced_motion);
+        assert_eq!(parsed.dashboard_layout.len(), 12);
         assert!(parsed.extra.is_empty());
     }
 }

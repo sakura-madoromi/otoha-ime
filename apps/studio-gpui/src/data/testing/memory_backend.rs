@@ -92,7 +92,7 @@ fn apply_action_inner(snap: &mut StudioSnapshot, action: &StudioAction) -> Resul
         StudioAction::SetPrivacyMode(v) => snap.config.privacy_mode = *v,
         StudioAction::SetAutoPrivacyOnPassword(v) => snap.config.auto_privacy_on_password = *v,
         StudioAction::SetCandidatePageSize(n) => snap.config.candidate_page_size = (*n).clamp(3, 9),
-        StudioAction::SetBeamWidth(n) => snap.config.beam_width = (*n).clamp(2, 8),
+        StudioAction::SetBeamWidth(n) => snap.config.beam_width = (*n).min(16),
         StudioAction::SetInputScheme(id) => snap.config.input_scheme = id.clone(),
         StudioAction::SaveCustomKeymap { sh_key, ch_key, zh_key } => {
             if sh_key.len() != 1 || ch_key.len() != 1 || zh_key.len() != 1 {
@@ -121,16 +121,23 @@ fn apply_action_inner(snap: &mut StudioSnapshot, action: &StudioAction) -> Resul
                 bail!("本地导入路径不能为空");
             }
             let stem = trimmed.rsplit('/').next().unwrap_or(trimmed).to_owned();
-            if stem.ends_with(".sae") {
+            if stem.ends_with(".sae") || stem.ends_with(".safetensors") {
                 snap.sae_patches.push(SaePatchSummary {
                     id: stem.clone(),
                     name: format!("本地导入补丁 {stem}"),
                     target_model_id: snap.active_model_label().to_owned(),
                     active: false,
-                    size_label: "2.1 MiB".to_owned(),
+                    size_label: "48.0 KiB".to_owned(),
+                    ..SaePatchSummary::default()
                 });
             } else {
-                snap.models.push(ModelSummary { id: stem, active: false, valid: true, compatible: true });
+                snap.models.push(ModelSummary {
+                    id: stem,
+                    active: false,
+                    valid: true,
+                    compatible: true,
+                    ..ModelSummary::default()
+                });
             }
         }
         StudioAction::ActivateSaePatch(id) => set_sae_active(&mut snap.sae_patches, id, true),
@@ -177,7 +184,13 @@ fn apply_action_inner(snap: &mut StudioSnapshot, action: &StudioAction) -> Resul
                 .clone()
                 .unwrap_or_else(|| "otoha-zh-q4_k_m-v2".to_owned());
             if !snap.models.iter().any(|m| m.id == next_id) {
-                snap.models.push(ModelSummary { id: next_id.clone(), active: false, valid: true, compatible: true });
+                snap.models.push(ModelSummary {
+                    id: next_id.clone(),
+                    active: false,
+                    valid: true,
+                    compatible: true,
+                    ..ModelSummary::default()
+                });
             }
             for m in &mut snap.models {
                 m.active = m.id == next_id;
@@ -209,6 +222,7 @@ fn apply_action_inner(snap: &mut StudioSnapshot, action: &StudioAction) -> Resul
                 stage: "校验完成，等待应用".to_owned(),
                 ratio: 1.0,
                 detail: "OpenPGP 分离签名与 SHA-256 校验通过".to_owned(),
+                ..UpdaterProgress::default()
             });
         }
         StudioAction::ApplyStagedAppUpdate => {

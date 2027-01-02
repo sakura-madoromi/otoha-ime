@@ -3,8 +3,10 @@
 //! 视图层与系统托盘通过派发 `StudioAction` 驱动状态机变更，不直接调用底层 IPC 或更新器。
 
 pub mod ext;
+pub mod toasts;
 
 pub use ext::{ExtendedConfigPatch, FluentUiPrefsPatch, StudioActionExt};
+pub use toasts::success_toast_for;
 
 use crate::data::models::{AppModeRule, StatsRange, UpdateChannel};
 

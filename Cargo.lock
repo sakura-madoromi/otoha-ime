@@ -5762,9 +5762,12 @@ dependencies = [
  "otoha-host",
  "otoha-protocol",
  "otoha-updater",
+ "resvg",
  "serde",
  "serde_json",
+ "tiny-skia 0.12.0",
  "tokio",
+ "usvg",
 ]
 
 [[package]]

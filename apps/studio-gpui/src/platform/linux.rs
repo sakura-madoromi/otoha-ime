@@ -277,6 +277,10 @@ impl DesktopHost for LinuxDesktopHost {
         spawn_xdg_open(canonical.as_os_str(), "打开本地目录")
     }
 
+    fn share_card_dir(&self) -> Result<PathBuf> {
+        super::default_share_card_dir()
+    }
+
     fn spawn_tray(
         &self,
         initial_snapshot: StudioSnapshot,
