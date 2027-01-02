@@ -5,9 +5,10 @@ use std::collections::HashMap;
 use cosmic_text::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, Weight};
 
 use crate::tokens::{
-    DEFAULT_MAX_LOGICAL_W, ITEM_GAP_H, ITEM_PAD_LEFT, ITEM_PAD_RIGHT, ITEM_PAD_Y, LABEL_TEXT_GAP,
-    PAGER_BTN_H, PAGER_BTN_W, PANEL_PAD_X, PANEL_PAD_Y, PREEDIT_PAD_X, PREEDIT_PAD_Y,
-    SHADOW_BOTTOM, SHADOW_LEFT, SHADOW_RIGHT, SHADOW_TOP, TEXT_COMMENT_GAP,
+    COMMENT_BADGE_PAD_X, COMMENT_BADGE_PAD_Y, DEFAULT_MAX_LOGICAL_W, ITEM_GAP_H, ITEM_PAD_LEFT,
+    ITEM_PAD_RIGHT, ITEM_PAD_Y, LABEL_TEXT_GAP, PAGER_BTN_H, PAGER_BTN_W, PANEL_PAD_X,
+    PANEL_PAD_Y, PREEDIT_PAD_X, PREEDIT_PAD_Y, SHADOW_BOTTOM, SHADOW_LEFT, SHADOW_RIGHT,
+    SHADOW_TOP, TEXT_COMMENT_GAP,
 };
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -206,6 +207,8 @@ pub struct CandidateLayout {
     pub comment: Option<ShapedText>,
     pub comment_x: f32,
     pub comment_y: f32,
+    /// 候选注释（如 Tab `2/10 · 差异`、`⇥` 或 Emoji 提示）的轻量圆角胶囊背景框。
+    pub comment_badge: Option<LogicalRect>,
     /// TODO(auto-punct-v1): 可选句末幽灵标点（半透明窄体预览）。
     pub ghost_punct: Option<ShapedText>,
     pub ghost_punct_x: f32,
@@ -548,7 +551,9 @@ pub(crate) fn build_layout_inner(
                 let width = ITEM_PAD_LEFT + ITEM_PAD_RIGHT + text.width
                     + label.as_ref().map_or(0., |t| t.width + LABEL_TEXT_GAP)
                     + ghost_punct.as_ref().map_or(0., |t| t.width + 1.)
-                    + comment.as_ref().map_or(0., |t| t.width + TEXT_COMMENT_GAP);
+                    + comment.as_ref().map_or(0., |t| {
+                        t.width + TEXT_COMMENT_GAP + COMMENT_BADGE_PAD_X * 2.0
+                    });
                 let reserved = if show_pager { 6. + pager_total_w } else { 0. };
                 if cur_x > PANEL_PAD_X && cur_x + width + reserved + PANEL_PAD_X > cfg.max_logical_w {
                     max_content_w = max_content_w.max(cur_x - ITEM_GAP_H - PANEL_PAD_X);
@@ -575,13 +580,27 @@ pub(crate) fn build_layout_inner(
                 (0.0, 0.0)
             };
 
-            let (comment_x, comment_y) = if let Some(cm) = &comment {
+            let (comment_x, comment_y, comment_badge) = if let Some(cm) = &comment {
                 inner_x += TEXT_COMMENT_GAP;
-                let cx = inner_x;
-                inner_x += cm.width;
-                (cx, cur_y + (item_h - comment_lh) * 0.5)
+                let bx = inner_x;
+                let cx = bx + COMMENT_BADGE_PAD_X;
+                let cy = cur_y + (item_h - comment_lh) * 0.5;
+                let bw = cm.width + COMMENT_BADGE_PAD_X * 2.0;
+                let bh = (comment_lh + COMMENT_BADGE_PAD_Y * 2.0).min(item_h - 4.0);
+                let by = cur_y + (item_h - bh) * 0.5;
+                inner_x += bw;
+                (
+                    cx,
+                    cy,
+                    Some(LogicalRect {
+                        x: bx,
+                        y: by,
+                        w: bw,
+                        h: bh,
+                    }),
+                )
             } else {
-                (0.0, 0.0)
+                (0.0, 0.0, None)
             };
 
             let item_w = (inner_x + ITEM_PAD_RIGHT) - cur_x;
@@ -602,6 +621,7 @@ pub(crate) fn build_layout_inner(
                 comment,
                 comment_x,
                 comment_y,
+                comment_badge,
                 ghost_punct,
                 ghost_punct_x,
                 ghost_punct_y,

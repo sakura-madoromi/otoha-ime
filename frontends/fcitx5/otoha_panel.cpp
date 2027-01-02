@@ -304,7 +304,9 @@ void OtohaEngine::renderPanel(fcitx::InputContext* ic, OtohaState* st) {
   }
 
   auto clist = std::make_unique<fcitx::CommonCandidateList>();
-  const int page_size = std::clamp(cfg_.candidate_page_size, 3, 9);
+  const int page_size =
+      (sum.page_size > 0) ? static_cast<int>(std::clamp<size_t>(sum.page_size, 1, 9))
+                          : std::clamp(cfg_.candidate_page_size, 3, 9);
   clist->setPageSize(page_size);
   std::vector<std::string> labels;
   labels.reserve(static_cast<size_t>(page_size));

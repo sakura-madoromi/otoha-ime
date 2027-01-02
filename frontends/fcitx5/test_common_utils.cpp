@@ -178,9 +178,13 @@ int main() {
         {"auto_punct_commit_key", "ctrl_enter"},
         {"auto_punct_ghost_preview", true},
         {"model_supports_auto_punct", false},
+        {"adaptive_candidate_count", false},
+        {"tab_beam_width", 25},
     };
     otoha::apply_config_json(cfg, &ver, jcfg, 7);
     OTOHA_CHECK(ver == 7);
+    OTOHA_CHECK(!cfg.adaptive_candidate_count);
+    OTOHA_CHECK(cfg.tab_beam_width == 16);
     OTOHA_CHECK(cfg.chunk_grid_enabled);
     OTOHA_CHECK(cfg.chunk_grid_trigger_key == "tab");
     OTOHA_CHECK(cfg.chunk_repredict_mode == "explicit");

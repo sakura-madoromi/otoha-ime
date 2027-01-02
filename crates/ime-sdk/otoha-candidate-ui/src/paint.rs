@@ -9,8 +9,8 @@ use tiny_skia::{
 use crate::layout::{PanelLayout, RenderConfig, byte_range_x_span};
 use crate::motion::MotionState;
 use crate::tokens::{
-    ACCENT_BAR_INSET_X, ACCENT_BAR_W, PAGER_BTN_W, PANEL_PAD_X, PANEL_RADIUS, PILL_RADIUS, Palette,
-    Rgba, SHADOW_LEFT, SHADOW_TOP,
+    ACCENT_BAR_INSET_X, ACCENT_BAR_W, COMMENT_BADGE_RADIUS, PAGER_BTN_W, PANEL_PAD_X,
+    PANEL_RADIUS, PILL_RADIUS, Palette, Rgba, SHADOW_LEFT, SHADOW_TOP,
 };
 
 /// 构造圆角矩形 Path（各角等半径）。
@@ -728,6 +728,30 @@ pub fn render_frame_pixmap(
         }
 
         if let Some(cm) = &cand.comment {
+            if let Some(badge) = cand.comment_badge {
+                let bx = panel_x + badge.x + page_dx;
+                let by = panel_y + badge.y;
+                let bw = badge.w.min((cand_clip_right - bx - 1.0).max(0.0));
+                if bw > 4.0
+                    && badge.h > 4.0
+                    && let Some(bpath) =
+                        build_rounded_rect(bx, by, bw, badge.h, COMMENT_BADGE_RADIUS)
+                {
+                    let mut bp = Paint::default();
+                    bp.set_color(pal.sunken_well_bg.with_alpha_mul(item_alpha * 0.72).to_skia());
+                    bp.anti_alias = true;
+                    pixmap.fill_path(&bpath, &bp, FillRule::Winding, transform, None);
+
+                    let mut bs = Paint::default();
+                    bs.set_color(pal.cell_border.with_alpha_mul(item_alpha).to_skia());
+                    bs.anti_alias = true;
+                    let stroke = Stroke {
+                        width: 1.0,
+                        ..Stroke::default()
+                    };
+                    pixmap.stroke_path(&bpath, &bs, &stroke, transform, None);
+                }
+            }
             draw_buffer(
                 pixmap,
                 font_system,

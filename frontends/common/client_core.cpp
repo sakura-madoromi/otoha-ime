@@ -214,6 +214,12 @@ void apply_config_json(LiveConfig& cfg, uint64_t* config_version, const nlohmann
     const int64_t v = c["candidate_page_size"].get<int64_t>();
     cfg.candidate_page_size = static_cast<int>(std::clamp<int64_t>(v, 3, 9));
   }
+  cfg.adaptive_candidate_count =
+      get_bool_or(c, "adaptive_candidate_count", cfg.adaptive_candidate_count);
+  if (c.contains("tab_beam_width") && c["tab_beam_width"].is_number_integer()) {
+    const int64_t v = c["tab_beam_width"].get<int64_t>();
+    cfg.tab_beam_width = static_cast<int>(std::clamp<int64_t>(v, 0, 16));
+  }
   cfg.candidate_underline = get_bool_or(c, "candidate_underline", cfg.candidate_underline);
   cfg.chunk_grid_enabled = get_bool_or(c, "chunk_grid_enabled", cfg.chunk_grid_enabled);
   if (c.contains("chunk_grid_trigger_key") && c["chunk_grid_trigger_key"].is_string()) {

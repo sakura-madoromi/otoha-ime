@@ -535,6 +535,8 @@ void OtohaEngine::syncMatrixConfig(OtohaState* st) const {
   if (!st || !st->fsm_) return;
   const OtohaMatrixConfig mcfg = otoha::to_matrix_config(cfg_);
   otoha_session_set_matrix_config(st->fsm_, &mcfg);
+  otoha_session_set_adaptive_candidate_count(st->fsm_, cfg_.adaptive_candidate_count);
+  otoha_session_set_tab_deep_search_enabled(st->fsm_, cfg_.tab_beam_width > 0);
 }
 
 void OtohaEngine::syncAllMatrixConfigs() {
@@ -543,6 +545,8 @@ void OtohaEngine::syncAllMatrixConfigs() {
   instance_->inputContextManager().foreach([this, &mcfg](fcitx::InputContext* ic) {
     if (auto* st = ic->propertyFor(&factory_); st && st->fsm_) {
       otoha_session_set_matrix_config(st->fsm_, &mcfg);
+      otoha_session_set_adaptive_candidate_count(st->fsm_, cfg_.adaptive_candidate_count);
+      otoha_session_set_tab_deep_search_enabled(st->fsm_, cfg_.tab_beam_width > 0);
     }
     return true;
   });
@@ -1079,6 +1083,9 @@ void OtohaEngine::composeAndRender(fcitx::InputContext* ic, OtohaState* st,
            {"cycle_index", creq.cycle_index},
            {"allow_hint", creq.allow_hint},
            {"client_config_version", config_version_}};
+  if (otoha_session_want_expand_beam(st->fsm_)) {
+    msg["expand_beam"] = true;
+  }
   otoha::append_matrix_compose_request_fields(msg, st->fsm_);
   if (!ic->program().empty()) {
     msg["app"] = ic->program();

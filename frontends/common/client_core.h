@@ -49,6 +49,8 @@ struct LiveConfig {
   bool comma_period_paging = false;
   bool select_char_brackets = true;
   int candidate_page_size = 7;
+  bool adaptive_candidate_count = true;
+  int tab_beam_width = 10;
   bool candidate_underline = true;
   // 二维多粒度词组修订矩阵与自动标点预留配置（与 RuntimeConfig 热同步）
   bool chunk_grid_enabled = true;
