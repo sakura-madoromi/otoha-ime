@@ -123,6 +123,10 @@ function rewriteRepoLinks(markdown) {
       "(./FRONTEND_SESSION_FSM.md)",
       `(${GITHUB_REPO}/blob/main/docs/FRONTEND_SESSION_FSM.md)`,
     )
+    .replaceAll(
+      "(./PLATFORM_PORTING.md)",
+      `(${GITHUB_REPO}/blob/main/docs/PLATFORM_PORTING.md)`,
+    )
     .replaceAll("(LICENSE)", `(${GITHUB_REPO}/blob/main/LICENSE)`)
     .replaceAll("(NOTICE)", `(${GITHUB_REPO}/blob/main/NOTICE)`);
 }
