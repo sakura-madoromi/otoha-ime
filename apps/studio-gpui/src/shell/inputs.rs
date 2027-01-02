@@ -15,7 +15,6 @@ pub(crate) struct ShellInputs {
     pub(crate) stats_excluded_app: Entity<FluentTextInput>,
     pub(crate) model_import: Entity<FluentTextInput>,
     pub(crate) mirror_endpoint: Entity<FluentTextInput>,
-    pub(crate) custom_scheme: Entity<FluentTextInput>,
     pub(crate) lexicon_filter: Entity<FluentTextInput>,
     pub(crate) phrase_code: Entity<FluentTextInput>,
     pub(crate) phrase_text: Entity<FluentTextInput>,
@@ -42,9 +41,6 @@ impl ShellInputs {
             mirror_endpoint: cx.new(|cx| {
                 FluentTextInput::new("https://mirror.example.org（留空恢复官方源）", theme, cx)
             }),
-            custom_scheme: cx.new(|cx| {
-                FluentTextInput::with_value("uiv", "3 字符 sh/ch/zh（如 uiv）", theme, cx)
-            }),
             lexicon_filter: cx.new(|cx| FluentTextInput::new("搜索编码、拼音或词组…", theme, cx)),
             phrase_code: cx.new(|cx| FluentTextInput::new("编码（如 otoha）", theme, cx)),
             phrase_text: cx.new(|cx| FluentTextInput::new("展开短语文本…", theme, cx)),
@@ -59,7 +55,6 @@ impl ShellInputs {
             &self.stats_excluded_app,
             &self.model_import,
             &self.mirror_endpoint,
-            &self.custom_scheme,
             &self.lexicon_filter,
             &self.phrase_code,
             &self.phrase_text,

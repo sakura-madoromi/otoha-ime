@@ -1,0 +1,186 @@
+//! 侧栏顶部品牌头与底部神经引擎状态卡（从 `shell/chrome.rs` 拆出以保持每文件 ≤ 350 行）。
+
+use gpui::{
+    Context, Div, FontWeight, InteractiveElement, ParentElement, StatefulInteractiveElement,
+    Styled, div, prelude::FluentBuilder, px, relative,
+};
+use otoha_fluent_widgets::{FluentTheme, IconName, icon, mono_text};
+
+use crate::data::StudioAction;
+use crate::shell::StudioAppShell;
+
+/// 渲染侧栏顶部品牌头（高度与右侧 `52px` 顶栏视觉齐平）。
+pub(super) fn render_brand_header(
+    collapsed: bool,
+    runtime_version: &str,
+    theme: &FluentTheme,
+) -> Div {
+    let ver = if runtime_version.trim().is_empty() {
+        env!("OTOHA_BUILD_VERSION")
+    } else {
+        runtime_version.trim()
+    };
+
+    let badge = div()
+        .flex_shrink_0()
+        .size(px(26.0))
+        .rounded(px(7.0))
+        .bg(theme.primary_bg)
+        .border_1()
+        .border_color(theme.primary.opacity(0.28))
+        .flex()
+        .items_center()
+        .justify_center()
+        .pb(px(1.0))
+        .text_size(px(12.5))
+        .line_height(relative(1.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(theme.primary)
+        .child("音");
+
+    if collapsed {
+        return div().w_full().h(px(42.0)).flex().items_center().justify_center().child(badge);
+    }
+
+    div()
+        .w_full()
+        .min_w_0()
+        .h(px(42.0))
+        .px(px(6.0))
+        .flex()
+        .items_center()
+        .gap(px(10.0))
+        .child(badge)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(px(13.5))
+                        .line_height(relative(1.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.text)
+                        .child("Otoha Studio"),
+                )
+                .child(
+                    mono_text(theme)
+                        .truncate()
+                        .text_size(px(10.5))
+                        .line_height(relative(1.0))
+                        .text_color(theme.text_muted)
+                        .child(format!("v{ver}")),
+                ),
+        )
+}
+
+/// 渲染侧栏底部精炼引擎状态卡（对齐 `AppSidebar.vue`）。
+pub(super) fn render_sidebar_footer(
+    collapsed: bool,
+    online: bool,
+    neural_enabled: bool,
+    busy: bool,
+    theme: &FluentTheme,
+    cx: &mut Context<StudioAppShell>,
+) -> Div {
+    if !online {
+        let mut offline_card = div()
+            .w_full()
+            .h(px(36.0))
+            .rounded(px(7.0))
+            .bg(theme.error_bg)
+            .border_1()
+            .border_color(theme.error.opacity(0.28))
+            .flex()
+            .items_center()
+            .text_size(px(11.5))
+            .line_height(relative(1.0))
+            .text_color(theme.error);
+
+        if collapsed {
+            offline_card = offline_card
+                .justify_center()
+                .child(div().w(px(7.0)).h(px(7.0)).rounded(px(999.0)).bg(theme.error));
+        } else {
+            offline_card = offline_card
+                .justify_between()
+                .px(px(10.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(div().w(px(6.0)).h(px(6.0)).rounded(px(999.0)).bg(theme.error))
+                        .child(div().pb(px(1.0)).font_weight(FontWeight::MEDIUM).child("引擎离线")),
+                )
+                .child(mono_text(theme).text_size(px(10.5)).opacity(0.8).child("UDS"));
+        }
+        return div().w_full().child(offline_card);
+    }
+
+    let accent = if neural_enabled { theme.signal } else { theme.text_muted };
+    let hover_bg = theme.nav_active();
+    let hover_border = theme.border;
+
+    let mut btn = div()
+        .id("sidebar-neural-card")
+        .w_full()
+        .h(px(36.0))
+        .rounded(px(7.0))
+        .bg(theme.hover_tint)
+        .border_1()
+        .border_color(theme.border_subtle)
+        .flex()
+        .items_center()
+        .text_size(px(12.0))
+        .line_height(relative(1.0))
+        .when(busy, |d| d.opacity(0.5))
+        .when(!busy, |d| {
+            d.cursor_pointer()
+                .hover(move |s| s.bg(hover_bg).border_color(hover_border))
+                .active(move |s| s.bg(hover_bg))
+                .on_click(cx.listener(move |this, _ev, _w, cx| {
+                    this.controller().dispatch(StudioAction::SetEnabled(!neural_enabled));
+                    cx.notify();
+                }))
+        });
+
+    if collapsed {
+        btn = btn.justify_center().child(icon(IconName::Zap, px(15.0), accent));
+    } else {
+        btn = btn
+            .justify_between()
+            .px(px(10.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(icon(IconName::Zap, px(14.0), accent))
+                    .child(
+                        div()
+                            .pb(px(1.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.text)
+                            .child("神经整句"),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(accent)
+                    .child(div().w(px(6.0)).h(px(6.0)).rounded(px(999.0)).bg(accent))
+                    .child(div().pb(px(1.0)).child(if neural_enabled { "运行中" } else { "已暂停" })),
+            );
+    }
+
+    div().w_full().child(btn)
+}
