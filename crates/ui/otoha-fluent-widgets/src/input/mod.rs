@@ -35,6 +35,7 @@ pub struct FluentTextInput {
     pub(super) buffer: TextBuffer,
     pub(super) placeholder: SharedString,
     pub(super) theme: FluentTheme,
+    pub(super) masked: bool,
     pub(super) last_layout: Option<ShapedLine>,
     pub(super) last_text_origin: Option<Point<Pixels>>,
 }
@@ -61,9 +62,46 @@ impl FluentTextInput {
             buffer: TextBuffer::new(initial),
             placeholder: placeholder.into(),
             theme,
+            masked: false,
             last_layout: None,
             last_text_origin: None,
         }
+    }
+
+    /// 链式配置掩码输入模式（以 `•` 遮蔽敏感文本并禁止剪贴板明文复制）。
+    pub fn with_masked(mut self, masked: bool) -> Self {
+        self.masked = masked;
+        self
+    }
+
+    /// 运行期切换掩码输入模式并触发重绘。
+    pub fn set_masked(&mut self, masked: bool, cx: &mut Context<Self>) {
+        if self.masked != masked {
+            self.masked = masked;
+            cx.notify();
+        }
+    }
+
+    /// 返回当前是否处于掩码模式。
+    pub fn is_masked(&self) -> bool {
+        self.masked
+    }
+
+    /// 将内部 UTF-8 字节偏移映射为当前渲染文本（明文或 `•` 掩码串）的字节偏移。
+    pub(super) fn display_offset_for_utf8(&self, utf8_offset: usize) -> usize {
+        if !self.masked {
+            return utf8_offset;
+        }
+        self.buffer.utf8_to_char_index(utf8_offset) * '•'.len_utf8()
+    }
+
+    /// 将当前渲染文本的字节偏移反向映射为内部 UTF-8 字节偏移。
+    pub(super) fn utf8_offset_for_display(&self, display_offset: usize) -> usize {
+        if !self.masked {
+            return display_offset;
+        }
+        let bullet_len = '•'.len_utf8();
+        self.buffer.char_index_to_utf8(display_offset / bullet_len)
     }
 
     /// 返回当前已输入文本内容。
@@ -98,7 +136,8 @@ impl FluentTextInput {
         window.focus(&self.focus_handle, cx);
         if let (Some(line), Some(origin)) = (&self.last_layout, self.last_text_origin) {
             let local_x = (event.position.x - origin.x).max(px(0.0));
-            let offset = line.closest_index_for_x(local_x);
+            let display_offset = line.closest_index_for_x(local_x);
+            let offset = self.utf8_offset_for_display(display_offset);
             self.buffer.move_to_utf8(offset, event.modifiers.shift);
             cx.notify();
         }
@@ -121,13 +160,17 @@ impl FluentTextInput {
                     cx.notify();
                 }
                 "c" => {
-                    if let Some(selected) = self.buffer.selected_text() {
+                    if !self.masked
+                        && let Some(selected) = self.buffer.selected_text()
+                    {
                         cx.write_to_clipboard(ClipboardItem::new_string(selected.to_string()));
                     }
                 }
                 "x" => {
                     if let Some(selected) = self.buffer.selected_text() {
-                        cx.write_to_clipboard(ClipboardItem::new_string(selected.to_string()));
+                        if !self.masked {
+                            cx.write_to_clipboard(ClipboardItem::new_string(selected.to_string()));
+                        }
                         self.buffer.replace_utf16(None, "");
                         self.emit_change(window, cx);
                     }
@@ -146,32 +189,13 @@ impl FluentTextInput {
         }
 
         match key {
-            "backspace" => {
-                if self.buffer.backspace() {
-                    self.emit_change(window, cx);
-                }
-            }
-            "delete" => {
-                if self.buffer.delete_forward() {
-                    self.emit_change(window, cx);
-                }
-            }
-            "left" => {
-                self.buffer.move_left(mods.shift);
-                cx.notify();
-            }
-            "right" => {
-                self.buffer.move_right(mods.shift);
-                cx.notify();
-            }
-            "home" => {
-                self.buffer.move_to_utf8(0, mods.shift);
-                cx.notify();
-            }
-            "end" => {
-                self.buffer.move_to_utf8(self.buffer.text().len(), mods.shift);
-                cx.notify();
-            }
+            "backspace" if self.buffer.backspace() => self.emit_change(window, cx),
+            "delete" if self.buffer.delete_forward() => self.emit_change(window, cx),
+            "backspace" | "delete" => {}
+            "left" => { self.buffer.move_left(mods.shift); cx.notify(); }
+            "right" => { self.buffer.move_right(mods.shift); cx.notify(); }
+            "home" => { self.buffer.move_to_utf8(0, mods.shift); cx.notify(); }
+            "end" => { self.buffer.move_to_utf8(self.buffer.text().len(), mods.shift); cx.notify(); }
             "enter" => cx.emit(TextInputEvent::Submitted(self.buffer.text().to_string())),
             _ => {
                 // Wayland zwp_text_input_v3 将单字节 ASCII 提交路由至此，多字节提交走 EntityInputHandler。
@@ -272,7 +296,10 @@ impl EntityInputHandler for FluentTextInput {
             .map(|p| p.x)
             .unwrap_or(element_bounds.origin.x + px(10.0));
         let (start_x, end_x) = if let Some(line) = &self.last_layout {
-            (line.x_for_index(range.start), line.x_for_index(range.end))
+            (
+                line.x_for_index(self.display_offset_for_utf8(range.start)),
+                line.x_for_index(self.display_offset_for_utf8(range.end)),
+            )
         } else {
             (px(0.0), px(2.0))
         };
@@ -291,7 +318,8 @@ impl EntityInputHandler for FluentTextInput {
         let line = self.last_layout.as_ref()?;
         let origin = self.last_text_origin?;
         let local_x = (point.x - origin.x).max(px(0.0));
-        Some(self.buffer.offset_to_utf16(line.closest_index_for_x(local_x)))
+        let display_offset = line.closest_index_for_x(local_x);
+        Some(self.buffer.offset_to_utf16(self.utf8_offset_for_display(display_offset)))
     }
 
     fn set_selected_text_range(

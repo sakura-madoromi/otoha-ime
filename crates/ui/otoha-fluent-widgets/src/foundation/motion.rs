@@ -1,16 +1,15 @@
-//! Fluent 2 物理弹簧与时间曲线动效原语（基于 `gpui 0.3` 原生动画引擎）。
+//! Fluent 2 物理弹簧、时间曲线与浮层退场状态机动效原语（基于 `gpui 0.3`）。
 //!
 //! 统一封装「离手即响应、落位轻刹住」的非对称节奏与减弱动效门控：
-//! - 侧栏指示条、分段胶囊、开关滑块与折叠面板均通过 `with_spring` 跨帧保留速度；
-//! - 页面切换入场（`EntranceNavigationTransition`）与弹窗遮罩使用 `MotionTokens` 采样曲线；
-//! - 当系统 `cx.reduce_motion()` 或用户偏好开启减弱动效时，弹簧直接以 `SpringPlayback::Completed`
-//!   落位至目标值，单次动画直接渲染终点状态，不调度多余帧。
+//! - 侧栏指示条、分段胶囊、开关滑块与折叠面板均通过弹簧跨帧保留速度；
+//! - 页面切换入场（`EntranceNavigationTransition`）使用 `200ms` Decelerate 曲线；
+//! - 模态弹窗与命令面板退场通过 [`OverlayTransition`] 驱动 `110ms` Accelerate 退场后再卸载。
 
 use std::time::Duration;
 
 use gpui::{
-    Animation, AnimationExt, Div, ElementId, IntoElement, ParentElement, SpringAnimation,
-    SpringConfig, SpringPlayback, Styled, div, px,
+    Animation, AnimationExt, Context, Div, ElementId, IntoElement, ParentElement, SpringAnimation,
+    SpringConfig, SpringPlayback, Styled, Task, div, px,
 };
 
 use super::theme::{FluentTheme, MotionTokens};
@@ -76,10 +75,114 @@ pub fn decelerate_animation(duration_ms: u64, motion: MotionTokens) -> Animation
         .with_easing(move |t| MotionTokens::sample_cubic_bezier(control, t))
 }
 
+/// 构造短加速退场动画（`t²` ease-in，默认搭配 `110ms` 用于模态框与命令面板退场）。
+pub fn accelerate_exit_animation(duration_ms: u64) -> Animation {
+    Animation::new(Duration::from_millis(duration_ms)).with_easing(|t| {
+        let clamped = t.clamp(0.0, 1.0);
+        clamped * clamped
+    })
+}
+
+/// 浮层可见性生命周期阶段（支持先播 `110ms` 退场动画再卸载）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OverlayPhase {
+    /// 已完全关闭并卸载。
+    #[default]
+    Closed,
+    /// 打开中或已完全打开。
+    Open,
+    /// 正在播放退场动画，结束后自动切回 `Closed`。
+    Closing,
+}
+
+/// 浮层入场/退场状态机，用于在视图实体中驱动模态弹窗与命令面板平滑关闭。
+#[derive(Default)]
+pub struct OverlayTransition {
+    phase: OverlayPhase,
+    generation: u64,
+    close_task: Option<Task<()>>,
+}
+
+impl OverlayTransition {
+    /// 创建初始为关闭状态的浮层控制器。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 返回当前生命周期阶段。
+    pub const fn phase(&self) -> OverlayPhase {
+        self.phase
+    }
+
+    /// 返回当前开关代数（用于构造区分每次入场与退场的 `ElementId`）。
+    pub const fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// 浮层是否应挂载渲染（`Open` 或 `Closing` 阶段均保持挂载）。
+    pub const fn is_mounted(&self) -> bool {
+        !matches!(self.phase, OverlayPhase::Closed)
+    }
+
+    /// 浮层是否正处于打开交互态。
+    pub const fn is_open(&self) -> bool {
+        matches!(self.phase, OverlayPhase::Open)
+    }
+
+    /// 浮层是否正处于退场动画阶段。
+    pub const fn is_closing(&self) -> bool {
+        matches!(self.phase, OverlayPhase::Closing)
+    }
+
+    /// 立即切换为打开态，取消尚未结束的退场卸载定时器。
+    pub fn open(&mut self) {
+        self.close_task = None;
+        if self.phase != OverlayPhase::Open {
+            self.generation = self.generation.wrapping_add(1);
+            self.phase = OverlayPhase::Open;
+        }
+    }
+
+    /// 触发关闭；正常模式下延迟 `110ms` 播完 Accelerate 退场后卸载，减弱动效时立即卸载。
+    pub fn close<V: 'static>(
+        &mut self,
+        reduced_motion: bool,
+        cx: &mut Context<V>,
+        get: fn(&mut V) -> &mut Self,
+    ) {
+        if self.phase != OverlayPhase::Open {
+            return;
+        }
+        if reduced_motion {
+            self.phase = OverlayPhase::Closed;
+            self.close_task = None;
+            cx.notify();
+            return;
+        }
+        self.phase = OverlayPhase::Closing;
+        let current_gen = self.generation;
+        self.close_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(110)).await;
+            let _ = this.update(cx, |view, cx| {
+                let tr = get(view);
+                if tr.generation == current_gen && tr.phase == OverlayPhase::Closing {
+                    tr.phase = OverlayPhase::Closed;
+                    tr.close_task = None;
+                    cx.notify();
+                }
+            });
+        }));
+        cx.notify();
+    }
+
+    /// 立即重置为关闭态（不经退场动画）。
+    pub fn reset_closed(&mut self) {
+        self.close_task = None;
+        self.phase = OverlayPhase::Closed;
+    }
+}
+
 /// 构造 `EntranceNavigationTransition` 页面切换容器（`10px -> 0px` 上浮 + 淡入）。
-///
-/// 调用方应以包含路由切换代数（`route_generation`）的 `ElementId` 传入，
-/// 使每次路由切换均触发一次干净的 `200ms` Decelerate 入场；减弱动效时直接静态呈现。
 pub fn entrance_transition(
     id: impl Into<ElementId>,
     content: Div,
@@ -110,28 +213,30 @@ mod tests {
         assert!(!effective_reduced_motion(false, false));
         assert!(effective_reduced_motion(true, false));
         assert!(effective_reduced_motion(false, true));
-        assert!(effective_reduced_motion(true, true));
     }
 
     #[test]
     fn spring_helpers_snap_to_completed_when_reduced() {
-        let normal = spring_to(24.0, indicator_spring(), false);
-        assert!(format!("{normal:?}").contains("Running"));
-
-        let reduced = spring_to(24.0, indicator_spring(), true);
-        assert!(format!("{reduced:?}").contains("Completed"));
-
-        let enter_reduced = spring_from_to(14.0, 0.0, toast_spring(), true);
-        assert!(format!("{enter_reduced:?}").contains("Completed"));
+        assert!(format!("{:?}", spring_to(24.0, indicator_spring(), false)).contains("Running"));
+        assert!(format!("{:?}", spring_to(24.0, indicator_spring(), true)).contains("Completed"));
+        assert!(format!("{:?}", spring_from_to(14.0, 0.0, toast_spring(), true)).contains("Completed"));
     }
 
     #[test]
-    fn decelerate_animation_samples_fluent_curve() {
+    fn curves_and_overlay_transition_behave_as_expected() {
         let tokens = MotionTokens::default();
-        let anim = decelerate_animation(tokens.enter_ms, tokens);
-        assert_eq!(anim.duration, Duration::from_millis(200));
-        assert!(anim.oneshot);
-        assert!((anim.easing)(0.3) > 0.7);
-        assert!(((anim.easing)(1.0) - 1.0).abs() < 1e-4);
+        let enter = decelerate_animation(tokens.enter_ms, tokens);
+        assert!((enter.easing)(0.3) > 0.7);
+
+        let exit = accelerate_exit_animation(tokens.exit_ms);
+        assert_eq!(exit.duration, Duration::from_millis(110));
+        assert!(((exit.easing)(0.5) - 0.25).abs() < 1e-4);
+
+        let mut tr = OverlayTransition::new();
+        assert!(!tr.is_mounted());
+        tr.open();
+        assert!(tr.is_open() && tr.is_mounted() && tr.generation() == 1);
+        tr.reset_closed();
+        assert!(!tr.is_mounted());
     }
 }

@@ -1,7 +1,7 @@
 //! WinUI 3 风格物理弹簧胶囊开关（`toggle_switch`）。
 //!
-//! 采用绝对定位滑块 + `with_spring` 水平平滑滑动，具备悬停微放（`15px`）
-//! 与按压横向弹性拉伸（`18px`），并遵循 `theme.reduced_motion` 门控。
+//! 采用绝对定位滑块 + `with_spring` 水平平滑滑动，具备悬停微放（`15px`）、
+//! 轨道边框高亮与按压横向弹性拉伸（`18px`），并遵循 `theme.reduced_motion` 门控。
 
 use gpui::{
     AnimationExt, Div, ElementId, InteractiveElement, ParentElement, SharedString, Stateful,
@@ -29,6 +29,7 @@ pub fn toggle_switch(
     let track_border = if checked { theme.primary } else { theme.border_strong };
     let thumb_color = if checked { theme.text_on_color } else { theme.text_secondary };
     let hover_bg = if checked { theme.primary_hover } else { theme.bg_elevated };
+    let hover_border = if checked { theme.primary_hover } else { theme.text_muted };
 
     // 轨道宽 40px、两侧边框各 1px（内宽 38px）；滑块常态 14px，左右留白 3px -> [3.0, 21.0]。
     let target_x = if checked { 21.0 } else { 3.0 };
@@ -68,6 +69,9 @@ pub fn toggle_switch(
         .border_1()
         .border_color(track_border)
         .when(disabled, |d| d.opacity(0.45))
-        .when(!disabled, |d| d.cursor_pointer().hover(move |s| s.bg(hover_bg)))
+        .when(!disabled, |d| {
+            d.cursor_pointer()
+                .hover(move |s| s.bg(hover_bg).border_color(hover_border))
+        })
         .child(thumb)
 }

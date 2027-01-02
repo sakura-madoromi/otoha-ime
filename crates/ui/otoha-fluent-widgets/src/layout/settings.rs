@@ -1,20 +1,56 @@
-//! Magpie 设置布局原语（页头、分组、设置行卡片与渐进披露折叠容器）。
+//! Magpie 设置布局原语（页头、分组与支持语义着重的单行设置卡片）。
 //!
-//! 实现 `DESIGN.md` 中的结构化设置页面容器：
-//! - `page_header`：统一视图顶部标题、副标题、元信息胶囊与右侧操作区；
-//! - `settings_group`：Magpie 分组小标题与垂直卡片栈；
-//! - `settings_card`：单行设置卡片（图标 + 标题/说明 + 右侧控件 + 可选底部分隔槽）；
-//! - `disclosure_section`：渐进披露折叠容器（`SettingsExpander`）。
+//! 同步重导出 `collapsible` 模块中的 `disclosure_section` / `disclosure_section_toned`，
+//! 确保既有调用路径完全兼容。
 
-use gpui::{
-    AnimationExt, AnyElement, App, Div, ElementId, FontWeight, InteractiveElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
-};
+use gpui::{AnyElement, Div, FontWeight, Hsla, ParentElement, SharedString, Styled, div, px};
 
-use crate::foundation::icons::{IconName, icon, icon_rotated};
-use crate::foundation::motion::{disclosure_spring, spring_to};
+use crate::foundation::icons::{IconName, icon};
 use crate::foundation::theme::FluentTheme;
 use crate::layout::surface::panel_surface;
+
+pub use crate::layout::collapsible::{disclosure_section, disclosure_section_toned};
+
+/// 设置卡片与折叠容器语义色调（对齐旧版 `SettingsCard.vue` / `DisclosureSection.vue`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CardTone {
+    /// 默认中性面板表面。
+    #[default]
+    Default,
+    /// 主交互色轻着重（用于当前激活或推荐项）。
+    Primary,
+    /// 警告语义边框与图标着重。
+    Warning,
+    /// 危险/破坏性操作语义着重（错误色标题与边框）。
+    Danger,
+}
+
+pub(super) fn card_tone_colors(
+    tone: CardTone,
+    theme: &FluentTheme,
+) -> (Option<Hsla>, Option<Hsla>, Hsla, Hsla) {
+    match tone {
+        CardTone::Default => (None, None, theme.text, theme.text_secondary),
+        CardTone::Primary => (
+            Some(theme.primary.opacity(0.35)),
+            Some(theme.primary_bg.opacity(0.55)),
+            theme.text,
+            theme.primary,
+        ),
+        CardTone::Warning => (
+            Some(theme.warning.opacity(0.35)),
+            None,
+            theme.text,
+            theme.warning,
+        ),
+        CardTone::Danger => (
+            Some(theme.error.opacity(0.32)),
+            None,
+            theme.error,
+            theme.error,
+        ),
+    }
+}
 
 /// 构造统一视图顶部页头（`PageHeader`）。
 ///
@@ -36,23 +72,12 @@ pub fn page_header(
     );
 
     if let Some(desc) = description {
-        left = left.child(
-            div()
-                .text_size(px(12.5))
-                .text_color(theme.text_muted)
-                .child(desc),
-        );
+        left = left.child(div().text_size(px(12.5)).text_color(theme.text_muted).child(desc));
     }
 
     if let Some(meta_el) = meta {
         left = left.child(
-            div()
-                .pt(px(4.0))
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(px(6.0))
-                .child(meta_el),
+            div().pt(px(4.0)).flex().flex_wrap().items_center().gap(px(6.0)).child(meta_el),
         );
     }
 
@@ -67,12 +92,7 @@ pub fn page_header(
 
     if let Some(actions_el) = actions {
         header = header.child(
-            div()
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .child(actions_el),
+            div().flex_shrink_0().flex().items_center().gap(px(8.0)).child(actions_el),
         );
     }
 
@@ -81,7 +101,7 @@ pub fn page_header(
 
 /// 构造 Magpie 设置分组容器（`SettingsGroup`）。
 ///
-/// 顶部渲染 `12px` 半粗体分组标题与可选辅助说明/右侧操作，下方以 `8px` 间距堆叠设置行。
+/// 顶部渲染 `12px` 中等字重分组标题与可选辅助说明/右侧操作，下方以 `8px` 间距堆叠设置行。
 pub fn settings_group(
     title: impl Into<SharedString>,
     description: Option<SharedString>,
@@ -92,18 +112,14 @@ pub fn settings_group(
     let mut heading_left = div().flex_1().min_w_0().flex().flex_col().gap(px(2.0)).child(
         div()
             .text_size(px(12.0))
-            .font_weight(FontWeight::SEMIBOLD)
+            .font_weight(FontWeight::MEDIUM)
             .text_color(theme.text_secondary)
             .child(title.into()),
     );
 
     if let Some(desc) = description {
-        heading_left = heading_left.child(
-            div()
-                .text_size(px(11.5))
-                .text_color(theme.text_muted)
-                .child(desc),
-        );
+        heading_left = heading_left
+            .child(div().text_size(px(11.5)).text_color(theme.text_muted).child(desc));
     }
 
     let mut header_row = div()
@@ -134,10 +150,7 @@ pub fn settings_group(
         .child(stack)
 }
 
-/// 构造单行 Magpie 设置卡片（`SettingsCard`）。
-///
-/// 图标保持轻盈无厚重方框，右侧放置开关/分段选择器/输入框等控件；
-/// 可选 `footer` 以顶部分隔线与柔和凹槽底色挂载附属明细，避免卡片嵌套卡片。
+/// 构造默认中性单行 Magpie 设置卡片（`SettingsCard`）。
 pub fn settings_card(
     icon_name: Option<IconName>,
     title: impl Into<SharedString>,
@@ -146,21 +159,33 @@ pub fn settings_card(
     footer: Option<AnyElement>,
     theme: &FluentTheme,
 ) -> Div {
+    settings_card_toned(icon_name, title, description, CardTone::Default, control, footer, theme)
+}
+
+/// 构造支持 `CardTone`（`Primary` / `Warning` / `Danger`）语义着重的单行 Magpie 设置卡片。
+#[allow(clippy::too_many_arguments)]
+pub fn settings_card_toned(
+    icon_name: Option<IconName>,
+    title: impl Into<SharedString>,
+    description: Option<SharedString>,
+    tone: CardTone,
+    control: AnyElement,
+    footer: Option<AnyElement>,
+    theme: &FluentTheme,
+) -> Div {
+    let (border_override, bg_override, title_color, icon_color) = card_tone_colors(tone, theme);
+
     let mut text_col = div().flex_1().min_w_0().flex().flex_col().gap(px(2.0)).child(
         div()
             .text_size(px(13.0))
             .font_weight(FontWeight::MEDIUM)
-            .text_color(theme.text)
+            .text_color(title_color)
             .child(title.into()),
     );
 
     if let Some(desc) = description {
-        text_col = text_col.child(
-            div()
-                .text_size(px(11.5))
-                .text_color(theme.text_muted)
-                .child(desc),
-        );
+        text_col = text_col
+            .child(div().text_size(px(11.5)).text_color(theme.text_muted).child(desc));
     }
 
     let mut left_group = div().flex_1().min_w_0().flex().items_center().gap(px(12.0));
@@ -172,7 +197,7 @@ pub fn settings_card(
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(icon(name, px(16.0), theme.text_secondary)),
+                .child(icon(name, px(16.0), icon_color)),
         );
     }
     left_group = left_group.child(text_col);
@@ -189,12 +214,14 @@ pub fn settings_card(
         .child(left_group)
         .child(div().flex_shrink_0().child(control));
 
-    let mut card = panel_surface(theme)
-        .w_full()
-        .flex()
-        .flex_col()
-        .overflow_hidden()
-        .child(main_row);
+    let mut card = panel_surface(theme).w_full().flex().flex_col().overflow_hidden();
+    if let Some(border_col) = border_override {
+        card = card.border_color(border_col);
+    }
+    if let Some(bg_col) = bg_override {
+        card = card.bg(bg_col);
+    }
+    card = card.child(main_row);
 
     if let Some(footer_el) = footer {
         card = card.child(
@@ -210,116 +237,4 @@ pub fn settings_card(
     }
 
     card
-}
-
-/// 构造渐进披露折叠容器（Magpie `SettingsExpander`）。
-///
-/// 点击顶部整行触发 `on_toggle(window, cx)`；展开时在下方以凹槽背景渲染 `content`。
-#[allow(clippy::too_many_arguments)]
-pub fn disclosure_section<F>(
-    id: impl Into<ElementId>,
-    title: impl Into<SharedString>,
-    summary: Option<SharedString>,
-    badge: Option<AnyElement>,
-    expanded: bool,
-    theme: &FluentTheme,
-    on_toggle: F,
-    content: AnyElement,
-) -> Div
-where
-    F: Fn(&mut Window, &mut App) + 'static,
-{
-    let id = id.into();
-    let hover_bg = theme.hover_tint;
-    let target = if expanded { 1.0_f32 } else { 0.0_f32 };
-    let reduced = theme.reduced_motion;
-    let chev_color = theme.text_muted;
-    let chev_spring_id = ElementId::Name(format!("otoha-disc-chev-{id}").into());
-    let body_spring_id = ElementId::Name(format!("otoha-disc-body-{id}").into());
-
-    let mut title_block = div().flex_1().min_w_0().flex().flex_col().gap(px(2.0)).child(
-        div()
-            .text_size(px(13.0))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(theme.text)
-            .child(title.into()),
-    );
-
-    if let Some(desc) = summary {
-        title_block = title_block.child(
-            div()
-                .text_size(px(11.5))
-                .text_color(theme.text_muted)
-                .child(desc),
-        );
-    }
-
-    let chevron = div()
-        .flex_shrink_0()
-        .flex()
-        .items_center()
-        .justify_center()
-        .with_spring(
-            chev_spring_id,
-            spring_to(target, disclosure_spring(), reduced),
-            move |el, p| {
-                let rad = p.clamp(0.0, 1.0) * std::f32::consts::PI;
-                el.child(icon_rotated(IconName::ChevronDown, px(15.0), chev_color, rad))
-            },
-        );
-
-    let mut right_meta = div().flex_shrink_0().flex().items_center().gap(px(10.0));
-    if let Some(badge_el) = badge {
-        right_meta = right_meta.child(badge_el);
-    }
-    right_meta = right_meta.child(chevron);
-
-    let trigger = div()
-        .id(id)
-        .w_full()
-        .px(px(16.0))
-        .py(px(12.0))
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(12.0))
-        .cursor_pointer()
-        .hover(move |s| s.bg(hover_bg))
-        .on_click(move |_ev, window, cx| on_toggle(window, cx))
-        .child(title_block)
-        .child(right_meta);
-
-    let border_subtle = theme.border_subtle;
-    let bg_sunken = theme.bg_sunken;
-    let body = div().w_full().min_w_0().overflow_hidden().with_spring(
-        body_spring_id,
-        spring_to(target, disclosure_spring(), reduced),
-        move |el, p| {
-            let p = p.clamp(0.0, 1.0);
-            if p <= 0.005 {
-                return el.h(px(0.0)).opacity(0.0);
-            }
-            let inner = div()
-                .w_full()
-                .min_w_0()
-                .px(px(16.0))
-                .py(px(12.0))
-                .bg(bg_sunken)
-                .border_t_1()
-                .border_color(border_subtle)
-                .child(content);
-            el.opacity(p)
-                .when(p < 0.995, |d| d.max_h(px(560.0 * p)))
-                .child(inner)
-        },
-    );
-
-    panel_surface(theme)
-        .w_full()
-        .min_w_0()
-        .flex()
-        .flex_col()
-        .overflow_hidden()
-        .child(trigger)
-        .child(body)
 }

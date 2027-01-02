@@ -1,36 +1,138 @@
-//! 模态对话框与轻提示浮层原语。
+//! 模态对话框与顶锚定命令面板浮层原语（并重导出 `toast` 模块的轻提示原语）。
 //!
-//! 承载需要遮罩或悬浮在工作区之上的交互反馈原语：
-//! - `modal_dialog`：带 `160ms` 淡入遮罩与 `200ms` Decelerate 轻落入动画的居中模态框；
-//! - `ToastTone` 与 `toast_banner`：矢量语义图标 + 弹簧上浮淡入轻提示横幅。
+//! - [`modal_dialog`] / [`modal_dialog_with_options`]：支持可配置宽度（最高 `780px`）、
+//!   右上角 `X` 关闭按钮、`dismissible` 门控、`-8px -> 0` Decelerate 入场与 `110ms` Accelerate 退场；
+//! - [`command_palette_overlay`]：顶锚定（`pt(84px)` ≈ `12vh`）命令面板浮层外壳。
+
+use std::rc::Rc;
 
 use gpui::{
-    AnimationExt, AnyElement, App, Div, ElementId, FontWeight, Hsla, InteractiveElement,
-    IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
+    AnimationExt, AnyElement, App, Div, ElementId, FontWeight, InteractiveElement, IntoElement,
+    ParentElement, Pixels, SharedString, Stateful, StatefulInteractiveElement, Styled, Window, div,
+    px,
 };
 
-use crate::foundation::icons::{IconName, icon};
-use crate::foundation::motion::{decelerate_animation, spring_from_to, toast_spring};
+use crate::foundation::icons::IconName;
+use crate::foundation::motion::{accelerate_exit_animation, decelerate_animation};
 use crate::foundation::theme::FluentTheme;
+use crate::widgets::button::{ButtonVariant, icon_button};
 
-/// 轻提示横幅语义色板。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ToastTone {
-    /// 常规信息通知。
-    #[default]
-    Info,
-    /// 操作成功通知。
-    Signal,
-    /// 警示提醒。
-    Warning,
-    /// 错误或失败反馈。
-    Error,
+pub use crate::widgets::toast::{ToastTone, toast_banner};
+
+/// 模态对话框尺寸、关闭策略与入/退场动画配置。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ModalOptions {
+    /// 弹窗最大宽度（推荐 `440px`～`780px`，默认 `480px`）。
+    pub max_w: Pixels,
+    /// 是否允许点击遮罩或右上角关闭按钮关闭（首次强授权等流程可设为 `false`）。
+    pub dismissible: bool,
+    /// 是否在标题栏右上角渲染 `X` 关闭图标按钮（仅在 `dismissible == true` 时显示）。
+    pub show_close_button: bool,
+    /// 是否正处于退场动画阶段（配合 `OverlayTransition::is_closing()`）。
+    pub closing: bool,
+    /// 当前开关代数（配合 `OverlayTransition::generation()` 区分每次入/退场动画）。
+    pub generation: u64,
 }
 
-/// 构造居中模态对话框浮层（`ModalDialog`）。
-///
-/// 覆盖整个视口并渲染半透明遮罩；点击遮罩区域调用 `on_backdrop_click`，
-/// 对话框主体拦截点击冒泡以避免误关，并遵循 `theme.reduced_motion` 门控。
+impl Default for ModalOptions {
+    fn default() -> Self {
+        Self {
+            max_w: px(480.0),
+            dismissible: true,
+            show_close_button: true,
+            closing: false,
+            generation: 0,
+        }
+    }
+}
+
+impl ModalOptions {
+    /// 覆盖弹窗最大宽度（自动上限夹紧至 `780px`）。
+    pub fn with_max_w(mut self, max_w: Pixels) -> Self {
+        self.max_w = max_w.min(px(780.0));
+        self
+    }
+
+    /// 控制是否允许通过遮罩点击或右上角 `X` 关闭。
+    pub fn with_dismissible(mut self, dismissible: bool) -> Self {
+        self.dismissible = dismissible;
+        self
+    }
+
+    /// 控制是否显示右上角 `X` 关闭按钮。
+    pub fn with_close_button(mut self, show: bool) -> Self {
+        self.show_close_button = show;
+        self
+    }
+
+    /// 绑定 `OverlayTransition` 的退场状态与代数。
+    pub fn with_transition(mut self, closing: bool, generation: u64) -> Self {
+        self.closing = closing;
+        self.generation = generation;
+        self
+    }
+}
+
+fn animate_overlay_panel(
+    id: &ElementId,
+    panel: Stateful<Div>,
+    closing: bool,
+    generation: u64,
+    theme: &FluentTheme,
+) -> AnyElement {
+    if theme.reduced_motion {
+        return panel.into_any_element();
+    }
+    if closing {
+        panel
+            .with_animation(
+                ElementId::Name(format!("otoha-modal-exit-{id}-{generation}").into()),
+                accelerate_exit_animation(theme.motion.exit_ms),
+                |el, delta| el.opacity(1.0 - delta).mt(px(delta * -4.0)),
+            )
+            .into_any_element()
+    } else {
+        panel
+            .with_animation(
+                ElementId::Name(format!("otoha-modal-enter-{id}-{generation}").into()),
+                decelerate_animation(theme.motion.enter_ms, theme.motion),
+                |el, delta| el.opacity(delta).mt(px((1.0 - delta) * -8.0)),
+            )
+            .into_any_element()
+    }
+}
+
+fn animate_overlay_backdrop(
+    id: &ElementId,
+    backdrop: Div,
+    closing: bool,
+    generation: u64,
+    theme: &FluentTheme,
+) -> Div {
+    if theme.reduced_motion {
+        return backdrop;
+    }
+    let animated = if closing {
+        backdrop
+            .with_animation(
+                ElementId::Name(format!("otoha-modal-bg-exit-{id}-{generation}").into()),
+                accelerate_exit_animation(theme.motion.exit_ms),
+                |el, delta| el.opacity(1.0 - delta),
+            )
+            .into_any_element()
+    } else {
+        backdrop
+            .with_animation(
+                ElementId::Name(format!("otoha-modal-bg-enter-{id}-{generation}").into()),
+                decelerate_animation(160, theme.motion),
+                |el, delta| el.opacity(delta),
+            )
+            .into_any_element()
+    };
+    div().absolute().inset_0().child(animated)
+}
+
+/// 构造居中模态对话框浮层（`ModalDialog`，兼容既有签名）。
 pub fn modal_dialog<F>(
     id: impl Into<ElementId>,
     title: impl Into<SharedString>,
@@ -43,28 +145,81 @@ pub fn modal_dialog<F>(
 where
     F: Fn(&mut Window, &mut App) + 'static,
 {
+    modal_dialog_with_options(
+        id,
+        title,
+        description,
+        body,
+        footer,
+        ModalOptions { show_close_button: false, ..Default::default() },
+        theme,
+        on_backdrop_click,
+    )
+}
+
+/// 构造支持自定义最大宽度（最高 `780px`）、右上角 `X` 按钮、`dismissible` 与入退场动画的模态对话框。
+#[allow(clippy::too_many_arguments)]
+pub fn modal_dialog_with_options<F>(
+    id: impl Into<ElementId>,
+    title: impl Into<SharedString>,
+    description: Option<SharedString>,
+    body: AnyElement,
+    footer: Option<AnyElement>,
+    opts: ModalOptions,
+    theme: &FluentTheme,
+    on_close: F,
+) -> Div
+where
+    F: Fn(&mut Window, &mut App) + 'static,
+{
     let id = id.into();
-    let mut header = div().flex().flex_col().gap(px(4.0)).child(
+    let on_close = Rc::new(on_close);
+    let max_w = opts.max_w.min(px(780.0));
+
+    let mut title_col = div().flex_1().min_w_0().flex().flex_col().gap(px(4.0)).child(
         div()
             .text_size(px(16.0))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(theme.text)
             .child(title.into()),
     );
-
     if let Some(desc) = description {
+        title_col = title_col.child(
+            div().text_size(px(12.5)).text_color(theme.text_muted).child(desc),
+        );
+    }
+
+    let mut header = div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .items_start()
+        .justify_between()
+        .gap(px(12.0))
+        .child(title_col);
+
+    if opts.dismissible && opts.show_close_button {
+        let cb = Rc::clone(&on_close);
+        let closing = opts.closing;
         header = header.child(
-            div()
-                .text_size(px(12.5))
-                .text_color(theme.text_muted)
-                .child(desc),
+            icon_button(
+                ElementId::Name(format!("otoha-modal-close-{id}").into()),
+                IconName::X,
+                ButtonVariant::Ghost,
+                theme,
+            )
+            .on_click(move |_ev, window, cx| {
+                if !closing {
+                    cb(window, cx);
+                }
+            }),
         );
     }
 
     let mut panel = div()
         .id(ElementId::Name(format!("otoha-modal-panel-{id}").into()))
-        .w(px(480.0))
-        .max_w(px(560.0))
+        .w_full()
+        .max_w(max_w)
         .bg(theme.bg_panel)
         .rounded(theme.radius.lg)
         .border_1()
@@ -92,17 +247,10 @@ where
         );
     }
 
-    let animated_panel = if theme.reduced_motion {
-        panel.into_any_element()
-    } else {
-        panel
-            .with_animation(
-                ElementId::Name(format!("otoha-modal-enter-{id}").into()),
-                decelerate_animation(theme.motion.enter_ms, theme.motion),
-                |el, delta| el.opacity(delta).mt(px((1.0 - delta) * 12.0)),
-            )
-            .into_any_element()
-    };
+    let animated_panel = animate_overlay_panel(&id, panel, opts.closing, opts.generation, theme);
+    let cb_bg = Rc::clone(&on_close);
+    let dismissible = opts.dismissible;
+    let closing = opts.closing;
 
     let inner = div()
         .id(id.clone())
@@ -110,7 +258,11 @@ where
         .flex()
         .items_center()
         .justify_center()
-        .on_click(move |_ev, window, cx| on_backdrop_click(window, cx))
+        .on_click(move |_ev, window, cx| {
+            if dismissible && !closing {
+                cb_bg(window, cx);
+            }
+        })
         .child(animated_panel);
 
     let backdrop = div()
@@ -123,91 +275,52 @@ where
         .p(px(24.0))
         .child(inner);
 
-    if theme.reduced_motion {
-        backdrop
-    } else {
-        div().absolute().inset_0().child(
-            backdrop.with_animation(
-                ElementId::Name(format!("otoha-modal-fade-{id}").into()),
-                decelerate_animation(160, theme.motion),
-                |el, delta| el.opacity(delta),
-            ),
-        )
-    }
+    animate_overlay_backdrop(&id, backdrop, opts.closing, opts.generation, theme)
 }
 
-fn toast_style(tone: ToastTone, theme: &FluentTheme) -> (Hsla, Hsla, IconName) {
-    match tone {
-        ToastTone::Info => (theme.info, theme.info_bg, IconName::Info),
-        ToastTone::Signal => (theme.signal, theme.signal_bg, IconName::CheckCircle),
-        ToastTone::Warning => (theme.warning, theme.warning_bg, IconName::AlertTriangle),
-        ToastTone::Error => (theme.error, theme.error_bg, IconName::XCircle),
-    }
-}
-
-/// 构造浮层轻提示横幅（`ToastBanner`）。
-///
-/// 采用矢量语义图标 + 柔和底色 + 细边框呈现，挂载时以物理弹簧轻微上浮淡入，
-/// 并遵循 `theme.reduced_motion` 门控。
-pub fn toast_banner(
-    message: impl Into<SharedString>,
-    tone: ToastTone,
-    action: Option<AnyElement>,
+/// 构造顶锚定快速命令面板浮层壳层（`pt(84px)` ≈ `12vh`，默认最大宽 `560px`）。
+pub fn command_palette_overlay<F>(
+    id: impl Into<ElementId>,
+    max_w: Pixels,
+    body: AnyElement,
+    closing: bool,
+    generation: u64,
     theme: &FluentTheme,
-) -> Div {
-    let msg: SharedString = message.into();
-    let (accent, tint, glyph) = toast_style(tone, theme);
-
-    let mut banner = div()
-        .px(px(14.0))
-        .py(px(10.0))
-        .rounded(theme.radius.md)
+    on_backdrop_click: F,
+) -> Div
+where
+    F: Fn(&mut Window, &mut App) + 'static,
+{
+    let id = id.into();
+    let panel = div()
+        .id(ElementId::Name(format!("otoha-palette-panel-{id}").into()))
+        .w_full()
+        .max_w(max_w.min(px(780.0)))
         .bg(theme.bg_panel)
+        .rounded(theme.radius.lg)
         .border_1()
         .border_color(theme.border_strong)
-        .shadow(theme.card_shadows())
+        .shadow(theme.modal_shadows())
+        .overflow_hidden()
+        .on_click(|_ev, _window, _cx| {})
+        .child(body);
+
+    let animated_panel = animate_overlay_panel(&id, panel, closing, generation, theme);
+    let inner = div()
+        .id(id.clone())
+        .size_full()
         .flex()
-        .items_center()
-        .gap(px(10.0))
-        .child(
-            div()
-                .flex_shrink_0()
-                .w(px(24.0))
-                .h(px(24.0))
-                .rounded(px(999.0))
-                .bg(tint)
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(icon(glyph, px(14.0), accent)),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .text_size(px(13.0))
-                .text_color(theme.text)
-                .child(msg.clone()),
-        );
+        .items_start()
+        .justify_center()
+        .pt(px(84.0))
+        .px(px(20.0))
+        .on_click(move |_ev, window, cx| {
+            if !closing {
+                on_backdrop_click(window, cx);
+            }
+        })
+        .child(animated_panel);
 
-    if let Some(action_el) = action {
-        banner = banner.child(div().flex_shrink_0().child(action_el));
-    }
-
-    if theme.reduced_motion {
-        return banner;
-    }
-
-    div().child(
-        div()
-            .with_spring(
-                ElementId::Name(format!("otoha-toast-spring-{msg}").into()),
-                spring_from_to(14.0, 0.0, toast_spring(), false),
-                |el, offset| {
-                    let opacity = (1.0 - (offset / 14.0).clamp(0.0, 1.0)).clamp(0.0, 1.0);
-                    el.mt(px(offset)).opacity(opacity)
-                },
-            )
-            .child(banner),
-    )
+    let backdrop = div().absolute().inset_0().bg(theme.backdrop).child(inner);
+    animate_overlay_backdrop(&id, backdrop, closing, generation, theme)
 }

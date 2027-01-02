@@ -29,9 +29,12 @@ impl TextBuffer {
         }
     }
 
-    pub(crate) fn text(&self) -> &str {
-        &self.content
-    }
+    pub(crate) fn text(&self) -> &str { &self.content }
+    pub(crate) fn selected_utf8(&self) -> Range<usize> { self.selected_utf8.clone() }
+    pub(crate) fn is_selection_reversed(&self) -> bool { self.selection_reversed }
+    pub(crate) fn marked_utf8(&self) -> Option<Range<usize>> { self.marked_utf8.clone() }
+    pub(crate) fn len_utf16(&self) -> usize { self.content.encode_utf16().count() }
+    pub(crate) fn char_count(&self) -> usize { self.content.chars().count() }
 
     pub(crate) fn set_text(&mut self, text: impl AsRef<str>) {
         self.content = sanitize_single_line(text.as_ref());
@@ -41,41 +44,30 @@ impl TextBuffer {
         self.marked_utf8 = None;
     }
 
-    pub(crate) fn selected_utf8(&self) -> Range<usize> {
-        self.selected_utf8.clone()
-    }
-
-    pub(crate) fn is_selection_reversed(&self) -> bool {
-        self.selection_reversed
-    }
-
     pub(crate) fn cursor_utf8(&self) -> usize {
-        if self.selection_reversed {
-            self.selected_utf8.start
-        } else {
-            self.selected_utf8.end
-        }
-    }
-
-    pub(crate) fn marked_utf8(&self) -> Option<Range<usize>> {
-        self.marked_utf8.clone()
+        if self.selection_reversed { self.selected_utf8.start } else { self.selected_utf8.end }
     }
 
     pub(crate) fn selected_text(&self) -> Option<&str> {
         (!self.selected_utf8.is_empty()).then(|| &self.content[self.selected_utf8.clone()])
     }
 
+    pub(crate) fn utf8_to_char_index(&self, utf8_offset: usize) -> usize {
+        self.content[..self.clamp_to_char_boundary(utf8_offset)].chars().count()
+    }
+
+    pub(crate) fn char_index_to_utf8(&self, char_index: usize) -> usize {
+        self.content.char_indices().nth(char_index).map(|(i, _)| i).unwrap_or(self.content.len())
+    }
+
     pub(crate) fn offset_to_utf16(&self, utf8_offset: usize) -> usize {
-        let clamped = self.clamp_to_char_boundary(utf8_offset);
-        self.content[..clamped].encode_utf16().count()
+        self.content[..self.clamp_to_char_boundary(utf8_offset)].encode_utf16().count()
     }
 
     pub(crate) fn offset_from_utf16(&self, utf16_offset: usize) -> usize {
         let mut utf16_count = 0;
         for (byte_idx, ch) in self.content.char_indices() {
-            if utf16_count >= utf16_offset {
-                return byte_idx;
-            }
+            if utf16_count >= utf16_offset { return byte_idx; }
             utf16_count += ch.len_utf16();
         }
         self.content.len()
@@ -86,13 +78,8 @@ impl TextBuffer {
     }
 
     pub(crate) fn range_from_utf16(&self, range: &Range<usize>) -> Range<usize> {
-        let start = self.offset_from_utf16(range.start);
-        let end = self.offset_from_utf16(range.end);
-        start.min(end)..start.max(end)
-    }
-
-    pub(crate) fn len_utf16(&self) -> usize {
-        self.content.encode_utf16().count()
+        let (s, e) = (self.offset_from_utf16(range.start), self.offset_from_utf16(range.end));
+        s.min(e)..s.max(e)
     }
 
     pub(crate) fn text_for_utf16_range(&self, range_utf16: Range<usize>) -> (String, Range<usize>) {
@@ -263,12 +250,36 @@ impl TextBuffer {
 }
 
 fn sanitize_single_line(raw: &str) -> String {
-    raw.replace(['\r', '\n'], " ")
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push(' ');
+            }
+            '\n' | '\t' | '\u{2028}' | '\u{2029}' => out.push(' '),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sanitize_collapses_multiline_crlf_tabs_and_control_chars() {
+        assert_eq!(sanitize_single_line("line1\r\nline2\n\tline3\x07\u{2028}end"), "line1 line2  line3 end");
+        let buf = TextBuffer::new("a音b");
+        assert_eq!(buf.char_count(), 3);
+        assert_eq!(buf.utf8_to_char_index(4), 2);
+        assert_eq!(buf.char_index_to_utf8(2), 4);
+    }
 
     #[test]
     fn utf8_utf16_roundtrip_handles_cjk_and_surrogate_emoji() {

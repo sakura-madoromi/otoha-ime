@@ -2,7 +2,7 @@
 //!
 //! 精确对应 `DESIGN.md` 中的双主题色彩层级（深色 Graphite / 浅色 Cool Alabaster）、
 //! Otoha Teal 主交互色、WCAG AA 语义状态色、WinUI 3 方向性 `ControlElevationBorder`、
-//! 标准圆角阶梯、字体栈绑定及 Fluent 2 缓动曲线参数。
+//! 悬停/按压/键帽方向性阴影栈、标准圆角阶梯、字体栈绑定及 Fluent 2 缓动曲线参数。
 
 use gpui::{
     Background, BoxShadow, Global, Hsla, Pixels, linear_color_stop, linear_gradient, point, px,
@@ -47,7 +47,7 @@ impl Default for RadiusTokens {
 pub struct MotionTokens {
     /// 入场过渡时长（毫秒，默认 `200ms`）。
     pub enter_ms: u64,
-    /// 退场过渡时长（毫秒，默认 `90ms`）。
+    /// 退场过渡时长（毫秒，默认 `110ms`）。
     pub exit_ms: u64,
     /// Decelerate 入场三次贝塞尔控制点 `[x1, y1, x2, y2]`。
     pub decelerate_bezier: [f32; 4],
@@ -59,7 +59,7 @@ impl Default for MotionTokens {
     fn default() -> Self {
         Self {
             enter_ms: 200,
-            exit_ms: 90,
+            exit_ms: 110,
             decelerate_bezier: [0.1, 0.9, 0.2, 1.0],
             spring_bezier: [0.16, 1.0, 0.3, 1.0],
         }
@@ -68,12 +68,9 @@ impl Default for MotionTokens {
 
 impl MotionTokens {
     /// 按给定归一化进度 `t ∈ [0.0, 1.0]` 计算三次贝塞尔曲线 `y(t)` 近似值。
-    ///
-    /// 输入超出 `[0.0, 1.0]` 时自动夹紧；返回结果位于平滑插值区间内。
     pub fn sample_cubic_bezier(control: [f32; 4], t: f32) -> f32 {
         let t = t.clamp(0.0, 1.0);
         let [x1, y1, x2, y2] = control;
-        // 牛顿迭代反求参数 u 使 Bx(u) = t，最多 6 次迭代。
         let mut u = t;
         for _ in 0..6 {
             let inv = 1.0 - u;
@@ -90,8 +87,6 @@ impl MotionTokens {
 }
 
 /// Otoha Studio 完整主题令牌集合。
-///
-/// 覆盖表面分层、边框高光、文本层级、主交互色、语义状态色、圆角、字体栈与动效常量。
 #[derive(Debug, Clone, Copy)]
 pub struct FluentTheme {
     /// 当前明暗模式。
@@ -164,9 +159,9 @@ pub struct FluentTheme {
     pub motion: MotionTokens,
     /// 是否启用减弱动效（综合系统 `reduce_motion` 与用户偏好）。
     pub reduced_motion: bool,
-    /// 正文无衬线字体回退栈（优先 `HarmonyOS Sans SC`）。
+    /// 正文无衬线字体回退栈（静态描述）。
     pub ui_font: FontStack,
-    /// 等宽数字/代码字体回退栈。
+    /// 等宽数字/代码字体回退栈（静态描述）。
     pub mono_font: FontStack,
     /// 等宽数字/代码/路径通用字体族名称（兼容直接 `.font_family(...)` 调用）。
     pub font_mono: &'static str,
@@ -198,123 +193,107 @@ impl FluentTheme {
         linear_gradient(135.0, linear_color_stop(from, 0.0), linear_color_stop(to, 1.0))
     }
 
-    /// 构造深色 Graphite 主题令牌（精确匹配 `DESIGN.md`）。
+    /// 返回导航项与幽灵按钮按压态底色（`--c-nav-active`）。
+    pub fn nav_active(&self) -> Hsla {
+        match self.mode {
+            ThemeMode::Dark => rgba(0xffffff13).into(),
+            ThemeMode::Light => rgba(0x0f172a12).into(),
+        }
+    }
+
+    /// 构造深色 Graphite 主题令牌。
     pub fn dark() -> Self {
         Self {
             mode: ThemeMode::Dark,
-            bg_shell: rgb(0x1c1d21).into(),
-            bg_page: rgb(0x23252a).into(),
-            bg_panel: rgb(0x2b2e34).into(),
-            bg_elevated: rgb(0x343841).into(),
-            bg_sunken: rgb(0x1d1f24).into(),
-            border_subtle: rgba(0xffffff0d).into(),
-            border: rgba(0xffffff16).into(),
-            border_strong: rgba(0xffffff25).into(),
-            card_highlight: rgba(0xffffff0c).into(),
-            elevation_top: rgba(0xffffff1f).into(),
-            elevation_bottom: rgba(0x00000052).into(),
+            bg_shell: rgb(0x1c1d21).into(), bg_page: rgb(0x23252a).into(),
+            bg_panel: rgb(0x2b2e34).into(), bg_elevated: rgb(0x343841).into(), bg_sunken: rgb(0x1d1f24).into(),
+            border_subtle: rgba(0xffffff0d).into(), border: rgba(0xffffff16).into(), border_strong: rgba(0xffffff25).into(),
+            card_highlight: rgba(0xffffff0c).into(), elevation_top: rgba(0xffffff1f).into(), elevation_bottom: rgba(0x00000052).into(),
             backdrop: rgba(0x0b0c0fa6).into(),
-            text: rgb(0xf2f4f8).into(),
-            text_secondary: rgb(0xb5bdc9).into(),
-            text_muted: rgb(0x848e9d).into(),
-            text_on_color: rgb(0x061c1b).into(),
-            primary: rgb(0x24c4b6).into(),
-            primary_hover: rgb(0x3cd8ca).into(),
-            primary_active: rgb(0x169e93).into(),
-            primary_bg: rgba(0x24c4b621).into(),
-            signal: rgb(0x34d399).into(),
-            signal_bg: rgba(0x34d39921).into(),
-            warning: rgb(0xf5b942).into(),
-            warning_bg: rgba(0xf5b94221).into(),
-            error: rgb(0xf46b7a).into(),
-            error_bg: rgba(0xf46b7a21).into(),
-            info: rgb(0x60a5fa).into(),
-            info_bg: rgba(0x60a5fa21).into(),
-            neutral_bg: rgba(0xffffff12).into(),
-            hover_tint: rgba(0xffffff0d).into(),
-            selection_bg: rgba(0x24c4b644).into(),
-            radius: RadiusTokens::default(),
-            motion: MotionTokens::default(),
-            reduced_motion: false,
-            ui_font: FontStack::UI,
-            mono_font: FontStack::MONO,
-            font_mono: "monospace",
+            text: rgb(0xf2f4f8).into(), text_secondary: rgb(0xb5bdc9).into(),
+            text_muted: rgb(0x848e9d).into(), text_on_color: rgb(0x061c1b).into(),
+            primary: rgb(0x24c4b6).into(), primary_hover: rgb(0x3cd8ca).into(),
+            primary_active: rgb(0x169e93).into(), primary_bg: rgba(0x24c4b621).into(),
+            signal: rgb(0x34d399).into(), signal_bg: rgba(0x34d39921).into(),
+            warning: rgb(0xf5b942).into(), warning_bg: rgba(0xf5b94221).into(),
+            error: rgb(0xf46b7a).into(), error_bg: rgba(0xf46b7a21).into(),
+            info: rgb(0x60a5fa).into(), info_bg: rgba(0x60a5fa21).into(),
+            neutral_bg: rgba(0xffffff12).into(), hover_tint: rgba(0xffffff0d).into(), selection_bg: rgba(0x24c4b644).into(),
+            radius: RadiusTokens::default(), motion: MotionTokens::default(), reduced_motion: false,
+            ui_font: FontStack::UI, mono_font: FontStack::MONO, font_mono: "monospace",
         }
     }
 
-    /// 构造浅色 Cool Alabaster 主题令牌（精确匹配 `DESIGN.md`）。
+    /// 构造浅色 Cool Alabaster 主题令牌。
     pub fn light() -> Self {
         Self {
             mode: ThemeMode::Light,
-            bg_shell: rgb(0xf1f3f6).into(),
-            bg_page: rgb(0xf8f9fb).into(),
-            bg_panel: rgb(0xffffff).into(),
-            bg_elevated: rgb(0xffffff).into(),
-            bg_sunken: rgb(0xeef1f5).into(),
-            border_subtle: rgba(0x0f172a0e).into(),
-            border: rgba(0x0f172a16).into(),
-            border_strong: rgba(0x0f172a26).into(),
-            card_highlight: rgba(0xffffffeb).into(),
-            elevation_top: rgba(0xffffffff).into(),
-            elevation_bottom: rgba(0x0f172a36).into(),
+            bg_shell: rgb(0xf1f3f6).into(), bg_page: rgb(0xf8f9fb).into(),
+            bg_panel: rgb(0xffffff).into(), bg_elevated: rgb(0xffffff).into(), bg_sunken: rgb(0xeef1f5).into(),
+            border_subtle: rgba(0x0f172a0e).into(), border: rgba(0x0f172a16).into(), border_strong: rgba(0x0f172a26).into(),
+            card_highlight: rgba(0xffffffeb).into(), elevation_top: rgba(0xffffffff).into(), elevation_bottom: rgba(0x0f172a36).into(),
             backdrop: rgba(0x0f172a59).into(),
-            text: rgb(0x111827).into(),
-            text_secondary: rgb(0x4b5563).into(),
-            text_muted: rgb(0x647082).into(),
-            text_on_color: rgb(0xffffff).into(),
-            primary: rgb(0x0d8a80).into(),
-            primary_hover: rgb(0x0f9d92).into(),
-            primary_active: rgb(0x0a6d65).into(),
-            primary_bg: rgba(0x0d8a8017).into(),
-            signal: rgb(0x059669).into(),
-            signal_bg: rgba(0x0596691a).into(),
-            warning: rgb(0xb45309).into(),
-            warning_bg: rgba(0xb453091a).into(),
-            error: rgb(0xdc2626).into(),
-            error_bg: rgba(0xdc262617).into(),
-            info: rgb(0x2563eb).into(),
-            info_bg: rgba(0x2563eb17).into(),
-            neutral_bg: rgba(0x0f172a0f).into(),
-            hover_tint: rgba(0x0f172a0b).into(),
-            selection_bg: rgba(0x0d8a8038).into(),
-            radius: RadiusTokens::default(),
-            motion: MotionTokens::default(),
-            reduced_motion: false,
-            ui_font: FontStack::UI,
-            mono_font: FontStack::MONO,
-            font_mono: "monospace",
+            text: rgb(0x111827).into(), text_secondary: rgb(0x4b5563).into(),
+            text_muted: rgb(0x647082).into(), text_on_color: rgb(0xffffff).into(),
+            primary: rgb(0x0d8a80).into(), primary_hover: rgb(0x0f9d92).into(),
+            primary_active: rgb(0x0a6d65).into(), primary_bg: rgba(0x0d8a8017).into(),
+            signal: rgb(0x059669).into(), signal_bg: rgba(0x0596691a).into(),
+            warning: rgb(0xb45309).into(), warning_bg: rgba(0xb453091a).into(),
+            error: rgb(0xdc2626).into(), error_bg: rgba(0xdc262617).into(),
+            info: rgb(0x2563eb).into(), info_bg: rgba(0x2563eb17).into(),
+            neutral_bg: rgba(0x0f172a0f).into(), hover_tint: rgba(0x0f172a0b).into(), selection_bg: rgba(0x0d8a8038).into(),
+            radius: RadiusTokens::default(), motion: MotionTokens::default(), reduced_motion: false,
+            ui_font: FontStack::UI, mono_font: FontStack::MONO, font_mono: "monospace",
         }
     }
 
-    /// 返回卡片与次级按钮的方向性阴影栈（顶部内高光 + 底部压重 + 垂直软投影）。
+    /// 返回卡片与次级按钮常态的方向性阴影栈（顶部内高光 + 底部压重 + 垂直软投影）。
     pub fn card_shadows(&self) -> Vec<BoxShadow> {
-        let drop_color: Hsla = match self.mode {
-            ThemeMode::Dark => rgba(0x00000045).into(),
-            ThemeMode::Light => rgba(0x0f172a18).into(),
+        let drop: Hsla = if self.mode == ThemeMode::Dark { rgba(0x00000045).into() } else { rgba(0x0f172a18).into() };
+        vec![inset_edge(self.elevation_top, 1.0), inset_edge(self.elevation_bottom, -1.0), drop_shadow(drop, 2.0, 6.0, 0.0)]
+    }
+
+    /// 返回可交互卡片悬停抬升态的方向性软阴影栈（对应 `--shadow-card-hover`）。
+    pub fn card_shadows_hover(&self) -> Vec<BoxShadow> {
+        let (lg, sm): (Hsla, Hsla) = if self.mode == ThemeMode::Dark {
+            (rgba(0x0000004d).into(), rgba(0x0000002e).into())
+        } else {
+            (rgba(0x0f172a12).into(), rgba(0x0f172a0a).into())
         };
-        vec![
-            inset_edge(self.elevation_top, 1.0),
-            inset_edge(self.elevation_bottom, -1.0),
-            drop_shadow(drop_color, 2.0, 6.0, 0.0),
-        ]
+        vec![inset_edge(self.elevation_top, 1.0), inset_edge(self.elevation_bottom, -1.0), drop_shadow(lg, 4.0, 12.0, 0.0), drop_shadow(sm, 1.0, 2.0, 0.0)]
+    }
+
+    /// 返回主操作按钮常态的方向性顶部微高光与浅投影。
+    pub fn primary_btn_shadows(&self) -> Vec<BoxShadow> {
+        vec![inset_edge(rgba(0xffffff29).into(), 1.0), drop_shadow(rgba(0x00000024).into(), 1.0, 2.0, 0.0)]
+    }
+
+    /// 返回按钮与交互卡片按压态收敛阴影（移除外投影，转为顶部微内凹阴影）。
+    pub fn pressed_btn_shadows(&self) -> Vec<BoxShadow> {
+        let top: Hsla = if self.mode == ThemeMode::Dark { rgba(0x00000048).into() } else { rgba(0x0f172a20).into() };
+        vec![inset_edge(top, 1.0)]
+    }
+
+    /// 返回双拼实体键帽常态阴影栈（顶部微高光 + 底部 `2px` 实体键帽压边 + 浅外影）。
+    pub fn keycap_shadows(&self) -> Vec<BoxShadow> {
+        vec![inset_edge(self.card_highlight, 1.0), inset_edge(self.border_strong, -2.0), drop_shadow(rgba(0x00000024).into(), 1.0, 2.0, 0.0)]
+    }
+
+    /// 返回双拼键帽按压态阴影栈（底边压薄至 `1px` 模拟物理按键下压）。
+    pub fn keycap_shadows_pressed(&self) -> Vec<BoxShadow> {
+        vec![inset_edge(self.border_strong, -1.0), inset_edge(rgba(0x00000026).into(), 1.0)]
     }
 
     /// 返回分段选择器选中胶囊的方向性微投影。
     pub fn segment_shadows(&self) -> Vec<BoxShadow> {
-        let drop_color: Hsla = match self.mode {
-            ThemeMode::Dark => rgba(0x00000044).into(),
-            ThemeMode::Light => rgba(0x0f172a18).into(),
-        };
-        vec![inset_edge(self.elevation_top, 1.0), drop_shadow(drop_color, 1.0, 3.0, 0.0)]
+        let drop: Hsla = if self.mode == ThemeMode::Dark { rgba(0x00000044).into() } else { rgba(0x0f172a18).into() };
+        vec![inset_edge(self.elevation_top, 1.0), drop_shadow(drop, 1.0, 3.0, 0.0)]
     }
 
     /// 返回模态弹窗的方向性深投影。
     pub fn modal_shadows(&self) -> Vec<BoxShadow> {
-        let drop_color: Hsla = match self.mode {
-            ThemeMode::Dark => rgba(0x0000007a).into(),
-            ThemeMode::Light => rgba(0x0f172a2e).into(),
-        };
-        vec![inset_edge(self.card_highlight, 1.0), drop_shadow(drop_color, 16.0, 40.0, -4.0)]
+        let drop: Hsla = if self.mode == ThemeMode::Dark { rgba(0x0000007a).into() } else { rgba(0x0f172a2e).into() };
+        vec![inset_edge(self.card_highlight, 1.0), drop_shadow(drop, 16.0, 40.0, -4.0)]
     }
 }
 
@@ -341,7 +320,6 @@ mod tests {
         let m = MotionTokens::default();
         assert!((MotionTokens::sample_cubic_bezier(m.decelerate_bezier, 0.0)).abs() < 1e-4);
         assert!((MotionTokens::sample_cubic_bezier(m.decelerate_bezier, 1.0) - 1.0).abs() < 1e-4);
-        let early = MotionTokens::sample_cubic_bezier(m.decelerate_bezier, 0.3);
-        assert!(early > 0.7, "expected fast-out decelerate > 0.7, got {early}");
+        assert!(MotionTokens::sample_cubic_bezier(m.decelerate_bezier, 0.3) > 0.7);
     }
 }

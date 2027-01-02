@@ -1,6 +1,6 @@
 //! 比例进度条与步进数值调节行原语（`slider_track` / `slider_row`）。
 //!
-//! 组合矢量加减按钮、进度轨道与等宽数值展示，用于页大小、束宽、字号与阈值调节。
+//! 组合矢量加减按钮、进度轨道与方案 B2 等宽数值展示，用于页大小、束宽、字号与阈值调节。
 
 use gpui::{
     App, Div, ElementId, FontWeight, ParentElement, SharedString, StatefulInteractiveElement,
@@ -9,6 +9,7 @@ use gpui::{
 
 use crate::foundation::icons::IconName;
 use crate::foundation::theme::FluentTheme;
+use crate::layout::surface::mono_text;
 use crate::widgets::button::{ButtonVariant, icon_button};
 
 /// 构造只读比例进度条（用于 `slider_row` 或指标占比展示）。
@@ -76,9 +77,9 @@ where
         .child(dec)
         .child(slider_track(ratio, theme))
         .child(
-            div()
+            mono_text(theme)
                 .min_w(px(44.0))
-                .font_family(theme.font_mono)
+                .pb(px(1.0))
                 .text_size(px(12.5))
                 .line_height(relative(1.0))
                 .font_weight(FontWeight::MEDIUM)

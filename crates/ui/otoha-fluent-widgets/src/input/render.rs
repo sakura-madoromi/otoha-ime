@@ -1,31 +1,30 @@
-//! `FluentTextInput` 文本整形、选区底色、预编辑下划线与光标绘制。
+//! `FluentTextInput` 文本整形、掩码渲染、选区底色、预编辑下划线与光标绘制。
 //!
-//! 将 `Render` 与 `canvas` 绘制逻辑从交互状态机拆出，确保单文件保持清晰聚焦：
-//! - 聚焦态使用主色边框与 `1.5px` 竖线光标；
-//! - IME 预编辑区间使用主色下划线标识；
-//! - 在 `paint` 阶段向窗口注册 `ElementInputHandler` 并缓存最新 `ShapedLine`。
+//! - 聚焦态使用主色边框与 `1.5px` 底部强调条及竖线光标，非聚焦悬停高亮边框；
+//! - 掩码模式（`masked == true`）以等字符数 `•` 渲染并精确映射选区/光标坐标；
+//! - 绘制文本时施加 `-0.75px` CJK 垂直光学补偿，保持选区与光标严格居中于输入框内高。
 
 use gpui::{
     Bounds, Context, ElementInputHandler, Font, InteractiveElement, IntoElement, MouseButton,
     ParentElement, Render, SharedString, Styled, TextAlign, TextRun, UnderlineStyle, Window,
-    canvas, div, fill, point, px, size,
+    canvas, div, fill, point, prelude::FluentBuilder, px, size,
 };
 
 use super::FluentTextInput;
 
 impl FluentTextInput {
-    pub(super) fn build_runs(&self, font: Font, is_placeholder: bool) -> Vec<TextRun> {
-        let len = if is_placeholder {
-            self.placeholder.len()
-        } else {
-            self.buffer.text().len()
-        };
-        if len == 0 {
+    pub(super) fn build_runs(
+        &self,
+        font: Font,
+        display_len: usize,
+        is_placeholder: bool,
+    ) -> Vec<TextRun> {
+        if display_len == 0 {
             return Vec::new();
         }
         if is_placeholder {
             return vec![TextRun {
-                len,
+                len: display_len,
                 font,
                 color: self.theme.text_muted,
                 background_color: None,
@@ -34,9 +33,20 @@ impl FluentTextInput {
             }];
         }
 
+        if self.masked {
+            return vec![TextRun {
+                len: display_len,
+                font,
+                color: self.theme.text,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            }];
+        }
+
         let Some(marked) = self.buffer.marked_utf8() else {
             return vec![TextRun {
-                len,
+                len: display_len,
                 font,
                 color: self.theme.text,
                 background_color: None,
@@ -70,9 +80,9 @@ impl FluentTextInput {
                 strikethrough: None,
             });
         }
-        if marked.end < len {
+        if marked.end < display_len {
             runs.push(TextRun {
-                len: len - marked.end,
+                len: display_len - marked.end,
                 font,
                 color: self.theme.text,
                 background_color: None,
@@ -92,6 +102,7 @@ impl Render for FluentTextInput {
         } else {
             self.theme.border_strong
         };
+        let hover_border = self.theme.text_muted;
         let entity = cx.entity().clone();
         let focus_handle = self.focus_handle.clone();
         let theme = self.theme;
@@ -107,6 +118,7 @@ impl Render for FluentTextInput {
             .bg(theme.bg_sunken)
             .border_1()
             .border_color(border_color)
+            .when(!is_focused, |d| d.hover(move |s| s.border_color(hover_border)))
             .cursor_text()
             .overflow_hidden()
             .child(
@@ -115,7 +127,7 @@ impl Render for FluentTextInput {
                     .left_0()
                     .right_0()
                     .bottom_0()
-                    .h(px(if is_focused { 2.0 } else { 0.0 }))
+                    .h(px(if is_focused { 1.5 } else { 0.0 }))
                     .bg(theme.primary),
             )
             .child(
@@ -140,16 +152,23 @@ impl Render for FluentTextInput {
                                 let empty = this.buffer.text().is_empty();
                                 let text: SharedString = if empty {
                                     this.placeholder.clone()
+                                } else if this.masked {
+                                    "•".repeat(this.buffer.char_count()).into()
                                 } else {
                                     this.buffer.text().to_string().into()
                                 };
-                                let runs = this.build_runs(font.clone(), empty);
+                                let runs = this.build_runs(font.clone(), text.len(), empty);
+                                let raw_sel = this.buffer.selected_utf8();
+                                let disp_sel = this.display_offset_for_utf8(raw_sel.start)
+                                    ..this.display_offset_for_utf8(raw_sel.end);
+                                let disp_cursor =
+                                    this.display_offset_for_utf8(this.buffer.cursor_utf8());
                                 (
                                     text,
                                     runs,
                                     empty,
-                                    this.buffer.selected_utf8(),
-                                    this.buffer.cursor_utf8(),
+                                    disp_sel,
+                                    disp_cursor,
                                     this.focus_handle.is_focused(window),
                                 )
                             });
@@ -170,8 +189,10 @@ impl Render for FluentTextInput {
                             ));
                         }
 
+                        // 对 CJK/Latin 基线施加 -0.75px 光学上移补偿，保持选区与光标严格居中。
+                        let paint_origin = point(text_origin.x, text_origin.y - px(0.75));
                         let _ = shaped.paint(
-                            text_origin,
+                            paint_origin,
                             line_height,
                             TextAlign::Left,
                             None,
