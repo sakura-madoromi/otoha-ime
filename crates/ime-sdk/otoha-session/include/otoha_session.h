@@ -696,6 +696,21 @@ bool otoha_session_set_candidate_punctuated_text(OtohaSessionFsm *fsm, size_t id
                                                  const char *text, size_t text_len);
 bool otoha_session_last_commit_flags(const OtohaSessionFsm *fsm, OtohaFsmCommitFlags *out);
 
+/* ============================================================================
+ * 9. 长句候选压缩与 Tab 深搜扩展 C99 ABI（增量追加，不破坏既有 POD 布局）
+ * ============================================================================ */
+
+/** 配置/读取是否按首选整句长度逐步精简同页其余候选词数量。 */
+void otoha_session_set_adaptive_candidate_count(OtohaSessionFsm *fsm, bool enabled);
+bool otoha_session_get_adaptive_candidate_count(const OtohaSessionFsm *fsm);
+
+/** 配置/读取是否允许首次 Tab / 反引号轮换时请求后端宽束深搜扩展。 */
+void otoha_session_set_tab_deep_search_enabled(OtohaSessionFsm *fsm, bool enabled);
+bool otoha_session_get_tab_deep_search_enabled(const OtohaSessionFsm *fsm);
+
+/** 查询最近一次 prepare_compose 是否请求后端执行 Tab 宽束深搜（expand_beam）。 */
+bool otoha_session_want_expand_beam(const OtohaSessionFsm *fsm);
+
 #ifdef __cplusplus
 }
 #endif

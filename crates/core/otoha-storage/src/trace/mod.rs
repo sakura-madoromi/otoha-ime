@@ -1167,6 +1167,7 @@ mod tests {
             confirmed: String::new(),
             full_raw: raw.into(),
             cycle_index: 0,
+            expand_beam: false,
             allow_hint: false,
             scheme: Some("full_pinyin".into()),
             app: Some("wechat".into()),

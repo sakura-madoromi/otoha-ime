@@ -167,6 +167,9 @@ pub struct ComposeRequest {
     /// Tab / 反引号整句轮换下标（0 为首选）
     #[serde(default)]
     pub cycle_index: usize,
+    /// 是否在首次按 Tab / 反引号轮换整句时触发一次宽束深搜扩展（仅常规候选池尚未深搜时置 `true`）
+    #[serde(default)]
+    pub expand_beam: bool,
     /// 是否允许展示低分差 `⇥` 轻提示（由前端停手防抖定时器放行）
     #[serde(default)]
     pub allow_hint: bool,

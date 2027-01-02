@@ -64,6 +64,16 @@ mod tests {
     fn updater_config_patch_distinguishes_absent_null_and_value() {
         let mut cfg = RuntimeConfig::default();
         assert!(!cfg.updater.consent_decided);
+        assert_eq!(cfg.tab_beam_width, 10);
+        assert!(cfg.adaptive_candidate_count);
+        let p_tab: ConfigPatch = serde_json::from_str(
+            r#"{"tab_beam_width": 99, "adaptive_candidate_count": false}"#,
+        )
+        .unwrap();
+        let mut cfg_tab = RuntimeConfig::default();
+        cfg_tab.apply_patch(p_tab);
+        assert_eq!(cfg_tab.tab_beam_width, 16);
+        assert!(!cfg_tab.adaptive_candidate_count);
         assert!(!cfg.updater.update_check_enabled);
         assert!(!cfg.updater.telemetry_enabled);
         assert!(cfg.updater.auto_update_model);
@@ -188,6 +198,7 @@ mod tests {
             scheme: None,
             app: None,
             cycle_index: 0,
+            expand_beam: false,
             allow_hint: false,
             client_config_version: 0,
             context_before_cursor: None,

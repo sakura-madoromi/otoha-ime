@@ -339,6 +339,7 @@ fn make_single_de_request(ctx: Option<&str>) -> ComposeRequest {
         confirmed: String::new(),
         scheme: Some("full_pinyin".into()),
         cycle_index: 0,
+        expand_beam: false,
         allow_hint: false,
         client_config_version: 0,
         context_before_cursor: ctx.map(ToOwned::to_owned),

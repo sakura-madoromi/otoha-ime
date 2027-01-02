@@ -486,10 +486,14 @@ pub struct SessionFsm {
     // 候选分页与选中游标
     page_size: usize,
     selected_idx: usize,
+    adaptive_candidate_count: bool,
 
-    // 整句轮换与停手提示
+    // 整句轮换、Tab 深搜扩展与停手提示
     sentence_count: usize,
     cycle_index: usize,
+    tab_deep_search_enabled: bool,
+    tab_expanded: bool,
+    pending_expand_beam: bool,
     hint_eligible: bool,
     hint_revealed: bool,
     hint_delay_ms: i32,
@@ -548,8 +552,12 @@ impl SessionFsm {
             readonly_notice: false,
             page_size: 5,
             selected_idx: 0,
+            adaptive_candidate_count: false,
             sentence_count: 0,
             cycle_index: 0,
+            tab_deep_search_enabled: false,
+            tab_expanded: false,
+            pending_expand_beam: false,
             hint_eligible: false,
             hint_revealed: false,
             hint_delay_ms: 400,
@@ -630,6 +638,34 @@ impl SessionFsm {
 
     pub fn cycle_index(&self) -> usize {
         self.cycle_index
+    }
+
+    /// 返回是否启用按首选整句长度逐步精简同页候选数量。
+    pub fn adaptive_candidate_count(&self) -> bool {
+        self.adaptive_candidate_count
+    }
+
+    /// 配置是否启用按首选整句长度逐步精简同页候选数量。
+    pub fn set_adaptive_candidate_count(&mut self, enabled: bool) {
+        self.adaptive_candidate_count = enabled;
+    }
+
+    /// 返回是否允许首次 Tab / 反引号轮换时请求后端宽束深搜。
+    pub fn tab_deep_search_enabled(&self) -> bool {
+        self.tab_deep_search_enabled
+    }
+
+    /// 配置是否允许首次 Tab / 反引号轮换时请求后端宽束深搜。
+    pub fn set_tab_deep_search_enabled(&mut self, enabled: bool) {
+        self.tab_deep_search_enabled = enabled;
+        if !enabled {
+            self.pending_expand_beam = false;
+        }
+    }
+
+    /// 查询最近一次 `prepare_compose_request` 是否要求后端执行 Tab 宽束深搜扩展。
+    pub fn want_expand_beam(&self) -> bool {
+        self.pending_expand_beam
     }
 
     pub fn hint_eligible(&self) -> bool {
@@ -782,6 +818,8 @@ impl SessionFsm {
         self.selected_idx = 0;
         self.sentence_count = 0;
         self.cycle_index = 0;
+        self.tab_expanded = false;
+        self.pending_expand_beam = false;
         self.hint_eligible = false;
         self.hint_revealed = false;
         self.keystrokes = 0;
@@ -911,6 +949,8 @@ impl SessionFsm {
     pub fn prepare_compose_request(&mut self, is_cycle_or_hint: bool, cfg: &FsmConfig) -> (usize, bool) {
         if !is_cycle_or_hint {
             self.cycle_index = 0;
+            self.tab_expanded = false;
+            self.pending_expand_beam = false;
             self.hint_revealed = false;
         }
         if !self.matrix.active {
@@ -933,7 +973,6 @@ impl SessionFsm {
         is_cycle_or_hint: bool,
         cfg: &FsmConfig,
     ) -> bool {
-        self.page_size = cfg.clamped_page_size();
         self.readonly_notice = false;
         zeroize_string(&mut self.display_preedit);
         self.display_preedit = display_preedit.unwrap_or_else(|| self.tail().to_string());
@@ -942,8 +981,25 @@ impl SessionFsm {
             c.wipe();
         }
         self.candidates = candidates;
+        self.page_size = compute_effective_page_size(
+            cfg.clamped_page_size(),
+            self.adaptive_candidate_count,
+            &self.candidates,
+        );
         self.selected_idx = 0;
         self.sentence_count = sentence_count;
+        if is_cycle_or_hint && self.pending_expand_beam {
+            self.tab_expanded = true;
+            self.pending_expand_beam = false;
+            if self.sentence_count == 0 || self.cycle_index >= self.sentence_count {
+                self.cycle_index = 0;
+            }
+        } else if !is_cycle_or_hint {
+            self.tab_expanded = false;
+            self.pending_expand_beam = false;
+        } else if self.sentence_count > 0 && self.cycle_index >= self.sentence_count {
+            self.cycle_index = 0;
+        }
         self.hint_eligible = hint_eligible;
         self.hint_delay_ms = hint_delay_ms.clamp(0, 2000);
         if self.sentence_count >= 2 && !is_cycle_or_hint {
@@ -988,6 +1044,8 @@ impl SessionFsm {
         self.candidates.clear();
         self.sentence_count = 0;
         self.cycle_index = 0;
+        self.tab_expanded = false;
+        self.pending_expand_beam = false;
         self.hint_eligible = false;
         self.hint_revealed = false;
         self.readonly_notice = true;
@@ -1137,6 +1195,8 @@ impl SessionFsm {
             self.cursor = self.raw.len();
             self.cycle_index = 0;
             self.sentence_count = 0;
+            self.tab_expanded = false;
+            self.pending_expand_beam = false;
             self.matrix.collapse();
             self.matrix.rebase_pins_by_delta(delta);
             out.consumed = true;
@@ -1228,7 +1288,11 @@ impl SessionFsm {
     /// 处理单次非释放实体按键事件（隐私/排除应用与裸 Shift 切模式由宿主薄壳前置处理）。
     pub fn on_key(&mut self, ev: FsmKeyEvent, cfg: &FsmConfig) -> FsmOutcome {
         self.last_commit.wipe();
-        self.page_size = cfg.clamped_page_size();
+        self.page_size = compute_effective_page_size(
+            cfg.clamped_page_size(),
+            self.adaptive_candidate_count,
+            &self.candidates,
+        );
         let mut out = FsmOutcome::default();
 
         // 1. 组句中途按下 CapsLock：提交当前已键入编码并清理会话，放行 CapsLock 供系统切换大写锁定。
@@ -2529,14 +2593,32 @@ impl SessionFsm {
             }
         }
 
-        // Tab / 反引号整句原地轮换
+        // Tab / 反引号整句原地轮换（首次按下且启用 Tab 深搜时向后端申请宽束扩展）
         let cycle_dir = match_cycle_key(ev, cfg.cycle_key);
         if cycle_dir != 0 {
             let mut out = FsmOutcome {
                 consumed: true,
                 ..FsmOutcome::default()
             };
-            if self.sentence_count >= 2 {
+            let trigger_deep =
+                self.tab_deep_search_enabled && !self.tab_expanded && self.sentence_count >= 1;
+            if trigger_deep {
+                self.pending_expand_beam = true;
+                if self.sentence_count >= 2 {
+                    let n = self.sentence_count;
+                    self.cycle_index = if cycle_dir > 0 {
+                        (self.cycle_index + 1) % n
+                    } else {
+                        (self.cycle_index + n - 1) % n
+                    };
+                } else {
+                    self.cycle_index = 1;
+                }
+                self.tab_cycles = self.tab_cycles.saturating_add(1);
+                out.need_compose = true;
+                out.is_cycle_or_hint = true;
+            } else if self.sentence_count >= 2 {
+                self.pending_expand_beam = false;
                 let n = self.sentence_count;
                 self.cycle_index = if cycle_dir > 0 {
                     (self.cycle_index + 1) % n
@@ -2546,6 +2628,8 @@ impl SessionFsm {
                 self.tab_cycles = self.tab_cycles.saturating_add(1);
                 out.need_compose = true;
                 out.is_cycle_or_hint = true;
+            } else {
+                self.pending_expand_beam = false;
             }
             return Some(out);
         }
@@ -2582,6 +2666,41 @@ impl SessionFsm {
 
         None
     }
+}
+
+/// 估算候选文本的等效汉字宽度（非 ASCII 字符计 2 半宽单位，ASCII 字符计 1 半宽单位）。
+fn effective_cjk_char_len(text: &str) -> usize {
+    let half_units: usize = text
+        .chars()
+        .map(|ch| if ch.is_ascii() { 1 } else { 2 })
+        .sum();
+    half_units.div_ceil(2)
+}
+
+/// 根据首选候选长度逐步压缩当页显示的其余候选数量，避免长句将单行候选栏拉得过宽。
+///
+/// 压缩阶梯（受用户 `base_page_size` 上限约束）：
+/// - `0..=3` 字：保持 `base_page_size`；
+/// - `4..=5` 字：至多 `5` 项；
+/// - `6..=8` 字：至多 `4` 项；
+/// - `9..=12` 字：至多 `3` 项；
+/// - `>= 13` 字：至多 `2` 项。
+pub fn compute_effective_page_size(
+    base_page_size: usize,
+    adaptive: bool,
+    candidates: &[FsmCandidate],
+) -> usize {
+    if !adaptive || candidates.len() <= 1 {
+        return base_page_size;
+    }
+    let cap = match effective_cjk_char_len(&candidates[0].text) {
+        0..=3 => base_page_size,
+        4..=5 => 5,
+        6..=8 => 4,
+        9..=12 => 3,
+        _ => 2,
+    };
+    base_page_size.min(cap).max(1)
 }
 
 fn direct_printable_ascii(ev: FsmKeyEvent) -> Option<u8> {
@@ -5326,5 +5445,165 @@ mod tests {
         assert!(r1.consumed && r2.consumed);
         let chunk = &fsm.matrix_state().matrix.as_ref().unwrap().word_chunks[0];
         assert!(chunk.pinned);
+    }
+
+    #[test]
+    fn adaptive_candidate_count_compresses_page_size_by_first_sentence_length() {
+        let mut fsm = SessionFsm::new();
+        fsm.set_adaptive_candidate_count(true);
+        let cfg = FsmConfig {
+            page_size: 7,
+            ..FsmConfig::default()
+        };
+        type_letters(&mut fsm, "jintiantianqizhenbucuo", &cfg);
+
+        let make_cands = |head: &str| {
+            let mut v = vec![mk_cand(head, "otoha", 0, head.len())];
+            for w in ["今天", "今", "进", "近", "金", "紧", "尽", "斤"] {
+                v.push(mk_cand(w, "otoha_lex", 0, 2));
+            }
+            v
+        };
+
+        // 3 字以内保持满配 7
+        fsm.apply_compose_response(None, None, make_cands("输入法"), 2, false, 400, false, &cfg);
+        assert_eq!(fsm.page_size(), 7);
+
+        // 4..=5 字压缩至 5
+        fsm.apply_compose_response(None, None, make_cands("今天天气"), 2, false, 400, false, &cfg);
+        assert_eq!(fsm.page_size(), 5);
+
+        // 6..=8 字压缩至 4
+        fsm.apply_compose_response(None, None, make_cands("今天天气真不错"), 2, false, 400, false, &cfg);
+        assert_eq!(fsm.page_size(), 4);
+
+        // 9..=12 字压缩至 3，数字键 4 应被忽略不误选第 4 条隐藏候选
+        fsm.apply_compose_response(
+            None,
+            None,
+            make_cands("今天天气真不错我们出去玩"),
+            2,
+            false,
+            400,
+            false,
+            &cfg,
+        );
+        assert_eq!(fsm.page_size(), 3);
+        let d4 = fsm.on_key(FsmKeyEvent::ascii(b'4', 0), &cfg);
+        assert!(d4.consumed && d4.commit_kind == FsmCommitKind::None);
+        assert_eq!(fsm.page_size(), 3);
+
+        // 13 字及以上压缩至 2
+        fsm.apply_compose_response(
+            None,
+            None,
+            make_cands("今天天气真不错我们下午一起去散步"),
+            2,
+            false,
+            400,
+            false,
+            &cfg,
+        );
+        assert_eq!(fsm.page_size(), 2);
+
+        // 关闭开关后恢复满配 7
+        fsm.set_adaptive_candidate_count(false);
+        fsm.apply_compose_response(
+            None,
+            None,
+            make_cands("今天天气真不错我们下午一起去散步"),
+            2,
+            false,
+            400,
+            false,
+            &cfg,
+        );
+        assert_eq!(fsm.page_size(), 7);
+    }
+
+    #[test]
+    fn tab_deep_search_requests_expand_beam_once_even_for_single_sentence() {
+        let mut fsm = SessionFsm::new();
+        fsm.set_tab_deep_search_enabled(true);
+        let cfg = FsmConfig::default();
+        type_letters(&mut fsm, "nihao", &cfg);
+
+        // 常规窄搜仅产出 1 条整句
+        fsm.apply_compose_response(
+            Some("ni'hao".into()),
+            None,
+            vec![mk_cand("你好", "otoha", 0, 5)],
+            1,
+            false,
+            400,
+            false,
+            &cfg,
+        );
+        assert!(!fsm.want_expand_beam());
+
+        // 首次按 Tab 触发一次宽束深搜扩展
+        let t1 = fsm.on_key(FsmKeyEvent::new(FsmKeyCode::Tab, 0, 0, 0), &cfg);
+        assert!(t1.consumed && t1.need_compose && t1.is_cycle_or_hint);
+        assert_eq!(fsm.cycle_index(), 1);
+        let (ci1, _) = fsm.prepare_compose_request(true, &cfg);
+        assert_eq!(ci1, 1);
+        assert!(fsm.want_expand_beam());
+
+        // 后端深搜扩展出 5 条整句
+        fsm.apply_compose_response(
+            Some("ni'hao".into()),
+            None,
+            vec![mk_cand("拟好", "otoha_alt", 0, 5)],
+            5,
+            false,
+            400,
+            true,
+            &cfg,
+        );
+        assert!(!fsm.want_expand_beam());
+        assert_eq!(fsm.sentence_count(), 5);
+        assert_eq!(fsm.cycle_index(), 1);
+
+        // 后续再按 Tab 走会话缓存原地轮换，不再请求 expand_beam
+        let t2 = fsm.on_key(FsmKeyEvent::new(FsmKeyCode::Tab, 0, 0, 0), &cfg);
+        assert!(t2.consumed && t2.need_compose && t2.is_cycle_or_hint);
+        assert_eq!(fsm.cycle_index(), 2);
+        let (ci2, _) = fsm.prepare_compose_request(true, &cfg);
+        assert_eq!(ci2, 2);
+        assert!(!fsm.want_expand_beam());
+
+        // 续敲字母重置深搜标记
+        let _ = fsm.on_key(FsmKeyEvent::ascii(b'a', 0), &cfg);
+        let (ci3, _) = fsm.prepare_compose_request(false, &cfg);
+        assert_eq!(ci3, 0);
+        assert!(!fsm.want_expand_beam());
+
+        // 深搜后仍只有 1 条整句时，不再重复发起 IPC
+        fsm.apply_compose_response(
+            Some("ni'hao'a".into()),
+            None,
+            vec![mk_cand("你好啊", "otoha", 0, 6)],
+            1,
+            false,
+            400,
+            false,
+            &cfg,
+        );
+        let t3 = fsm.on_key(FsmKeyEvent::new(FsmKeyCode::Tab, 0, 0, 0), &cfg);
+        assert!(t3.consumed && t3.need_compose && fsm.want_expand_beam());
+        fsm.apply_compose_response(
+            Some("ni'hao'a".into()),
+            None,
+            vec![mk_cand("你好啊", "otoha", 0, 6)],
+            1,
+            false,
+            400,
+            true,
+            &cfg,
+        );
+        assert_eq!(fsm.cycle_index(), 0);
+        assert!(!fsm.want_expand_beam());
+        let t4 = fsm.on_key(FsmKeyEvent::new(FsmKeyCode::Tab, 0, 0, 0), &cfg);
+        assert!(t4.consumed && !t4.need_compose);
     }
 }

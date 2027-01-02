@@ -1887,6 +1887,56 @@ pub unsafe extern "C" fn otoha_session_last_commit_flags(
     true
 }
 
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn otoha_session_set_adaptive_candidate_count(
+    fsm: *mut OtohaSessionFsm,
+    enabled: bool,
+) {
+    if fsm.is_null() {
+        return;
+    }
+    unsafe { (*fsm).inner.set_adaptive_candidate_count(enabled) };
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn otoha_session_get_adaptive_candidate_count(
+    fsm: *const OtohaSessionFsm,
+) -> bool {
+    if fsm.is_null() {
+        return false;
+    }
+    unsafe { (*fsm).inner.adaptive_candidate_count() }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn otoha_session_set_tab_deep_search_enabled(
+    fsm: *mut OtohaSessionFsm,
+    enabled: bool,
+) {
+    if fsm.is_null() {
+        return;
+    }
+    unsafe { (*fsm).inner.set_tab_deep_search_enabled(enabled) };
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn otoha_session_get_tab_deep_search_enabled(
+    fsm: *const OtohaSessionFsm,
+) -> bool {
+    if fsm.is_null() {
+        return false;
+    }
+    unsafe { (*fsm).inner.tab_deep_search_enabled() }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn otoha_session_want_expand_beam(fsm: *const OtohaSessionFsm) -> bool {
+    if fsm.is_null() {
+        return false;
+    }
+    unsafe { (*fsm).inner.want_expand_beam() }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1907,6 +1957,17 @@ mod tests {
             assert!(!otoha_is_protocol_colon_prefix(ptr::null(), 0));
             assert!(!otoha_app_id_matches(ptr::null(), 0, ptr::null(), 0));
             assert!(!otoha_en_turn_flush(ptr::null_mut()));
+            assert!(!otoha_session_get_adaptive_candidate_count(ptr::null()));
+            assert!(!otoha_session_get_tab_deep_search_enabled(ptr::null()));
+            assert!(!otoha_session_want_expand_beam(ptr::null()));
+            let fsm = otoha_fsm_new();
+            assert!(!fsm.is_null());
+            otoha_session_set_adaptive_candidate_count(fsm, true);
+            otoha_session_set_tab_deep_search_enabled(fsm, true);
+            assert!(otoha_session_get_adaptive_candidate_count(fsm));
+            assert!(otoha_session_get_tab_deep_search_enabled(fsm));
+            assert!(!otoha_session_want_expand_beam(fsm));
+            otoha_fsm_free(fsm);
 
             let name_ptr = otoha_scheme_display_name(c"flypy".as_ptr(), 5);
             assert!(!name_ptr.is_null());

@@ -522,6 +522,7 @@ fn matrix_live_model_lock_left_refresh_right_and_encoder_cache_hit() {
         raw: raw.into(),
         confirmed: String::new(),
         cycle_index: 0,
+        expand_beam: false,
         scheme: Some("full_pinyin".into()),
         context_before_cursor: None,
         client_config_version: 0,

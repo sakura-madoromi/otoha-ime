@@ -12,6 +12,9 @@ use std::collections::{BTreeMap, BTreeSet};
 fn default_beam_width() -> usize {
     0
 }
+fn default_tab_beam_width() -> usize {
+    10
+}
 fn default_beam_prune_gap() -> f32 {
     5.5
 }
@@ -152,6 +155,10 @@ pub struct RuntimeConfig {
     #[serde(default = "default_beam_width")]
     #[cfg_attr(feature = "ts-export", ts(type = "number"))]
     pub beam_width: usize,
+    /// Tab / 反引号轮换整句时的深搜束宽：`0` 表示关闭 Tab 深搜，`1..=16` 在首次按 Tab 时临时扩大束宽并放宽剪枝（默认 `10`）。
+    #[serde(default = "default_tab_beam_width")]
+    #[cfg_attr(feature = "ts-export", ts(type = "number"))]
+    pub tab_beam_width: usize,
     /// 自适应 Beam 剪枝阈值（nats；`0.0` 表示关闭，推荐 `5.5`）：非末步时裁剪落后最优路径超过该阈值的分支。
     #[serde(default = "default_beam_prune_gap")]
     pub beam_prune_gap: f32,
@@ -228,6 +235,9 @@ pub struct RuntimeConfig {
     #[serde(default = "default_candidate_page_size")]
     #[cfg_attr(feature = "ts-export", ts(type = "number"))]
     pub candidate_page_size: usize,
+    /// 是否根据首选整句长度逐步精简同页其余候选词数量（上限仍受 `candidate_page_size` 约束，默认开启）
+    #[serde(default = "default_true")]
+    pub adaptive_candidate_count: bool,
     /// 双拼候选窗顶部预编辑显示风格：`expanded`（展开完整全拼，默认）| `compact`（紧凑双拼原码分段）
     #[serde(default = "default_double_pinyin_preedit_mode")]
     #[cfg_attr(feature = "ts-export", ts(type = "\"expanded\" | \"compact\""))]
@@ -330,6 +340,7 @@ impl Default for RuntimeConfig {
             active_model_id: String::new(),
             input_scheme: default_input_scheme(),
             beam_width: default_beam_width(),
+            tab_beam_width: default_tab_beam_width(),
             beam_prune_gap: default_beam_prune_gap(),
             beam_prune_gap_auto: true,
             max_segmentation_paths: default_max_seg_paths(),
@@ -356,6 +367,7 @@ impl Default for RuntimeConfig {
             select_char_brackets: true,
             brace_punct_mode: BracePunctMode::default(),
             candidate_page_size: default_candidate_page_size(),
+            adaptive_candidate_count: true,
             double_pinyin_preedit_mode: default_double_pinyin_preedit_mode(),
             candidate_underline: true,
             chunk_grid_enabled: true,
@@ -409,6 +421,7 @@ impl RuntimeConfig {
     pub fn sanitize(&mut self) {
         self.input_scheme = normalize_input_scheme(&self.input_scheme);
         self.beam_width = self.beam_width.min(16);
+        self.tab_beam_width = self.tab_beam_width.min(16);
         if !self.beam_prune_gap.is_finite() {
             self.beam_prune_gap = default_beam_prune_gap();
         }
@@ -548,6 +561,9 @@ impl RuntimeConfig {
         if let Some(v) = patch.beam_width {
             self.beam_width = v;
         }
+        if let Some(v) = patch.tab_beam_width {
+            self.tab_beam_width = v;
+        }
         if let Some(v) = patch.beam_prune_gap {
             self.beam_prune_gap = v;
             self.beam_prune_gap_auto = false;
@@ -615,6 +631,9 @@ impl RuntimeConfig {
         }
         if let Some(v) = patch.candidate_page_size {
             self.candidate_page_size = v;
+        }
+        if let Some(v) = patch.adaptive_candidate_count {
+            self.adaptive_candidate_count = v;
         }
         if let Some(v) = patch.double_pinyin_preedit_mode {
             self.double_pinyin_preedit_mode = v;
@@ -821,6 +840,9 @@ pub struct ConfigPatch {
     #[cfg_attr(feature = "ts-export", ts(optional, type = "number"))]
     pub beam_width: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-export", ts(optional, type = "number"))]
+    pub tab_beam_width: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-export", ts(optional))]
     pub beam_prune_gap: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -886,6 +908,9 @@ pub struct ConfigPatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-export", ts(optional, type = "number"))]
     pub candidate_page_size: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-export", ts(optional))]
+    pub adaptive_candidate_count: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-export", ts(optional, type = "\"expanded\" | \"compact\""))]
     pub double_pinyin_preedit_mode: Option<String>,
