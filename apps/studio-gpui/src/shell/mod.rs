@@ -33,6 +33,7 @@ mod inputs;
 mod palette;
 mod palette_commands;
 mod sidebar_chrome;
+mod window_resize;
 
 pub use controller::ShellController;
 
@@ -227,7 +228,10 @@ impl Render for StudioAppShell {
             &Self::nav_sections(has_updates_badge),
             route.as_key(),
             collapsed,
-            Some(render_brand_header(collapsed, &runtime_ver, &theme).into_any_element()),
+            Some(
+                render_brand_header(collapsed, &runtime_ver, &theme, decorations, controls)
+                    .into_any_element(),
+            ),
             Some(render_sidebar_footer(collapsed, online, neural_enabled, busy, &theme, cx).into_any_element()),
             &theme,
             move |id: SharedString, _window, cx| {
@@ -322,6 +326,6 @@ impl Render for StudioAppShell {
                     .child(toast_banner(toast_data.message, toast_data.tone, Some(dismiss_btn), &theme)),
             );
         }
-        root
+        root.children(window_resize::render_resize_handles(decorations, window))
     }
 }

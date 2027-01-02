@@ -1,20 +1,25 @@
 //! 侧栏顶部品牌头与底部神经引擎状态卡（从 `shell/chrome.rs` 拆出以保持每文件 ≤ 350 行）。
 
 use gpui::{
-    Context, Div, FontWeight, InteractiveElement, ParentElement, StatefulInteractiveElement,
-    Styled, div, prelude::FluentBuilder, px, relative,
+    Context, Decorations, Div, FontWeight, InteractiveElement, ParentElement,
+    StatefulInteractiveElement, Styled, WindowControlArea, WindowControls, div,
+    prelude::FluentBuilder, px, relative,
 };
 use otoha_fluent_widgets::{FluentTheme, IconName, icon, mono_text};
 
 use crate::data::StudioAction;
 use crate::shell::StudioAppShell;
+use crate::shell::window_resize::attach_csd_drag_handlers;
 
-/// 渲染侧栏顶部品牌头（高度与右侧 `52px` 顶栏视觉齐平）。
+/// 渲染侧栏顶部品牌头（高度与右侧 `52px` 顶栏视觉齐平，CSD 模式下支持拖拽与双击最大化）。
 pub(super) fn render_brand_header(
     collapsed: bool,
     runtime_version: &str,
     theme: &FluentTheme,
+    decorations: Decorations,
+    controls: WindowControls,
 ) -> Div {
+    let is_csd = matches!(decorations, Decorations::Client { .. });
     let ver = if runtime_version.trim().is_empty() {
         env!("OTOHA_BUILD_VERSION")
     } else {
@@ -38,44 +43,47 @@ pub(super) fn render_brand_header(
         .text_color(theme.primary)
         .child("音");
 
-    if collapsed {
-        return div().w_full().h(px(42.0)).flex().items_center().justify_center().child(badge);
+    let header = if collapsed {
+        div().w_full().h(px(42.0)).flex().items_center().justify_center().child(badge)
+    } else {
+        div()
+            .w_full()
+            .min_w_0()
+            .h(px(42.0))
+            .px(px(6.0))
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .child(badge)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(13.5))
+                            .line_height(relative(1.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.text)
+                            .child("Otoha Studio"),
+                    )
+                    .child(
+                        mono_text(theme)
+                            .truncate()
+                            .text_size(px(10.5))
+                            .line_height(relative(1.0))
+                            .text_color(theme.text_muted)
+                            .child(format!("v{ver}")),
+                    ),
+            )
     }
+    .when(is_csd, |d| d.window_control_area(WindowControlArea::Drag));
 
-    div()
-        .w_full()
-        .min_w_0()
-        .h(px(42.0))
-        .px(px(6.0))
-        .flex()
-        .items_center()
-        .gap(px(10.0))
-        .child(badge)
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap(px(2.0))
-                .child(
-                    div()
-                        .truncate()
-                        .text_size(px(13.5))
-                        .line_height(relative(1.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.text)
-                        .child("Otoha Studio"),
-                )
-                .child(
-                    mono_text(theme)
-                        .truncate()
-                        .text_size(px(10.5))
-                        .line_height(relative(1.0))
-                        .text_color(theme.text_muted)
-                        .child(format!("v{ver}")),
-                ),
-        )
+    attach_csd_drag_handlers(header, decorations, controls)
 }
 
 /// 渲染侧栏底部精炼引擎状态卡（对齐 `AppSidebar.vue`）。
