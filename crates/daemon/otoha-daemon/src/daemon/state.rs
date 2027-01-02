@@ -1,5 +1,8 @@
 //! 守护进程共享状态、单一原子活跃模型包快照（`ActivePack`）、SAE 补丁热挂载与抢占任务队列。
 //!
+//! 职责：作为守护进程跨线程唯一运行态容器，统一持有配置、统计、学习、诊断追踪、短语、扩展包栈与抢占队列。
+//! 核心不变量：严格离线零网络且无异步运行时；所有敏感前文与会话缓存在清理或释放时执行易失写零。
+//!
 //! 许可证：GPL-3.0-or-later
 
 pub use otoha_storage::trace::ActiveModelMeta;
@@ -20,7 +23,6 @@ use crate::{
     sae_patches::resolve_active_sae_patch_for_model,
     stats::StatsStore,
     trace::TraceRecorder,
-    updater::UpdaterService,
     user_dict::UserPhraseStore,
 };
 use anyhow::Result;
@@ -39,9 +41,10 @@ use std::{
 };
 use zeroize::Zeroize;
 
+/// 跨会话组句结果 LRU 缓存容量上限（条目数）。
 pub const LRU_CAPACITY: usize = 256;
 
-/// 写入单行 JSON 响应到客户端写句柄。
+/// 将响应序列化为单行 NDJSON 并刷新写入客户端句柄。
 pub fn reply_writer<W: Write>(stream: &Arc<Mutex<W>>, v: &impl serde::Serialize) {
     if let Ok(mut b) = serde_json::to_vec(v) {
         b.push(b'\n');
@@ -52,7 +55,9 @@ pub fn reply_writer<W: Write>(stream: &Arc<Mutex<W>>, v: &impl serde::Serialize)
     }
 }
 
+/// 推理结果回包输出槽，屏蔽同步通道测试与真实套接字写端差异。
 pub trait ReplySink: Send + Sync {
+    /// 写入已编码的完整 NDJSON 帧字节切片。
     fn send_bytes(&self, bytes: &[u8]);
 }
 
@@ -65,7 +70,11 @@ impl<W: Write + Send> ReplySink for Mutex<W> {
     }
 }
 
-pub struct ChannelSink(pub Mutex<Option<mpsc::SyncSender<Vec<u8>>>>);
+/// 单次同步回包适配器，用于测试或同步等待推理结果的场景。
+pub struct ChannelSink(
+    /// 单发字节通道发送端（发送一次后自动消费置空）。
+    pub Mutex<Option<mpsc::SyncSender<Vec<u8>>>>,
+);
 
 impl ReplySink for ChannelSink {
     fn send_bytes(&self, bytes: &[u8]) {
@@ -77,6 +86,7 @@ impl ReplySink for ChannelSink {
     }
 }
 
+/// 将任意可序列化对象编码为 NDJSON 单行并投递至 `ReplySink`。
 pub fn send_json(sink: &Arc<dyn ReplySink>, v: &impl serde::Serialize) {
     if let Ok(mut b) = serde_json::to_vec(v) {
         b.push(b'\n');
@@ -84,14 +94,19 @@ pub fn send_json(sink: &Arc<dyn ReplySink>, v: &impl serde::Serialize) {
     }
 }
 
+/// 投递至后台推理工作线程的实时推理请求载荷。
 pub enum JobPayload {
+    /// 底层音节序列预测请求。
     Predict(PredictRequest),
+    /// 端到端组句请求（含切分、候选排序与可选修订矩阵）。
     Compose(ComposeRequest),
 }
 
 /// 低优先级、可被实时击键抢占丢弃的焦点切入前文预热任务（释放时自动物理擦除前文文本）。
 pub struct WarmupJob {
+    /// 发起预热的输入法会话编号。
     pub session: u64,
+    /// 光标前已上屏前文文本（`Drop` 时易失写零）。
     pub context_before_cursor: String,
 }
 
@@ -114,6 +129,7 @@ pub enum SessionPrivacy {
 }
 
 impl SessionPrivacy {
+    /// 根据前端上报的敏感、排除与允许组词标记计算会话隐私策略。
     pub fn from_flags(sensitive: bool, excluded: bool, allow_compose: bool) -> Self {
         if excluded || (sensitive && !allow_compose) {
             Self::Block
@@ -124,21 +140,30 @@ impl SessionPrivacy {
         }
     }
 
+    /// 返回当前会话是否完全禁止组词与神经推理。
     pub fn blocks_compose(self) -> bool {
         matches!(self, Self::Block)
     }
 
+    /// 返回当前会话是否禁止学习读写、统计落盘、诊断追踪与跨会话缓存。
     pub fn suppresses_recording(self) -> bool {
         !matches!(self, Self::Normal)
     }
 }
 
+/// 单个可抢占的实时推理作业，析构时自动擦除前文与诊断明文缓冲。
 pub struct Job {
+    /// 推理请求载荷（`Predict` 或 `Compose`）。
     pub payload: JobPayload,
+    /// 回包目标输出槽。
     pub sink: Arc<dyn ReplySink>,
+    /// 被后续击键或 `Cancel` 抢占后置位的取消标记。
     pub cancelled: Arc<AtomicBool>,
+    /// 发起方客户端连接存活标记。
     pub client_alive: Arc<AtomicBool>,
+    /// 服务端收到请求的时刻，用于统计端到端延迟。
     pub received_at: Instant,
+    /// 该请求生效时的会话隐私策略快照。
     pub privacy: SessionPrivacy,
 }
 
@@ -172,6 +197,7 @@ impl Drop for Job {
 }
 
 impl Job {
+    /// 返回作业是否已被新请求抢占或客户端连接已断开。
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Relaxed) || !self.client_alive.load(Ordering::Relaxed)
     }
@@ -179,26 +205,41 @@ impl Job {
 
 /// 单一原子活跃模型包快照：将元数据、内嵌词库、拼音切分器、叠加规则与词库策略收敛为同一对象。
 pub struct ActivePack {
+    /// 当前激活模型的元数据摘要。
     pub meta: ActiveModelMeta,
+    /// OMP v2.0 强制内嵌的基础 OLEX 词库。
     pub lexicon: Arc<Lexicon>,
+    /// 绑定当前词库与用户自定义双拼方案的拼音切分器。
     pub pinyin: PinyinEngine,
+    /// 随模型包附带的词库规则叠加层。
     pub rules: LexiconRulesOverlay,
+    /// 模型清单声明的词库融合策略。
     pub policy: LexiconPolicy,
+    /// 模型推荐解码参数（用于派生自动束宽与剪枝阈值）。
     pub recommended_decoding: Option<RecommendedDecoding>,
+    /// 当前模型是否声明支持自动断句加标点能力。
     pub supports_auto_punct: bool,
 }
 
+/// 投递给推理线程的原子模型热切换请求。
 pub struct ModelSwap {
+    /// 待接管的新神经模型实例。
     pub model: Box<Model>,
+    /// 与新模型配套的共享只读资产快照。
     pub pack: ActivePack,
+    /// 推理线程完成切换后回执的单次通知通道。
     pub applied_tx: mpsc::SyncSender<()>,
 }
 
+/// 投递给推理线程的原子 SAE 补丁热挂载/卸载请求。
 pub struct SaePatchSwap {
+    /// `Some` 表示热挂载指定补丁，`None` 表示恢复无补丁基线。
     pub patch: Option<Arc<SaePatchSet>>,
+    /// 推理线程完成更新后回执的单次通知通道。
     pub applied_tx: mpsc::SyncSender<()>,
 }
 
+/// 计算当前模型词表与音节表的 SHA-256 指纹，供前端与缓存判别版本变更。
 pub fn compute_vocab_version(model: &Model) -> Result<String> {
     Ok(format!(
         "{:x}",
@@ -209,6 +250,7 @@ pub fn compute_vocab_version(model: &Model) -> Result<String> {
     ))
 }
 
+/// 从已加载的 OMP v2.0 模型构建对外公开的活跃模型元数据快照。
 pub fn build_active_meta(model_id: String, model: &Model) -> Result<ActiveModelMeta> {
     Ok(ActiveModelMeta {
         ready: true,
@@ -248,40 +290,66 @@ pub fn unpack_loaded_pack(
     Ok((pack.model, active_pack))
 }
 
-/// 守护进程跨线程共享状态容器。
+/// 守护进程跨线程共享状态容器（严格离线零网络、零异步）。
 pub struct RuntimeState {
+    /// 当前监听的本地 Unix Domain Socket 端点路径。
     pub endpoint: String,
+    /// 单槽抢占式实时推理队列与条件变量。
     pub queue: Arc<(Mutex<Option<Job>>, Condvar)>,
+    /// 可被实时击键抢占丢弃的焦点前文预热槽。
     pub pending_warmup: Arc<Mutex<Option<WarmupJob>>>,
+    /// 待推理线程消费的原子模型热切换槽。
     pub pending_swap: Arc<Mutex<Option<ModelSwap>>>,
+    /// 待推理线程消费的原子 SAE 补丁热挂载槽。
     pub pending_sae_patch: Arc<Mutex<Option<SaePatchSwap>>>,
+    /// 串行化模型与 SAE 补丁热切换请求的互斥锁。
     pub swap_lock: Arc<Mutex<()>>,
+    /// 跨会话非敏感组句结果 LRU 缓存。
     pub cache: Arc<Mutex<ComposeLruCache>>,
+    /// 按输入会话隔离的前缀增量组句缓存。
     pub compose_sessions: Arc<Mutex<HashMap<u64, SessionComposeState>>>,
+    /// 全局前文缓存失效纪元号（清空全量缓存时递增）。
     pub ctx_clear_epoch: Arc<AtomicU64>,
+    /// 待推理线程清理前文状态的会话编号队列。
     pub ctx_clear_sessions: Arc<Mutex<Vec<u64>>>,
+    /// 主配置持久化存储。
     pub config_store: Arc<ConfigStore>,
+    /// 零明文聚合统计存储。
     pub stats_store: Arc<StatsStore>,
+    /// 私有用户输入习惯学习存储（`0600`）。
     pub learning_store: Arc<LearningStore>,
+    /// 可选本地 OpenPGP 加密诊断语料采集器。
     pub trace_recorder: Arc<TraceRecorder>,
+    /// 用户自定义短语只读与编辑存储。
     pub user_phrases: Arc<UserPhraseStore>,
-    pub updater: Arc<UpdaterService>,
-    pub async_rt: Arc<tokio::runtime::Runtime>,
+    /// 当前活跃 OMP v2.0 模型包快照（无模型待机态时为 `None`）。
     pub active_pack: Arc<RwLock<Option<ActivePack>>>,
+    /// 挂载外部 OLP 扩展词库后的分层词库栈。
     pub active_lexicon_stack: Arc<RwLock<Option<Arc<LexiconStack>>>>,
+    /// 挂载外部 ORP 规则包后的 Rhai 规则栈。
     pub active_rule_stack: Arc<RwLock<Arc<OrpRuleStack>>>,
+    /// 用户自定义双拼方案文件路径。
     pub custom_keymap_path: PathBuf,
+    /// 用户模型安装根目录。
     pub user_models_dir: PathBuf,
+    /// 按模型隔离存储的外部 SAE 补丁根目录。
     pub user_sae_patches_dir: PathBuf,
+    /// 用户 OLP 扩展词库安装根目录。
     pub user_lexicons_dir: PathBuf,
+    /// 用户 ORP 规则包安装根目录。
     pub user_rules_dir: PathBuf,
+    /// 按优先级排列的本地模型搜索目录列表。
     pub model_search_dirs: Vec<PathBuf>,
+    /// 当前活跃的本地 IPC 客户端连接计数。
     pub active_clients: Arc<AtomicUsize>,
+    /// 守护进程停机广播标记。
     pub shutdown_flag: Arc<AtomicBool>,
+    /// 守护进程启动时刻，用于体检运行时间统计。
     pub started_at: Instant,
 }
 
 impl RuntimeState {
+    /// 获取当前活跃模型的元数据快照（待机态返回默认值）。
     pub fn snapshot_meta(&self) -> ActiveModelMeta {
         self.active_pack
             .read()
@@ -291,6 +359,7 @@ impl RuntimeState {
             .unwrap_or_default()
     }
 
+    /// 返回当前内嵌基础词库统计摘要及是否携带词库规则叠加层。
     pub fn snapshot_lexicon_info(&self) -> (Option<LexiconInfo>, bool) {
         let guard = self.active_pack.read().unwrap();
         match guard.as_ref() {
@@ -299,14 +368,17 @@ impl RuntimeState {
         }
     }
 
+    /// 返回当前是否已加载可用模型（`false` 表示无模型待机态）。
     pub fn is_model_ready(&self) -> bool {
         self.active_pack.read().unwrap().is_some()
     }
 
+    /// 获取当前所有已挂载 ORP 规则包的运行健康与熔断状态快照。
     pub fn snapshot_rule_health(&self) -> Vec<OrpScriptHealth> {
         self.active_rule_stack.read().unwrap().health_snapshot()
     }
 
+    /// 按当前配置重新挂载全部已启用的 OLP 扩展词库栈与 ORP 规则栈，并清空组句缓存。
     pub fn reload_extension_stacks(&self) {
         let (_, cfg) = self.config_store.snapshot();
 
@@ -364,6 +436,7 @@ impl RuntimeState {
         self.clear_all_caches();
     }
 
+    /// 根据当前活跃双拼/全拼方案同步 `scheme_uses_semicolon` 派生配置标记。
     pub fn sync_scheme_semicolon_flag(&self) {
         let (_, cfg) = self.config_store.snapshot();
         let guard = self.active_pack.read().unwrap();
@@ -378,6 +451,7 @@ impl RuntimeState {
         self.config_store.set_scheme_uses_semicolon(uses);
     }
 
+    /// 根据当前模型推荐解码参数与用户配置同步有效束宽、剪枝阈值与标点能力标记。
     pub fn sync_decoding_derived_flags(&self) {
         let (_, cfg) = self.config_store.snapshot();
         let rec = self
@@ -492,12 +566,14 @@ impl RuntimeState {
         Ok(())
     }
 
+    /// 清理并易失写零指定会话的前缀增量组句缓存。
     pub fn clear_session_compose(&self, session: u64) {
         if let Some(mut st) = self.compose_sessions.lock().unwrap().remove(&session) {
             st.clear_zeroize();
         }
     }
 
+    /// 丢弃指定会话的待执行前文预热并通知推理线程清空其前文编码缓存。
     pub fn clear_context_session(&self, session: u64) {
         {
             let _q = self.queue.0.lock().unwrap();
@@ -513,6 +589,7 @@ impl RuntimeState {
         self.queue.1.notify_one();
     }
 
+    /// 清空并易失写零跨会话 LRU 缓存、全部会话组句缓存及待执行前文预热。
     pub fn clear_all_caches(&self) {
         self.cache.lock().unwrap().clear_zeroize();
         let mut sessions = self.compose_sessions.lock().unwrap();
@@ -530,6 +607,7 @@ impl RuntimeState {
     }
 }
 
+/// 向被新请求抢占或取消的客户端作业回发 `"superseded"` 响应。
 pub fn reply_superseded(job: &Job, shared: &RuntimeState) {
     if !job.client_alive.load(Ordering::Relaxed) {
         return;
@@ -592,6 +670,7 @@ pub fn reply_superseded(job: &Job, shared: &RuntimeState) {
     }
 }
 
+/// 将新实时推理作业入队并抢占丢弃尚未开始执行的旧作业与待预热前文。
 pub fn enqueue_job(shared: &RuntimeState, job: Job) {
     let displaced = {
         let mut pending = shared.queue.0.lock().unwrap();
@@ -605,6 +684,7 @@ pub fn enqueue_job(shared: &RuntimeState, job: Job) {
     shared.queue.1.notify_one();
 }
 
+/// 仅当实时队列空闲时投递低优先级前文预热任务，绝不阻塞实时击键。
 pub fn enqueue_warmup(shared: &RuntimeState, warmup: WarmupJob) {
     let pending_guard = shared.queue.0.lock().unwrap();
     if pending_guard.is_some() {
@@ -615,6 +695,7 @@ pub fn enqueue_warmup(shared: &RuntimeState, warmup: WarmupJob) {
     shared.queue.1.notify_one();
 }
 
+/// 取消指定客户端最近一次投递的在途推理作业，若仍在队列中则立即出队回发 `"superseded"`。
 pub fn cancel_client_job(shared: &RuntimeState, last_cancel: &mut Option<Arc<AtomicBool>>) {
     if let Some(flag) = last_cancel.take() {
         flag.store(true, Ordering::Relaxed);
@@ -654,24 +735,6 @@ pub(crate) mod tests {
         let learning_store = Arc::new(LearningStore::open(dir.join("learning.db"), true));
         let trace_recorder = Arc::new(TraceRecorder::open(dir.join("traces"), &cfg));
         let user_phrases = Arc::new(UserPhraseStore::load(dir.join("phrases.json")));
-        let updater = Arc::new(
-            UpdaterService::new_custom(
-                config_store.clone(),
-                dir.join("updater_state.json"),
-                dir.join("updates"),
-                env!("CARGO_PKG_VERSION").to_owned(),
-                String::new(),
-                otoha_updater::verify::TrustedKeyRing::default(),
-                true,
-            )
-            .unwrap(),
-        );
-        let async_rt = Arc::new(
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap(),
-        );
         let state = RuntimeState {
             endpoint: "test".into(),
             queue: Arc::new((Mutex::new(None), Condvar::new())),
@@ -688,8 +751,6 @@ pub(crate) mod tests {
             learning_store,
             trace_recorder,
             user_phrases,
-            updater,
-            async_rt,
             active_pack: Arc::new(RwLock::new(None)),
             active_lexicon_stack: Arc::new(RwLock::new(None)),
             active_rule_stack: Arc::new(RwLock::new(Arc::new(OrpRuleStack::empty()))),

@@ -2,10 +2,7 @@
 //!
 //! 许可证：GPL-3.0-or-later
 
-use crate::types::{
-    ConfigPatch, ConsentSubmission, DoublePinyinDef, RuntimeConfig, UpdaterSettingsPatch,
-    UserPhrase,
-};
+use crate::types::{ConfigPatch, DoublePinyinDef, RuntimeConfig, UserPhrase};
 use serde::{Deserialize, Serialize};
 
 pub const VERSION: u32 = 1;
@@ -598,77 +595,6 @@ pub enum Message {
         model_id: String,
         patch_id: String,
     },
-    /// 查询更新控制面完整状态快照。
-    UpdaterStatus,
-    /// 提交首次联网授权选择。
-    UpdaterSubmitConsent {
-        consent: ConsentSubmission,
-    },
-    /// 修改在线更新与匿名心跳设置。
-    UpdaterUpdateSettings {
-        patch: UpdaterSettingsPatch,
-    },
-    /// 重置本地匿名随机 UUIDv4。
-    UpdaterResetTelemetryId,
-    /// 预览严格 6 字段匿名心跳载荷。
-    UpdaterPreviewTelemetry,
-    /// 折叠指定官方公告。
-    UpdaterDismissAnnouncement {
-        id: String,
-    },
-    /// 触发一次在线更新目录拉取与可选自动更新动作（支持 `stream: true` 逐行回推进度）。
-    UpdaterCheckNow {
-        #[serde(default)]
-        force: bool,
-        #[serde(default)]
-        apply_auto: bool,
-        #[serde(default)]
-        stream: bool,
-    },
-    /// 从签名目录下载、验签并导入指定模型（省略 `model_id` 时安装官方首选）。
-    UpdaterDownloadModel {
-        #[serde(default)]
-        model_id: Option<String>,
-        #[serde(default = "default_true")]
-        auto_switch: bool,
-        #[serde(default)]
-        stream: bool,
-    },
-    /// 回滚至上次自动更新前的上一版本模型。
-    UpdaterRollbackModel,
-    /// 解除手动模型钉选，恢复自动跟随官方首选。
-    UpdaterUnpinModel,
-    /// 从签名目录下载、验签并安装指定官方扩展词库包（OLP）。
-    UpdaterDownloadLexicon {
-        lexicon_id: String,
-        #[serde(default = "default_true")]
-        auto_enable: bool,
-        #[serde(default)]
-        stream: bool,
-    },
-    /// 从签名目录下载、验签并安装指定官方规则包（ORP）。
-    UpdaterDownloadRule {
-        rule_id: String,
-        #[serde(default = "default_true")]
-        auto_enable: bool,
-        #[serde(default)]
-        stream: bool,
-    },
-    /// 从签名目录下载并校验指定版本 Linux 便携程序包至本地暂存区。
-    UpdaterDownloadApp {
-        version: String,
-        #[serde(default)]
-        stream: bool,
-    },
-    /// 二次核验已暂存的 Linux 便携程序包并返回供前台 `otohactl apply-bundle` 使用的已验签路径与校验值。
-    UpdaterPrepareApp { version: String },
-    /// 前台完成升级并通过健康检查后清除暂存升级包记录与缓存文件。
-    UpdaterClearStagedApp {
-        #[serde(default)]
-        version: Option<String>,
-    },
-    /// 查询当前内存中的更新下载/导入进度快照。
-    UpdaterProgress,
     Diagnostics,
     Shutdown,
 }

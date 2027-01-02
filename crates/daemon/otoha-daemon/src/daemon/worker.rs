@@ -72,6 +72,9 @@ fn apply_pending_context_clears(
     }
 }
 
+/// 启动独占神经模型实例的后台抢占式推理工作线程。
+///
+/// 持续消费 `shared.queue` 中的最新预测/组句任务以及模型/SAE 补丁热切换请求，直至 `shared.shutdown_flag` 置位。
 pub fn spawn_inference_worker(
     mut model: Option<Model>,
     mut loaded_meta: ActiveModelMeta,

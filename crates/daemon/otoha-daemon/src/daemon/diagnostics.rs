@@ -1,4 +1,7 @@
-//! Linux 环境体检（守护进程、OMP v2.0 模型包、内嵌词库、纯 Rust 原生 SIMD 推理引擎、Fcitx5 插件、后台轮询更新器与本地存储）。
+//! Linux 本地环境体检（零网络推理守护进程、OMP v2.0 模型包、内嵌词库、纯 Rust SIMD 引擎、Fcitx5 插件与本地存储）。
+//!
+//! 职责：汇总守护进程运行态与本地组件就绪状态，输出供 `otohactl` 与 Otoha Studio 消费的结构化体检 JSON。
+//! 边界：只读探测本地文件与内存快照，不发起网络请求，不修改磁盘状态。
 //!
 //! 许可证：GPL-3.0-or-later
 
@@ -118,12 +121,11 @@ pub fn build_diagnostics(shared: &RuntimeState) -> Value {
             "title": "OtohaRuntime 统一守护进程",
             "status": "ok",
             "detail": format!(
-                "v{} · {}运行 {} 秒 · 端点 {} · 后台更新轮询 {}",
+                "v{} · {}运行 {} 秒 · 端点 {} · 离线零网络推理守护进程",
                 BUILD_VERSION,
                 if meta.ready { "在线" } else { "待机" },
                 shared.started_at.elapsed().as_secs(),
                 shared.endpoint,
-                if shared.updater.is_background_poller_active() { "已激活（6h）" } else { "未启动" }
             ),
             "hint": ""
         }),
@@ -143,7 +145,7 @@ pub fn build_diagnostics(shared: &RuntimeState) -> Value {
         }),
         json!({
             "id": "native_engine",
-            "title": "纯 Rust 原生 SIMD 推理引擎（otoha-rt）",
+            "title": "纯 Rust 原生 SIMD 推理引擎（otoha-inference）",
             "status": "ok",
             "detail": "原生 AVX2/NEON Safetensors + W4A8/W8 推理内核（零 ONNX Runtime 外部依赖）",
             "hint": ""

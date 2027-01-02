@@ -325,7 +325,7 @@ print("\n==> 全部发版一致性检查项通过！")
 PY
 
 if [[ "$check_zero_net" -eq 1 ]]; then
-  echo "==> 检查 8-crate 编译期零网络依赖边界（全仓仅 otoha-updater 允许含网络栈）..."
+  echo "==> 检查 9-crate 编译期零网络依赖边界（otoha-daemon 纳入离线零网络/零 tokio 审计）..."
   session_tree="$(cd "$repo_root" && cargo tree -p otoha-session --locked)"
   if [[ "$(printf '%s\n' "$session_tree" | wc -l)" -ne 1 ]]; then
     echo "错误：otoha-session 必须保持零外部 crate 依赖（仅限 std），检测到额外依赖：" >&2
@@ -340,6 +340,13 @@ if [[ "$check_zero_net" -eq 1 ]]; then
     exit 1
   fi
   echo "  [OK      ] otoha-inference 纯推理核心零网络/零异步/零 ORT 审计通过"
+
+  daemon_tree="$(cd "$repo_root" && cargo tree -p otoha-daemon --locked)"
+  if printf '%s\n' "$daemon_tree" | grep -iE '\b(reqwest|hyper|rustls|native-tls|tokio|curl|ureq|surf|isahc|otoha-updater)\b'; then
+    echo "错误：检测到 otoha-daemon 引入了网络、tokio 或更新器依赖！" >&2
+    exit 1
+  fi
+  echo "  [OK      ] otoha-daemon 离线守护进程零网络/零 tokio 审计通过"
 
   for pkg in otoha-candidate-ui otoha-storage otoha-protocol otoha-host otoha-cli otoha-studio; do
     pkg_tree="$(cd "$repo_root" && cargo tree -p "$pkg" --locked)"
