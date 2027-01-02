@@ -169,6 +169,14 @@ impl Model {
             .unwrap_or(96)
     }
 
+    /// 模型是否采用并行模糊 DAG 边训练（决定解码器在已展开节点上是否使用自身精确合法字集）。
+    pub fn uses_parallel_fuzzy_dag(&self) -> bool {
+        self.manifest
+            .arch
+            .as_ref()
+            .is_some_and(|a| a.parallel_fuzzy_dag)
+    }
+
     /// V2.1 原生原始全拼/混拼串推理入口（自动执行三档级联 DAG 构图 + 12-bit 模糊音/1-edit 解码）。
     #[allow(clippy::too_many_arguments)]
     pub fn predict_dag_raw(
@@ -188,7 +196,7 @@ impl Model {
         let allow_typo = ((user_bitmap >> 11) & 1) != 0;
         let max_nodes = self.max_dag_nodes();
         let (dag_opt, tier) = phonetic.build_inference_dag(raw, allow_typo, max_nodes);
-        let Some(dag) = dag_opt else {
+        let Some(base_dag) = dag_opt else {
             return Ok(DagPredictOutput {
                 hypotheses: Vec::new(),
                 segments_by_hyp: Vec::new(),
@@ -197,6 +205,11 @@ impl Model {
                 beam_steps_total: 0,
                 beam_steps_pruned: 0,
             });
+        };
+        let dag = if (user_bitmap & crate::engine::pinyin::FUZZY_MASK_11) != 0 {
+            phonetic.expand_dag_fuzzy_parallel(base_dag, user_bitmap, max_nodes)
+        } else {
+            base_dag
         };
         self.predict_dag_with_context(
             session_id,
@@ -401,6 +414,11 @@ impl Model {
         let mut legal_pool: Vec<ResolvedNodeLegal> = Vec::new();
         let mut node_legal_idx: Vec<usize> = Vec::with_capacity(m);
         let mut node_edge_pen: Vec<f32> = Vec::with_capacity(m);
+        let legal_bitmap = if dag.fuzzy_parallel_expanded && self.uses_parallel_fuzzy_dag() {
+            user_bitmap & (1u16 << crate::engine::pinyin::BIT_TYPO_1EDIT)
+        } else {
+            user_bitmap
+        };
         for i in 0..m {
             out_edges_map
                 .entry(dag.starts[i] as usize)
@@ -412,7 +430,7 @@ impl Model {
                 let resolved = phonetic.resolve_node_legal(
                     sid as usize,
                     et,
-                    user_bitmap,
+                    legal_bitmap,
                     &self.legal_by_id,
                     typo_penalty,
                 );
@@ -1197,6 +1215,7 @@ impl Model {
                         topo_depth,
                         raw_len: gap_end - gap_start,
                         tier: dag.tier,
+                        fuzzy_parallel_expanded: dag.fuzzy_parallel_expanded,
                     })
                 } else {
                     None

@@ -160,6 +160,8 @@ pub struct DagGraph {
     pub topo_depth: Vec<u16>,
     pub raw_len: usize,
     pub tier: DagBuildTier,
+    /// 当前 DAG 是否已对全部模糊音节点完成同跨度并行展开（预算未截断时为 true）。
+    pub fuzzy_parallel_expanded: bool,
 }
 
 impl DagGraph {
@@ -646,6 +648,7 @@ impl V21PhoneticIndex {
             topo_depth,
             raw_len: cursor,
             tier: DagBuildTier::Chain,
+            fuzzy_parallel_expanded: false,
         }
     }
 
@@ -731,7 +734,139 @@ impl V21PhoneticIndex {
             } else {
                 DagBuildTier::DoublePinyin
             },
+            fuzzy_parallel_expanded: false,
         })
+    }
+
+    /// 在同 `[start, end)` 跨度上为 `EDGE_FULL` 节点展开 11-bit 模糊音并行等价边（与 Python `expand_dag_fuzzy_parallel` 严格一致）。
+    ///
+    /// 按“单轴翻转优先、双轴笛卡尔积次之”的确定性顺序在 `max_nodes` 预算内追加并行节点；
+    /// 全部追加成功时将 `dag.fuzzy_parallel_expanded = true`（解码器可对每节点使用精确合法字集），
+    /// 触顶截断时保持 `false` 退回并集合法字集。
+    pub fn expand_dag_fuzzy_parallel(
+        &self,
+        dag: DagGraph,
+        fuzzy_bitmap: u16,
+        max_nodes: usize,
+    ) -> DagGraph {
+        let mask11 = fuzzy_bitmap & FUZZY_MASK_11;
+        let n_base = dag.len();
+        if mask11 == 0 || n_base == 0 {
+            return dag;
+        }
+        let max_cap = max_nodes.max(n_base);
+        let has_span_lens = dag.span_lens.len() == n_base;
+
+        #[derive(Clone, Copy)]
+        struct NodeRec {
+            start: u16,
+            end: u16,
+            sid: u16,
+            edge_type: u8,
+            topo_depth: u16,
+            span_len: u8,
+        }
+
+        let mut nodes: Vec<NodeRec> = Vec::with_capacity(max_cap.min(n_base * 2 + 8));
+        let mut seen: HashSet<(u16, u16, u16, u8)> = HashSet::with_capacity(max_cap.min(n_base * 2 + 8));
+        for i in 0..n_base {
+            let rec = NodeRec {
+                start: dag.starts[i],
+                end: dag.ends[i],
+                sid: dag.node_ids[i],
+                edge_type: dag.edge_types[i],
+                topo_depth: dag.topo_depth[i],
+                span_len: if has_span_lens { dag.span_lens[i] } else { 0 },
+            };
+            seen.insert((rec.start, rec.end, rec.sid, rec.edge_type));
+            nodes.push(rec);
+        }
+
+        let mut pass1: Vec<NodeRec> = Vec::new();
+        let mut pass2: Vec<NodeRec> = Vec::new();
+        let mut cand_seen = seen.clone();
+        for base in nodes.iter().copied().take(n_base) {
+            let sid = base.sid as usize;
+            if base.edge_type != EDGE_FULL || !(2..self.base_n_syl).contains(&sid) {
+                continue;
+            }
+            let ini0 = self.syl_initial_str[sid].as_str();
+            let fin0 = self.syl_final_str[sid].as_str();
+            for es in self.expand_fuzzy_syllables(sid, mask11) {
+                if es == sid {
+                    continue;
+                }
+                let es_u16 = es as u16;
+                let key = (base.start, base.end, es_u16, EDGE_FULL);
+                if !cand_seen.insert(key) {
+                    continue;
+                }
+                let span_len = if has_span_lens {
+                    self.syllables[es].len().min(7) as u8
+                } else {
+                    0
+                };
+                let rec = NodeRec {
+                    start: base.start,
+                    end: base.end,
+                    sid: es_u16,
+                    edge_type: EDGE_FULL,
+                    topo_depth: base.topo_depth,
+                    span_len,
+                };
+                if self.syl_initial_str[es].as_str() == ini0
+                    || self.syl_final_str[es].as_str() == fin0
+                {
+                    pass1.push(rec);
+                } else {
+                    pass2.push(rec);
+                }
+            }
+        }
+
+        let mut fully_expanded = true;
+        for rec in pass1.into_iter().chain(pass2) {
+            if nodes.len() >= max_cap {
+                fully_expanded = false;
+                break;
+            }
+            nodes.push(rec);
+        }
+
+        nodes.sort_by_key(|r| (r.start, r.end, r.edge_type, r.sid));
+        let mut node_ids = Vec::with_capacity(nodes.len());
+        let mut starts = Vec::with_capacity(nodes.len());
+        let mut ends = Vec::with_capacity(nodes.len());
+        let mut span_lens = if has_span_lens {
+            Vec::with_capacity(nodes.len())
+        } else {
+            Vec::new()
+        };
+        let mut edge_types = Vec::with_capacity(nodes.len());
+        let mut topo_depth = Vec::with_capacity(nodes.len());
+        for r in nodes {
+            node_ids.push(r.sid);
+            starts.push(r.start);
+            ends.push(r.end);
+            if has_span_lens {
+                span_lens.push(r.span_len);
+            }
+            edge_types.push(r.edge_type);
+            topo_depth.push(r.topo_depth);
+        }
+
+        DagGraph {
+            raw: dag.raw,
+            node_ids,
+            starts,
+            ends,
+            span_lens,
+            edge_types,
+            topo_depth,
+            raw_len: dag.raw_len,
+            tier: dag.tier,
+            fuzzy_parallel_expanded: fully_expanded,
+        }
     }
 
     /// 从原始全拼/混拼字符串确定性构造剪枝后的音节 DAG（与 `V21PhoneticVocab.build_syllable_dag` 逐位一致）。
@@ -1213,6 +1348,7 @@ impl V21PhoneticIndex {
             topo_depth,
             raw_len: n,
             tier: DagBuildTier::Full,
+            fuzzy_parallel_expanded: false,
         })
     }
 

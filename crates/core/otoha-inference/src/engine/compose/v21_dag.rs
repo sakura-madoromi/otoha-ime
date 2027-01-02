@@ -512,7 +512,11 @@ pub(super) fn try_run_v21_dag_compose(
             let Some(d) = phonetic.build_double_pinyin_dag(&req.raw, &slots) else {
                 return false;
             };
-            d
+            if (user_bitmap & FUZZY_MASK_11) != 0 {
+                phonetic.expand_dag_fuzzy_parallel(d, user_bitmap, max_nodes)
+            } else {
+                d
+            }
         } else {
             let allow_typo = ((user_bitmap >> BIT_TYPO_1EDIT) & 1) != 0;
             let (dag_opt, _tier) = phonetic.build_inference_dag_with_options(
@@ -525,7 +529,11 @@ pub(super) fn try_run_v21_dag_compose(
             let Some(d) = dag_opt else {
                 return false;
             };
-            d
+            if (user_bitmap & FUZZY_MASK_11) != 0 {
+                phonetic.expand_dag_fuzzy_parallel(d, user_bitmap, max_nodes)
+            } else {
+                d
+            }
         }
     };
 

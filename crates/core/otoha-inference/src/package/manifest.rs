@@ -412,6 +412,9 @@ pub struct OmpV2Arch {
     pub base_syllable_vocab_size: Option<usize>,
     #[serde(default = "default_fuzzy_bitmap_bits")]
     pub fuzzy_bitmap_bits: usize,
+    /// 模型是否采用并行模糊 DAG 边训练（为 true 时编码器保留完整 user_bitmap，解码器对已展开节点使用精确合法字集）。
+    #[serde(default)]
+    pub parallel_fuzzy_dag: bool,
     #[serde(default = "default_max_dag_nodes")]
     pub max_dag_nodes: usize,
     pub max_length: usize,
