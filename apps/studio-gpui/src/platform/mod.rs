@@ -1,7 +1,7 @@
 //! 桌面宿主平台适配缝定义。
 //!
 //! 本模块将所有与操作系统桌面环境强耦合的能力收敛到 `DesktopHost` trait，
-//! 确保 `state` 与 `ui` 层保持 100% 平台无关：
+//! 确保 `data`、`shell` 与 `views` 层保持 100% 平台无关：
 //! - 单实例锁抢占与二次启动唤醒转发（`ActivationCommand`）；
 //! - 用户级开机自动最小化驻留入口同步；
 //! - 受校验的外部 HTTPS 链接与本地目录打开；
@@ -18,7 +18,7 @@ use std::path::Path;
 use anyhow::Result;
 use async_channel::Sender;
 
-use crate::state::{Route, StudioSnapshot};
+use crate::data::{Route, StudioSnapshot};
 
 /// 单实例唤醒或托盘交互发往主窗口壳层的调度命令。
 #[derive(Debug, Clone, PartialEq, Eq)]

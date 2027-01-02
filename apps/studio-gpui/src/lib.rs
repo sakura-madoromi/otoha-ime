@@ -1,14 +1,14 @@
-//! Otoha Studio 原生桌面控制面（基于 `gpui 0.3` + `otoha-fluent`）。
+//! Otoha Studio 原生桌面控制面（基于 `gpui 0.3` + `otoha-fluent-widgets`）。
 //!
-//! 采用四层解耦架构：
+//! 采用严格四层 `mod` 隔离架构：
 //! - `platform`：薄桌面宿主适配缝（单实例防多开、开机自启、安全外链与 `ksni` 系统托盘）；
-//! - `state`：纯 Rust 状态机、`StudioBackend` 契约与界面私有偏好原子持久化；
-//! - `backend`：对接本机 `otoha-host`（离线守护进程 IPC/体检/重启）与 `otoha-updater`（签名更新与 6h 轮询）的真实控制面实现；
-//! - `ui`：基于 `otoha-fluent` 的窗口壳层与 7 个双轨视图（Magpie 设置页 × 控制面视图）。
+//! - `data`：纯 Rust 领域模型、动作、状态机、偏好持久化、守护进程 RPC 与签名更新控制面（零 GPUI 依赖）；
+//! - `shell`：跨窗口共享控制器、主窗口壳层、标题栏、全局横幅与命令面板；
+//! - `views`：7 个独立页面视图模块（每个页面收口为 `views/<page>/mod.rs` 及专属子模块）。
 
 #![warn(missing_docs)]
 
-pub mod backend;
+pub mod data;
 pub mod platform;
-pub mod state;
-pub mod ui;
+pub mod shell;
+pub mod views;

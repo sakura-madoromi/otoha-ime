@@ -10,7 +10,7 @@ use ksni::blocking::{Handle, TrayMethods};
 use ksni::menu::{CheckmarkItem, MenuItem, StandardItem, Submenu};
 
 use super::{ActivationCommand, TrayAction, TrayHandle};
-use crate::state::{Route, StudioSnapshot, scheme_display_name};
+use crate::data::{Route, StudioSnapshot, scheme_display_name};
 
 const ALL_SCHEME_IDS: [&str; 9] = [
     "full_pinyin",

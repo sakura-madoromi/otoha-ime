@@ -21,7 +21,7 @@ use super::{
     ActivationCommand, DesktopHost, InstanceGuard, TrayHandle, decode_activation_wire,
     encode_activation_wire,
 };
-use crate::state::StudioSnapshot;
+use crate::data::StudioSnapshot;
 
 /// Linux 桌面宿主实现（Wayland / X11 通用，零 GTK3 依赖）。
 #[derive(Debug, Default)]
@@ -315,14 +315,14 @@ mod tests {
             .expect("first launch should acquire ownership");
         let second = acquire_single_instance_at(
             &tmp,
-            ActivationCommand::SwitchTab(crate::state::Route::Updates),
+            ActivationCommand::SwitchTab(crate::data::Route::Updates),
             tx,
         )
         .expect("second launch should forward");
         assert!(second.is_none());
         assert_eq!(
             rx.recv_blocking().expect("should receive forwarded cmd"),
-            ActivationCommand::SwitchTab(crate::state::Route::Updates)
+            ActivationCommand::SwitchTab(crate::data::Route::Updates)
         );
         drop(guard);
         assert!(!tmp.exists());

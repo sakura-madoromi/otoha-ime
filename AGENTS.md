@@ -19,11 +19,11 @@
      - `crates/control/otoha-updater/`：**全仓唯一含 HTTP/TLS/OpenPGP 验签依赖的隔离模块**，统一封装签名目录拉取、Ed25519/OpenPGP 离线验签、SHA-256 下载、便携原子安装切槽与 5 秒健康回滚（仅在用户显式同意后发起网络请求），供 `otoha-cli` 与新版 GPUI `otoha-studio` 直接调用。
      - `crates/control/otoha-cli/`（原 `otoha-ctl`，对外二进制名保持 `otohactl`）：薄 CLI 壳，复用 `otoha-host` 与 `otoha-updater` 提供服务控制、诊断、本地包安装与在线更新。
    - **`crates/ui/`（桌面控件层：纯 GPUI，严格零网络、零 `#[cfg(target_os = ...)]`）**
-     - `crates/ui/otoha-fluent/`（Phase 2 新增）：自研极简 Fluent 2 GPUI 控件原语库，不含平台分支与网络依赖。
+     - `crates/ui/otoha-fluent-widgets/`（Phase 2 新增）：自研极简 Fluent 2 GPUI 控件原语库，不含平台分支与网络依赖。
    - **`apps/`（桌面控制面板）**
      - `apps/studio-gpui/`（Phase 2–3 建设，Phase 4 正式接管 `apps/studio`，产出二进制 `otoha-studio`）：纯 Rust GPUI 控制面板 + 单实例 Unix Socket + `ksni` 无窗常驻托盘，直连 `otoha-host` 与 `otoha-updater`。
      - `apps/studio/`（过渡期暂留的旧 Tauri + Vue 实现，用于保护社区 `frontends/windows-tsf/` 平滑过渡）。
-   - **零网络审计硬约束**：`otoha-inference`、`otoha-session`、`otoha-candidate-ui`、`otoha-storage`、`otoha-protocol`、`otoha-host`、`otoha-daemon`（Phase 1 断网后）与 `otoha-fluent`（新增后）必须全部通过 `./tools/check-release-consistency.sh --check-zero-net` 的 `cargo tree` 零网络审计。
+   - **零网络审计硬约束**：`otoha-inference`、`otoha-session`、`otoha-candidate-ui`、`otoha-storage`、`otoha-protocol`、`otoha-host`、`otoha-daemon`（Phase 1 断网后）与 `otoha-fluent-widgets`（新增后）必须全部通过 `./tools/check-release-consistency.sh --check-zero-net` 的 `cargo tree` 零网络审计。
 
 2. **单文件体量预算（防止巨型文件与 AI 堆砌）**
    - 所有**新建与重构**的控制面（`crates/control/*`）、守护进程路由（`crates/daemon/*`）与桌面 UI 代码（`crates/ui/*`、`apps/studio-gpui/*`），单个源码文件实行 **软上限 350 行 / 硬上限 500 行** 预算。
@@ -62,7 +62,7 @@
   - 语义自明的短私有函数不强求注释；
   - 凡涉及锁顺序、并发竞争、平台兼容坑、安全校验动机或反直觉设计决策处，必须用行内 `//` 说明原因；禁止逐行翻译代码字面逻辑（如 `// 遍历列表`、`// 返回结果`）。
 - **机械护栏**：
-  - 所有新建与重构的 crate（`otoha-fluent`、`apps/studio-gpui`，以及重构后的 `otoha-daemon`、`otoha-host`、`otoha-updater`、`otoha-cli`）须在 `lib.rs` / `main.rs` 顶部启用 `#![warn(missing_docs)]`，配合 `cargo clippy -- -D warnings` 校验公共 API 文档完整性；
+  - 所有新建与重构的 crate（`otoha-fluent-widgets`、`apps/studio-gpui`，以及重构后的 `otoha-daemon`、`otoha-host`、`otoha-updater`、`otoha-cli`）须在 `lib.rs` / `main.rs` 顶部启用 `#![warn(missing_docs)]`，配合 `cargo clippy -- -D warnings` 校验公共 API 文档完整性；
   - 修改代码时必须同步更新紧邻契约注释，防止文档与实现漂移。
 - **语言与禁止性能宣称红线**：
   - 所有新增、修改与重构的源码注释一律使用清晰、直白、专业的**简体中文**，仅保留通用标准技术术语、协议名、指标名与代码标识符（如 `SafeTensors`、`Beam-3`、`KV Cache`、`SQLite WAL`、`GPL-3.0-or-later` 等）；

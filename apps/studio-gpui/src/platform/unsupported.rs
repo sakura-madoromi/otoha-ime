@@ -9,7 +9,7 @@ use anyhow::{Result, bail};
 use async_channel::Sender;
 
 use super::{ActivationCommand, DesktopHost, InstanceGuard, TrayHandle};
-use crate::state::StudioSnapshot;
+use crate::data::StudioSnapshot;
 
 /// 非 Linux 平台的最小占位宿主实现。
 #[derive(Debug, Default)]

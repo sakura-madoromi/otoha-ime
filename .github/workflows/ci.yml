@@ -33,7 +33,7 @@ jobs:
           git diff --exit-code apps/studio/src/types/generated.ts
 
   studio-gpui-linux:
-    name: Otoha Studio GPUI & otoha-fluent Tests, Clippy & Rustdoc (Linux)
+    name: Otoha Studio GPUI & otoha-fluent-widgets Tests, Clippy & Rustdoc (Linux)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -45,14 +45,14 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - name: Run otoha-fluent & otoha-studio-gpui tests
-        run: cargo test --locked -p otoha-fluent -p otoha-studio-gpui
-      - name: Run otoha-fluent & otoha-studio-gpui clippy
-        run: cargo clippy --locked --all-targets -p otoha-fluent -p otoha-studio-gpui -- -D warnings
-      - name: Verify zero rustdoc warnings on otoha-fluent & otoha-studio-gpui
+      - name: Run otoha-fluent-widgets & otoha-studio-gpui tests
+        run: cargo test --locked -p otoha-fluent-widgets -p otoha-studio-gpui
+      - name: Run otoha-fluent-widgets & otoha-studio-gpui clippy
+        run: cargo clippy --locked --all-targets -p otoha-fluent-widgets -p otoha-studio-gpui -- -D warnings
+      - name: Verify zero rustdoc warnings on otoha-fluent-widgets & otoha-studio-gpui
         env:
           RUSTDOCFLAGS: -D warnings
-        run: cargo doc --locked --no-deps -p otoha-fluent -p otoha-studio-gpui
+        run: cargo doc --locked --no-deps -p otoha-fluent-widgets -p otoha-studio-gpui
 
   studio-frontend-and-rust:
     name: Otoha Studio Frontend & Tauri Tests (Linux)

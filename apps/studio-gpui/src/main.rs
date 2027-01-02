@@ -14,11 +14,10 @@ use gpui::{
     WindowDecorations, WindowHandle, WindowId, WindowOptions, px, size,
 };
 
-use otoha_studio_gpui::backend::LinuxRuntimeBackend;
+use otoha_studio_gpui::data::prefs::StudioUiPrefs;
+use otoha_studio_gpui::data::{LinuxRuntimeBackend, Route};
 use otoha_studio_gpui::platform::{ActivationCommand, DesktopHost, default_host};
-use otoha_studio_gpui::state::Route;
-use otoha_studio_gpui::state::prefs::StudioUiPrefs;
-use otoha_studio_gpui::ui::{ShellController, StudioAppShell};
+use otoha_studio_gpui::shell::{ShellController, StudioAppShell};
 
 type ActiveWindowSlot = Rc<RefCell<Option<(WindowId, WindowHandle<StudioAppShell>)>>>;
 

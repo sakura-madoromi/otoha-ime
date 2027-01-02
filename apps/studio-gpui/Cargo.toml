@@ -3,7 +3,7 @@ name = "otoha-studio-gpui"
 version.workspace = true
 edition = "2024"
 license = "GPL-3.0-or-later"
-description = "Otoha Studio native desktop control plane built on GPUI 0.3 and otoha-fluent"
+description = "Otoha Studio native desktop control plane built on GPUI 0.3 and otoha-fluent-widgets"
 
 [lib]
 name = "otoha_studio_gpui"
@@ -14,7 +14,7 @@ name = "otoha-studio-gpui"
 path = "src/main.rs"
 
 [dependencies]
-otoha-fluent = { path = "../../crates/ui/otoha-fluent" }
+otoha-fluent-widgets = { path = "../../crates/ui/otoha-fluent-widgets" }
 otoha-protocol = { path = "../../crates/core/otoha-protocol" }
 otoha-host = { path = "../../crates/control/otoha-host" }
 otoha-updater = { path = "../../crates/control/otoha-updater" }
