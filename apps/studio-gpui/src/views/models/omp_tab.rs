@@ -1,261 +1,261 @@
-//! 推理引擎 OMP 模型包分页（本地模型 + 每模型独立 SAE 补丁 + 官方在线目录 + 退役归档）。
+//! 推理引擎 OMP 模型包分页（已安装 / 官方库二级分段、可折叠 `.omp` 导入条与本地模型卡）。
+//!
+//! 严格遵循零卡片嵌套规范：每张本地模型卡底部以 `border_t_1 bg_sunken` 嵌入式子槽承载 SAE 补丁。
 
 use gpui::{
-    AppContext, Context, Div, Entity, FontWeight, IntoElement, ParentElement,
+    Context, Div, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, div, px,
 };
 use otoha_fluent_widgets::{
-    BadgeTone, ButtonVariant, FluentTextInput, FluentTheme, button, disclosure_section,
-    panel_surface, status_badge, sunken_well,
+    BadgeTone, ButtonVariant, FluentTheme, IconName, SegmentOption, TextInputEvent, button,
+    button_with_icon, icon_button, mono_text, panel_surface, segmented_control, status_badge,
 };
 
-use super::ModelsViewState;
-use super::omp_online::render_online_model_list;
-use crate::data::{ModelSummary, OnlineModelEntry, SaePatchSummary, StudioAction, StudioActionExt};
+use super::omp_online::render_online_catalog;
+use super::sae_well::render_sae_well;
+use super::{ModelsViewState, OmpListTab, format_mib, render_progress_banner, text_tooltip};
+use crate::data::{ModelSummary, OnlineModelEntry, SaePatchSummary, StudioAction, StudioSnapshot};
 use crate::shell::StudioAppShell;
-
-pub(super) struct OmpTabCtx<'a> {
-    pub(super) online: bool,
-    pub(super) pinned: Option<&'a str>,
-    pub(super) models: &'a [ModelSummary],
-    pub(super) patches: &'a [SaePatchSummary],
-    pub(super) online_models: &'a [OnlineModelEntry],
-}
 
 pub(super) fn render_omp_tab(
     shell: &StudioAppShell,
-    ctx: OmpTabCtx<'_>,
+    snap: &StudioSnapshot,
     theme: &FluentTheme,
     cx: &mut Context<StudioAppShell>,
 ) -> Div {
-    let OmpTabCtx {
-        online,
-        pinned,
-        models,
-        patches,
-        online_models,
-    } = ctx;
-    let import_bar = panel_surface(theme)
-        .w_full().min_w_0().p(px(14.0)).flex().flex_wrap().items_center().gap(px(10.0))
-        .child(div().flex_1().min_w(px(200.0)).child(shell.model_import_input().clone()))
-        .child(
-            button("models-import-btn", "导入本地包", ButtonVariant::Secondary, theme).on_click(
-                cx.listener(move |this, _ev, _w, cx| {
-                    let path = this.model_import_input().read(cx).text().trim().to_owned();
-                    if online && !path.is_empty() {
-                        this.controller().dispatch(StudioAction::ImportLocalAsset(path));
-                        this.model_import_input().update(cx, |i, cx| i.set_text("", cx));
-                        cx.notify();
-                    }
-                }),
-            ),
-        );
+    let online = snap.runtime_online;
+    let models = &snap.models;
+    let online_models = &snap.updater_ext.online_models;
+    let active_online_count = online_models.iter().filter(|m| !m.deprecated).count();
+    ensure_omp_import_subscription(shell, cx);
 
-    let (expanded_sae, show_deprecated) = {
+    let (list_tab, show_import, switching_id) = {
         let st = cx.default_global::<ModelsViewState>();
-        (st.expanded_sae_model.clone(), st.show_deprecated_models)
+        let effective = match st.omp_list_tab {
+            Some(t) => t,
+            None if models.is_empty() && !online_models.is_empty() => OmpListTab::Online,
+            None => OmpListTab::Installed,
+        };
+        (effective, st.show_omp_import, st.switching_model_id.clone())
     };
 
-    let mut local_section = div().w_full().min_w_0().flex().flex_col().gap(px(10.0));
-    if models.is_empty() {
-        local_section = local_section.child(
-            panel_surface(theme).w_full().p(px(16.0)).text_size(px(12.5)).text_color(theme.text_muted)
-                .child("尚未发现本地 OMP 模型包，可导入本地文件或从下方官方目录下载。"),
-        );
-    } else {
-        for (idx, model) in models.iter().enumerate() {
-            let mid = model.id.clone();
-            let mid_toggle = model.id.clone();
-            let is_pinned = pinned == Some(model.id.as_str());
-            let is_expanded = expanded_sae.as_deref() == Some(model.id.as_str())
-                || (expanded_sae.is_none() && model.active);
-            let model_patches: Vec<&SaePatchSummary> = patches
-                .iter()
-                .filter(|p| p.target_model_id == model.id || (p.target_model_id.is_empty() && model.active))
-                .collect();
+    let list_opts = [
+        SegmentOption::new("installed", format!("已安装 ({})", models.len())),
+        SegmentOption::new("online", format!("官方库 ({active_online_count})")),
+    ];
+    let shell_tab = cx.entity().clone();
+    let update_check_enabled = snap.updater.update_check_enabled;
 
-            let mut badges = div().flex().flex_wrap().items_center().gap(px(6.0));
-            if model.active {
-                badges = badges.child(status_badge("使用中", BadgeTone::Signal, true, theme));
-            }
-            if is_pinned {
-                badges = badges.child(status_badge("已钉选", BadgeTone::Warning, false, theme));
-            }
-            if !model.valid || !model.compatible {
-                badges = badges.child(status_badge("不兼容", BadgeTone::Error, false, theme));
-            }
-
-            let mut actions = div().flex_shrink_0().flex().items_center().gap(px(6.0));
-            if is_pinned {
-                actions = actions.child(
-                    button(format!("model-unpin-{idx}"), "取消钉选", ButtonVariant::Ghost, theme).on_click(
-                        cx.listener(|this, _ev, _w, cx| {
-                            this.controller().dispatch(StudioAction::UnpinModel);
-                            cx.notify();
-                        }),
-                    ),
-                );
-            }
-            if !model.active && model.valid && model.compatible {
-                actions = actions.child(
-                    button(format!("model-switch-{idx}"), "切换使用", ButtonVariant::Primary, theme).on_click(
-                        cx.listener(move |this, _ev, _w, cx| {
+    let toolbar = div()
+        .w_full().min_w_0().flex().flex_wrap().items_center().justify_between().gap(px(10.0))
+        .child(segmented_control(
+            "models-omp-subtab",
+            &list_opts,
+            list_tab.as_key(),
+            theme,
+            move |id: SharedString, _w, cx| {
+                cx.default_global::<ModelsViewState>().omp_list_tab = Some(if id.as_ref() == "online" {
+                    OmpListTab::Online
+                } else {
+                    OmpListTab::Installed
+                });
+                shell_tab.update(cx, |_s, cx| cx.notify());
+            },
+        ))
+        .child(
+            div().flex().items_center().gap(px(8.0))
+                .child(
+                    button_with_icon("models-toggle-omp-import", IconName::Plus, "导入 .omp", ButtonVariant::Secondary, theme)
+                        .h(px(30.0))
+                        .on_click(cx.listener(move |_this, _ev, _w, cx| {
                             if online {
-                                this.controller().dispatch(StudioAction::SwitchModel(mid.clone()));
+                                let st = cx.default_global::<ModelsViewState>();
+                                st.show_omp_import = !st.show_omp_import;
                                 cx.notify();
                             }
-                        }),
-                    ),
-                );
-            }
-
-            let sae_input = ensure_sae_input(&model.id, *theme, cx);
-            let sae_body = render_sae_well(online, &model.id, &model_patches, &sae_input, theme, cx);
-            let sae_disclosure = disclosure_section(
-                format!("model-sae-fold-{idx}"),
-                format!("SAE 微调补丁（{}）", model_patches.len()),
-                Some("独立绑定此基础模型，支持按模型导入与热挂载".into()),
-                None,
-                is_expanded,
-                theme,
-                move |_w, cx| {
-                    let st = cx.default_global::<ModelsViewState>();
-                    st.expanded_sae_model = if is_expanded { Some(String::new()) } else { Some(mid_toggle.clone()) };
-                },
-                sae_body.into_any_element(),
-            );
-
-            local_section = local_section.child(
-                panel_surface(theme)
-                    .w_full().min_w_0().p(px(14.0)).flex().flex_col().gap(px(10.0))
-                    .child(
-                        div().w_full().min_w_0().flex().flex_wrap().items_center().justify_between().gap(px(10.0))
-                            .child(
-                                div().flex_1().min_w_0().flex().flex_wrap().items_center().gap(px(8.0))
-                                    .child(div().font_family(theme.font_mono).min_w_0().truncate().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).text_color(theme.text).child(model.id.clone()))
-                                    .child(badges),
-                            )
-                            .child(actions),
-                    )
-                    .child(sae_disclosure),
-            );
-        }
-    }
-
-    let (active_online, deprecated_online): (Vec<_>, Vec<_>) =
-        online_models.iter().partition(|m| !m.deprecated);
-    let mut result = div().w_full().min_w_0().flex().flex_col().gap(px(14.0)).child(import_bar).child(local_section);
-    if !active_online.is_empty() {
-        result = result.child(render_online_model_list("官方在线模型库", &active_online, models, theme, cx));
-    }
-    if !deprecated_online.is_empty() {
-        let archived = render_online_model_list("已退役归档模型", &deprecated_online, models, theme, cx);
-        result = result.child(disclosure_section(
-            "models-deprecated-fold",
-            format!("已退役归档模型（{}）", deprecated_online.len()),
-            Some("仅作兼容回顾，建议优先选用上方推荐模型".into()),
-            None,
-            show_deprecated,
-            theme,
-            |_w, cx| {
-                let st = cx.default_global::<ModelsViewState>();
-                st.show_deprecated_models = !st.show_deprecated_models;
-            },
-            archived.into_any_element(),
-        ));
-    }
-    result
-}
-
-fn ensure_sae_input(model_id: &str, theme: FluentTheme, cx: &mut Context<StudioAppShell>) -> Entity<FluentTextInput> {
-    if let Some(entity) = cx.default_global::<ModelsViewState>().sae_inputs.get(model_id).cloned() {
-        entity.update(cx, |i, cx| i.set_theme(theme, cx));
-        return entity;
-    }
-    let created = cx.new(|cx| FluentTextInput::new("输入绑定此模型的 .sae 补丁路径…", theme, cx));
-    cx.default_global::<ModelsViewState>().sae_inputs.insert(model_id.to_owned(), created.clone());
-    created
-}
-
-fn render_sae_well(
-    online: bool,
-    model_id: &str,
-    patches: &[&SaePatchSummary],
-    sae_input: &Entity<FluentTextInput>,
-    theme: &FluentTheme,
-    cx: &mut Context<StudioAppShell>,
-) -> Div {
-    let mid_import = model_id.to_owned();
-    let input_ref = sae_input.clone();
-    let mut well = sunken_well(theme)
-        .w_full().min_w_0().flex().flex_col().gap(px(8.0))
-        .child(
-            div().w_full().min_w_0().flex().flex_wrap().items_center().gap(px(8.0))
-                .child(div().flex_1().min_w(px(180.0)).child(sae_input.clone()))
+                        })),
+                )
                 .child(
-                    button(format!("sae-import-{model_id}"), "导入到此模型", ButtonVariant::Secondary, theme)
-                        .h(px(28.0))
+                    icon_button("models-omp-refresh", IconName::RefreshCw, ButtonVariant::Secondary, theme)
+                        .size(px(30.0))
+                        .tooltip(text_tooltip("重新扫描本地模型与刷新官方目录", *theme))
                         .on_click(cx.listener(move |this, _ev, _w, cx| {
-                            let path = input_ref.read(cx).text().trim().to_owned();
-                            if online && !path.is_empty() {
-                                this.controller().dispatch(StudioAction::Ext(Box::new(
-                                    StudioActionExt::ImportSaePatchForModel {
-                                        model_id: mid_import.clone(),
-                                        source_path: path,
-                                        auto_activate: true,
-                                    },
-                                )));
-                                input_ref.update(cx, |i, cx| i.set_text("", cx));
-                                cx.notify();
+                            if online {
+                                let act = if update_check_enabled {
+                                    StudioAction::CheckUpdatesNow
+                                } else {
+                                    StudioAction::Refresh
+                                };
+                                this.run_action_async(act, cx);
                             }
                         })),
                 ),
         );
 
-    if patches.is_empty() {
-        return well.child(div().text_size(px(12.0)).text_color(theme.text_muted).child("该模型尚未导入外部 SAE 补丁。"));
+    let mut out = div().w_full().min_w_0().flex().flex_col().gap(px(14.0));
+    if let Some(banner) = render_progress_banner(snap.updater.progress.as_ref(), "model", theme) {
+        out = out.child(banner);
     }
-    for (idx, patch) in patches.iter().enumerate() {
-        let pid_toggle = patch.id.clone();
-        let pid_remove = patch.id.clone();
-        let active = patch.active;
-        well = well.child(
-            div().w_full().min_w_0().flex().items_center().justify_between().gap(px(10.0))
-                .child(
-                    div().flex_1().min_w_0().flex().flex_wrap().items_center().gap(px(6.0))
-                        .child(div().min_w_0().truncate().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(theme.text).child(patch.name.clone()))
-                        .child(status_badge(patch.size_label.clone(), BadgeTone::Neutral, false, theme))
-                        .child(status_badge(if active { "已挂载" } else { "未启用" }, if active { BadgeTone::Signal } else { BadgeTone::Neutral }, active, theme)),
-                )
-                .child(
-                    div().flex_shrink_0().flex().items_center().gap(px(6.0))
-                        .child(
-                            button(format!("sae-toggle-{model_id}-{idx}"), if active { "停用" } else { "激活" }, ButtonVariant::Secondary, theme)
-                                .h(px(26.0))
-                                .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                    if online {
-                                        let act = if active {
-                                            StudioAction::DeactivateSaePatch(pid_toggle.clone())
-                                        } else {
-                                            StudioAction::ActivateSaePatch(pid_toggle.clone())
-                                        };
-                                        this.controller().dispatch(act);
-                                        cx.notify();
-                                    }
-                                })),
-                        )
-                        .child(
-                            button(format!("sae-del-{model_id}-{idx}"), "删除", ButtonVariant::Ghost, theme)
-                                .h(px(26.0))
-                                .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                    if online {
-                                        this.controller().dispatch(StudioAction::RemoveSaePatch(pid_remove.clone()));
-                                        cx.notify();
-                                    }
-                                })),
-                        ),
-                ),
-        );
+    out = out.child(toolbar);
+    if show_import {
+        out = out.child(render_omp_import_bar(shell, online, theme, cx));
     }
-    well
+
+    match list_tab {
+        OmpListTab::Installed => out.child(render_local_models(
+            online,
+            snap.active_model_id.as_deref(),
+            switching_id.as_deref(),
+            models,
+            &snap.sae_patches,
+            online_models,
+            theme,
+            cx,
+        )),
+        OmpListTab::Online => out.child(render_online_catalog(snap, theme, cx)),
+    }
+}
+
+fn ensure_omp_import_subscription(shell: &StudioAppShell, cx: &mut Context<StudioAppShell>) {
+    let st = cx.default_global::<ModelsViewState>();
+    if st.omp_import_subscribed {
+        return;
+    }
+    st.omp_import_subscribed = true;
+    let input = shell.model_import_input().clone();
+    cx.subscribe(&input, |this, entity, ev: &TextInputEvent, cx| {
+        if let TextInputEvent::Submitted(raw) = ev {
+            let trimmed = raw.trim().to_owned();
+            let online = this.controller().with_state(|s| s.snapshot.runtime_online);
+            if online && !trimmed.is_empty() {
+                this.run_action_async(StudioAction::ImportLocalAsset(trimmed), cx);
+                entity.update(cx, |i, cx| i.set_text("", cx));
+                cx.default_global::<ModelsViewState>().show_omp_import = false;
+            }
+        }
+    })
+    .detach();
+}
+
+fn render_omp_import_bar(
+    shell: &StudioAppShell,
+    online: bool,
+    theme: &FluentTheme,
+    cx: &mut Context<StudioAppShell>,
+) -> Div {
+    let can_submit = online && !shell.model_import_input().read(cx).text().trim().is_empty();
+    let mut submit_btn = button("models-omp-import-submit", "校验并导入", ButtonVariant::Primary, theme).h(px(30.0));
+    if !can_submit {
+        submit_btn = submit_btn.opacity(0.45);
+    } else {
+        submit_btn = submit_btn.on_click(cx.listener(|this, _ev, _w, cx| {
+            let path = this.model_import_input().read(cx).text().trim().to_owned();
+            if !path.is_empty() {
+                this.run_action_async(StudioAction::ImportLocalAsset(path), cx);
+                this.model_import_input().update(cx, |i, cx| i.set_text("", cx));
+                cx.default_global::<ModelsViewState>().show_omp_import = false;
+            }
+        }));
+    }
+
+    panel_surface(theme)
+        .w_full().min_w_0().p(px(12.0)).flex().flex_wrap().items_center().gap(px(8.0))
+        .child(div().flex_1().min_w(px(220.0)).child(shell.model_import_input().clone()))
+        .child(submit_btn)
+        .child(
+            icon_button("models-omp-import-cancel", IconName::X, ButtonVariant::Ghost, theme)
+                .tooltip(text_tooltip("取消", *theme))
+                .on_click(cx.listener(|_this, _ev, _w, cx| {
+                    cx.default_global::<ModelsViewState>().show_omp_import = false;
+                    cx.notify();
+                })),
+        )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_local_models(
+    online: bool,
+    active_model_id: Option<&str>,
+    switching_id: Option<&str>,
+    models: &[ModelSummary],
+    patches: &[SaePatchSummary],
+    online_models: &[OnlineModelEntry],
+    theme: &FluentTheme,
+    cx: &mut Context<StudioAppShell>,
+) -> Div {
+    if models.is_empty() {
+        return panel_surface(theme)
+            .w_full().px(px(20.0)).py(px(36.0)).flex().justify_center()
+            .text_size(px(12.5)).text_color(theme.text_muted)
+            .child("本机暂未扫描到可用模型，可切换至「官方库」下载或点击「导入 .omp」");
+    }
+
+    let mut stack = div().w_full().min_w_0().flex().flex_col().gap(px(12.0));
+    for (idx, model) in models.iter().enumerate() {
+        let is_active = model.active || active_model_id == Some(model.id.as_str());
+        let is_switching = switching_id == Some(model.id.as_str());
+        let is_deprecated = online_models.iter().any(|o| o.model_id == model.id && o.deprecated);
+        let model_patches: Vec<&SaePatchSummary> = patches
+            .iter()
+            .filter(|p| p.target_model_id == model.id || (p.target_model_id.is_empty() && is_active))
+            .collect();
+
+        let mut tip = format!("ID：{}\n路径：{}", model.id, if model.path.is_empty() { "—" } else { model.path.as_str() });
+        if !model.license.is_empty() { tip.push_str(&format!("\n许可：{}", model.license)); }
+        if model.step > 0 { tip.push_str(&format!("\n检查点步数：{}", model.step)); }
+
+        let mut title_line = div().flex().flex_wrap().items_center().gap(px(6.0))
+            .child(div().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).text_color(theme.text).child(model.title().to_owned()));
+        if model.supports_dag() { title_line = title_line.child(status_badge("V2.1 DAG", BadgeTone::Info, false, theme)); }
+        if model.is_bundled() { title_line = title_line.child(status_badge("内置", BadgeTone::Neutral, false, theme)); }
+        if is_deprecated { title_line = title_line.child(status_badge("已退役", BadgeTone::Warning, false, theme)); }
+
+        let spec_ver = if !model.spec_version.trim().is_empty() {
+            model.spec_version.clone()
+        } else if model.format_version > 0 {
+            format!("{}.0", model.format_version)
+        } else {
+            "2.0".to_owned()
+        };
+
+        let mut info_col = div().flex_1().min_w_0().flex().flex_col().gap(px(3.0))
+            .child(title_line)
+            .child(mono_text(theme).text_size(px(12.0)).text_color(theme.text_muted).child(format!("{} · OMP v{spec_ver}", format_mib(model.size_bytes))));
+        if !model.compatible
+            && let Some(reason) = model.incompatibility_reason.as_deref().filter(|s| !s.is_empty())
+        {
+            info_col = info_col.child(div().pt(px(2.0)).text_size(px(11.5)).text_color(theme.error).child(reason.to_owned()));
+        }
+
+        let mid = model.id.clone();
+        let action_el = if is_active {
+            status_badge("使用中", BadgeTone::Signal, true, theme).into_any_element()
+        } else if !model.compatible || !model.valid {
+            status_badge("不兼容", BadgeTone::Error, false, theme).into_any_element()
+        } else {
+            let mut btn = button(format!("model-switch-{idx}"), if is_switching { "切换中…" } else { "切换启用" }, ButtonVariant::Secondary, theme).h(px(30.0));
+            if !online || is_switching {
+                btn = btn.opacity(0.5);
+            } else {
+                btn = btn.on_click(cx.listener(move |this, _ev, _w, cx| {
+                    cx.default_global::<ModelsViewState>().switching_model_id = Some(mid.clone());
+                    this.run_action_async(StudioAction::SwitchModel(mid.clone()), cx);
+                }));
+            }
+            btn.into_any_element()
+        };
+
+        let header = div()
+            .id(format!("local-model-head-{idx}"))
+            .w_full().min_w_0().px(px(18.0)).py(px(14.0))
+            .flex().flex_wrap().items_center().justify_between().gap(px(12.0))
+            .tooltip(text_tooltip(tip, *theme))
+            .child(info_col)
+            .child(div().flex_shrink_0().child(action_el));
+
+        let mut card = panel_surface(theme).w_full().min_w_0().overflow_hidden().flex().flex_col();
+        if is_active { card = card.border_color(theme.primary.opacity(0.45)); }
+        stack = stack.child(card.child(header).child(render_sae_well(online, model, is_active, &model_patches, theme, cx)));
+    }
+    stack
 }
