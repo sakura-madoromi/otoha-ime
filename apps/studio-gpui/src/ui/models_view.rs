@@ -1,46 +1,101 @@
 //! 控制面风格推理引擎与扩展包视图（`ModelsView`）。
 //!
-//! 遵循 `DESIGN.md` 的 CLI Proxy API 控制面轨道：
-//! - 顶部三联摘要卡（当前激活 OMP 模型 / SAE 微调补丁 / OLP·ORP 扩展包）；
-//! - OMP 本地模型卡片清单与手动切换、解除钉选、本地路径导入栏；
-//! - 下沉凹槽 `sunken_well` 承载 SAE 补丁子区（激活/停用/删除），避免卡片套卡片；
-//! - OLP 词库包与 ORP 规则包启停开关列表。
+//! 采用 OMP / OLP / ORP 三段分栏：
+//! - OMP：本地模型、每模型独立折叠 SAE 补丁、官方在线目录、已退役归档与 6 项高级解码超参；
+//! - OLP / ORP：已装包启停、上下优先级排序、卸载、在线下载与 ORP 动态参数/熔断告警。
+
+mod decoding_section;
+mod omp_online;
+mod omp_tab;
+mod packs_tab;
+
+use std::collections::BTreeMap;
 
 use gpui::{
-    Context, Div, FontWeight, IntoElement, ParentElement, StatefulInteractiveElement, Styled, div,
-    px,
+    Context, Div, Entity, FontWeight, Global, ParentElement, SharedString, Styled, div, px,
 };
 use otoha_fluent::{
-    BadgeTone, ButtonVariant, FluentTheme, IconName, button, page_header, panel_surface,
-    settings_card, settings_group, status_badge, sunken_well, toggle_switch,
+    BadgeTone, FluentTextInput, FluentTheme, SegmentOption, page_header, panel_surface,
+    segmented_control, slider_track, status_badge, sunken_well,
 };
 
-use crate::state::{ExtensionPackKind, StudioAction};
+use crate::state::ExtensionPackKind;
 use crate::ui::StudioAppShell;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum EngineTab {
+    #[default]
+    Omp,
+    Olp,
+    Orp,
+}
+
+impl EngineTab {
+    fn as_key(self) -> &'static str {
+        match self {
+            Self::Omp => "omp",
+            Self::Olp => "olp",
+            Self::Orp => "orp",
+        }
+    }
+}
+
+#[derive(Default)]
+struct ModelsViewState {
+    tab: EngineTab,
+    expanded_sae_model: Option<String>,
+    show_deprecated_models: bool,
+    decoding_expanded: bool,
+    expanded_orp_id: Option<String>,
+    sae_inputs: BTreeMap<String, Entity<FluentTextInput>>,
+}
+
+impl Global for ModelsViewState {}
 
 /// 渲染推理引擎、SAE 补丁与 OLP/ORP 扩展包视图。
 pub fn render(shell: &StudioAppShell, theme: &FluentTheme, cx: &mut Context<StudioAppShell>) -> Div {
-    let (online, active_label, pinned, models, patches, packs) = shell.controller().with_state(|s| {
+    let (
+        online,
+        active_label,
+        pinned,
+        cfg,
+        models,
+        patches,
+        packs,
+        orp_details,
+        updater_progress,
+        updater_ext,
+    ) = shell.controller().with_state(|s| {
         (
             s.snapshot.runtime_online,
             s.snapshot.active_model_label().to_owned(),
             s.snapshot.updater.pinned_model_id.clone(),
+            s.snapshot.config.clone(),
             s.snapshot.models.clone(),
             s.snapshot.sae_patches.clone(),
             s.snapshot.packs.clone(),
+            s.snapshot.orp_details.clone(),
+            s.snapshot.updater.progress.clone(),
+            s.snapshot.updater_ext.clone(),
         )
     });
 
     let active_patches = patches.iter().filter(|p| p.active).count();
+    let olp_count = packs.iter().filter(|p| p.kind == ExtensionPackKind::Lexicon).count();
+    let orp_count = packs.iter().filter(|p| p.kind == ExtensionPackKind::Rule).count();
     let enabled_packs = packs.iter().filter(|p| p.enabled).count();
 
     let summary_strip = div()
-        .w_full().min_w_0().flex().gap(px(12.0))
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_wrap()
+        .gap(px(12.0))
         .child(summary_tile(
             "当前激活模型",
             if online { "在线" } else { "离线" },
             &active_label,
-            if pinned.is_some() { "已手动钉选（不自动覆盖）" } else { "随目录自动追新" },
+            if pinned.is_some() { "已手动钉选" } else { "随目录自动追新" },
             if online { BadgeTone::Signal } else { BadgeTone::Error },
             theme,
         ))
@@ -48,7 +103,7 @@ pub fn render(shell: &StudioAppShell, theme: &FluentTheme, cx: &mut Context<Stud
             "SAE 微调补丁",
             if active_patches > 0 { "已挂载" } else { "未挂载" },
             &format!("{active_patches} / {}", patches.len()),
-            "叠加挂载于激活模型，支持热切换",
+            "按基础模型独立绑定与热切换",
             BadgeTone::Primary,
             theme,
         ))
@@ -56,246 +111,133 @@ pub fn render(shell: &StudioAppShell, theme: &FluentTheme, cx: &mut Context<Stud
             "扩展词库与规则包",
             if enabled_packs > 0 { "已启用" } else { "未启用" },
             &format!("{enabled_packs} / {}", packs.len()),
-            "OLP 词库包与 ORP 规则包热启停",
+            &format!("OLP {olp_count} · ORP {orp_count}"),
             BadgeTone::Info,
             theme,
         ));
 
-    // 本地导入栏
-    let import_bar = panel_surface(theme)
-        .w_full().min_w_0().p(px(14.0)).flex().items_center().gap(px(10.0))
-        .child(div().flex_1().min_w_0().child(shell.model_import_input().clone()))
-        .child(
-            button("models-import-btn", "导入本地包", ButtonVariant::Secondary, theme).on_click(
-                cx.listener(move |this, _ev, _w, cx| {
-                    if !online {
-                        return;
-                    }
-                    let path = this.model_import_input().read(cx).text().trim().to_owned();
-                    if path.is_empty() {
-                        return;
-                    }
-                    this.controller().dispatch(StudioAction::ImportLocalAsset(path));
-                    this.model_import_input().update(cx, |i, cx| i.set_text("", cx));
-                    cx.notify();
-                }),
-            ),
-        );
-
-    // OMP 本地模型卡片清单
-    let mut model_cards = div().w_full().flex().flex_col().gap(px(10.0));
-    if models.is_empty() {
-        model_cards = model_cards.child(
-            panel_surface(theme)
-                .w_full()
-                .p(px(16.0))
-                .text_size(px(12.5))
-                .text_color(theme.text_muted)
-                .child("尚未发现本地 OMP 模型包，可通过上方导入本地文件或前往「检查更新」下载。"),
-        );
-    } else {
-        for (idx, model) in models.iter().enumerate() {
-            let mid = model.id.clone();
-            let is_pinned = pinned.as_deref() == Some(model.id.as_str());
-            let mut badges = div().flex().items_center().gap(px(6.0));
-            if model.active {
-                badges = badges.child(status_badge("使用中", BadgeTone::Signal, true, theme));
-            }
-            if is_pinned {
-                badges = badges.child(status_badge("已钉选", BadgeTone::Warning, false, theme));
-            }
-            if !model.valid || !model.compatible {
-                badges = badges.child(status_badge("不兼容", BadgeTone::Error, false, theme));
-            }
-
-            let mut actions = div().flex_shrink_0().flex().items_center().gap(px(8.0));
-            if is_pinned {
-                actions = actions.child(
-                    button(format!("model-unpin-{idx}"), "取消钉选", ButtonVariant::Ghost, theme)
-                        .on_click(cx.listener(|this, _ev, _w, cx| {
-                            this.controller().dispatch(StudioAction::UnpinModel);
-                            cx.notify();
-                        })),
-                );
-            }
-            if !model.active && model.valid && model.compatible {
-                actions = actions.child(
-                    button(format!("model-switch-{idx}"), "切换使用", ButtonVariant::Primary, theme)
-                        .on_click(cx.listener(move |this, _ev, _w, cx| {
-                            if online {
-                                this.controller().dispatch(StudioAction::SwitchModel(mid.clone()));
-                                cx.notify();
-                            }
-                        })),
-                );
-            }
-
-            let mut card = panel_surface(theme)
-                .w_full().min_w_0().p(px(16.0)).flex().flex_col().gap(px(12.0))
-                .child(
-                    div().w_full().min_w_0().flex().items_center().justify_between().gap(px(12.0))
-                        .child(
-                            div().flex_1().min_w_0().flex().flex_wrap().items_center().gap(px(8.0))
-                                .child(
-                                    div().min_w_0().truncate().text_size(px(13.5))
-                                        .font_weight(FontWeight::SEMIBOLD).text_color(theme.text)
-                                        .child(model.id.clone()),
-                                )
-                                .child(badges),
-                        )
-                        .child(actions),
-                );
-
-            // 激活模型卡片下方嵌入凹槽 SAE 补丁列表（遵循禁止卡片套卡片）。
-            if model.active {
-                card = card.child(render_sae_well(online, &patches, theme, cx));
-            }
-            model_cards = model_cards.child(card);
-        }
-    }
-
-    // OLP / ORP 扩展包开关列表
-    let pack_rows = packs
-        .into_iter()
-        .enumerate()
-        .map(|(idx, pack)| {
-            let pid = pack.id.clone();
-            let next_enabled = !pack.enabled;
-            let kind_tag = match pack.kind {
-                ExtensionPackKind::Lexicon => "OLP 词库包",
-                ExtensionPackKind::Rule => "ORP 规则包",
-            };
-            settings_card(
-                Some(if pack.kind == ExtensionPackKind::Lexicon {
-                    IconName::BookOpen
-                } else {
-                    IconName::Zap
-                }),
-                pack.name,
-                Some(format!("{kind_tag} · v{} · {} 条", pack.version, pack.entry_count).into()),
-                toggle_switch(format!("pack-toggle-{idx}"), pack.enabled, !online, theme)
-                    .on_click(cx.listener(move |this, _ev, _w, cx| {
-                        if online {
-                            this.controller().dispatch(StudioAction::TogglePack {
-                                id: pid.clone(),
-                                enabled: next_enabled,
-                            });
-                            cx.notify();
-                        }
-                    }))
-                    .into_any_element(),
-                None,
-                theme,
-            )
-            .into_any_element()
-        })
-        .collect();
-
-    let packs_group = settings_group(
-        "OLP 词库包与 ORP 规则包",
-        Some("控制领域词库与智能标点/日期宏扩展包的启用状态".into()),
-        None,
-        pack_rows,
+    let cur_tab = cx.default_global::<ModelsViewState>().tab;
+    let tab_opts = [
+        SegmentOption::new("omp", format!("OMP 模型包 ({})", models.len())),
+        SegmentOption::new("olp", format!("OLP 词库包 ({olp_count})")),
+        SegmentOption::new("orp", format!("ORP 规则包 ({orp_count})")),
+    ];
+    let shell_tab = cx.entity().clone();
+    let tab_bar = segmented_control(
+        "models-engine-tab",
+        &tab_opts,
+        cur_tab.as_key(),
         theme,
+        move |id: SharedString, _w, cx| {
+            let next = match id.as_ref() {
+                "olp" => EngineTab::Olp,
+                "orp" => EngineTab::Orp,
+                _ => EngineTab::Omp,
+            };
+            cx.default_global::<ModelsViewState>().tab = next;
+            shell_tab.update(cx, |_s, cx| cx.notify());
+        },
     );
 
-    div()
+    let mut page = div()
         .w_full()
+        .min_w_0()
         .flex()
         .flex_col()
-        .gap(px(20.0))
+        .gap(px(18.0))
         .child(page_header(
             "推理引擎",
-            Some("管理本地离线 OMP 模型包、SAE 微调补丁以及 OLP/ORP 扩展资源".into()),
+            Some("管理本地离线 OMP 模型包、按模型 SAE 补丁、高级解码超参与 OLP/ORP 扩展资源".into()),
             None,
             None,
             theme,
         ))
-        .child(summary_strip)
-        .child(import_bar)
-        .child(model_cards)
-        .child(packs_group)
-}
+        .child(summary_strip);
 
-fn render_sae_well(
-    online: bool,
-    patches: &[crate::state::SaePatchSummary],
-    theme: &FluentTheme,
-    cx: &mut Context<StudioAppShell>,
-) -> Div {
-    let mut well = sunken_well(theme).w_full().min_w_0().flex().flex_col().gap(px(8.0)).child(
-        div()
-            .text_size(px(11.5))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(theme.text_secondary)
-            .child("SAE 微调补丁（热挂载）"),
-    );
-
-    if patches.is_empty() {
-        return well.child(
-            div()
-                .text_size(px(12.0))
-                .text_color(theme.text_muted)
-                .child("暂无已导入的 SAE 补丁，可在上方输入 .sae 文件路径导入。"),
-        );
-    }
-
-    for (idx, patch) in patches.iter().enumerate() {
-        let pid_toggle = patch.id.clone();
-        let pid_remove = patch.id.clone();
-        let active = patch.active;
-        well = well.child(
-            div().w_full().min_w_0().flex().items_center().justify_between().gap(px(10.0))
+    if let Some(progress) = updater_progress {
+        page = page.child(
+            sunken_well(theme)
+                .w_full()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
                 .child(
-                    div().flex_1().min_w_0().flex().flex_wrap().items_center().gap(px(8.0))
-                        .child(div().min_w_0().truncate().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(theme.text).child(patch.name.clone()))
-                        .child(status_badge(patch.size_label.clone(), BadgeTone::Neutral, false, theme))
-                        .child(status_badge(
-                            if active { "已挂载" } else { "未启用" },
-                            if active { BadgeTone::Signal } else { BadgeTone::Neutral },
-                            active,
-                            theme,
-                        )),
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(div().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(theme.text).child(progress.stage))
+                        .child(div().text_size(px(11.5)).text_color(theme.text_muted).child(progress.detail)),
                 )
-                .child(
-                    div().flex_shrink_0().flex().items_center().gap(px(6.0))
-                        .child(
-                            button(format!("sae-toggle-{idx}"), if active { "停用" } else { "激活" }, ButtonVariant::Secondary, theme)
-                                .h(px(26.0))
-                                .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                    if online {
-                                        let act = if active {
-                                            StudioAction::DeactivateSaePatch(pid_toggle.clone())
-                                        } else {
-                                            StudioAction::ActivateSaePatch(pid_toggle.clone())
-                                        };
-                                        this.controller().dispatch(act);
-                                        cx.notify();
-                                    }
-                                })),
-                        )
-                        .child(
-                            button(format!("sae-del-{idx}"), "删除", ButtonVariant::Ghost, theme)
-                                .h(px(26.0))
-                                .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                    if online {
-                                        this.controller().dispatch(StudioAction::RemoveSaePatch(pid_remove.clone()));
-                                        cx.notify();
-                                    }
-                                })),
-                        ),
-                ),
+                .child(div().flex_shrink_0().child(slider_track(progress.ratio, theme))),
         );
     }
 
-    well
+    let body = match cur_tab {
+        EngineTab::Omp => omp_tab::render_omp_tab(
+            shell,
+            omp_tab::OmpTabCtx {
+                online,
+                pinned: pinned.as_deref(),
+                models: &models,
+                patches: &patches,
+                online_models: &updater_ext.online_models,
+            },
+            theme,
+            cx,
+        )
+        .child(decoding_section::render_decoding_section(online, &cfg, theme, cx)),
+        EngineTab::Olp => packs_tab::render_packs_tab(
+            ExtensionPackKind::Lexicon,
+            online,
+            &packs,
+            &orp_details,
+            &updater_ext.online_lexicons,
+            theme,
+            cx,
+        ),
+        EngineTab::Orp => packs_tab::render_packs_tab(
+            ExtensionPackKind::Rule,
+            online,
+            &packs,
+            &orp_details,
+            &updater_ext.online_rules,
+            theme,
+            cx,
+        ),
+    };
+
+    page.child(tab_bar).child(body)
 }
 
-fn summary_tile(label: &str, badge: &str, figure: &str, sub: &str, tone: BadgeTone, theme: &FluentTheme) -> Div {
+fn summary_tile(
+    label: &str,
+    badge: &str,
+    figure: &str,
+    sub: &str,
+    tone: BadgeTone,
+    theme: &FluentTheme,
+) -> Div {
     panel_surface(theme)
-        .flex_1().min_w_0().px(px(16.0)).py(px(14.0)).flex().flex_col().gap(px(6.0))
+        .flex_1()
+        .min_w(px(200.0))
+        .px(px(16.0))
+        .py(px(14.0))
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
         .child(
-            div().w_full().min_w_0().flex().items_center().justify_between().gap(px(8.0))
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
                 .child(div().min_w_0().truncate().text_size(px(12.0)).font_weight(FontWeight::MEDIUM).text_color(theme.text_secondary).child(label.to_owned()))
                 .child(status_badge(badge.to_owned(), tone, true, theme)),
         )

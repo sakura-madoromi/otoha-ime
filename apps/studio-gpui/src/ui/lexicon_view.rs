@@ -1,81 +1,179 @@
 //! Magpie 风格词库与短语管理视图（`LexiconView`）。
 //!
-//! 遵循 `DESIGN.md` 的 Magpie 设置轨道：
-//! - 顶部 `segmented_control` 在「自定义短语」与「自学习短语」之间切换；
-//! - 使用纯 `gpui` `FluentTextInput` 实现实时关键词过滤与行内新增自定义短语；
-//! - 支持单条删除 / 遗忘以及「清空全部自学习短语」的就地二次确认。
+//! 三段分栏：「自定义短语 / 内置工具 / 自学习短语」。
+
+mod learned_tab;
+mod phrase_editor;
+mod phrases_tab;
+mod tools_tab;
 
 use gpui::{
-    Context, Div, FontWeight, ParentElement, SharedString, StatefulInteractiveElement, Styled, div,
-    px,
+    Context, Div, Entity, Global, ParentElement, SharedString, Styled, div, px,
 };
 use otoha_fluent::{
-    BadgeTone, ButtonVariant, FluentTheme, SegmentOption, button, page_header, panel_surface,
-    segmented_control, status_badge, sunken_well,
+    FluentTextInput, FluentTheme, SegmentOption, page_header, segmented_control,
 };
 
-use crate::state::{LexiconTab, StudioAction};
+use crate::state::LexiconTab;
 use crate::ui::StudioAppShell;
 
-/// 渲染自定义短语与本地自学习词条管理页。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum LocalLexiconTab {
+    #[default]
+    Phrases,
+    Tools,
+    Learned,
+}
+
+impl LocalLexiconTab {
+    fn as_key(self) -> &'static str {
+        match self {
+            Self::Phrases => "phrases",
+            Self::Tools => "tools",
+            Self::Learned => "learned",
+        }
+    }
+}
+
+#[derive(Default)]
+struct LexiconViewState {
+    tab: Option<LocalLexiconTab>,
+    scheme_filter: String,
+    batch_import_open: bool,
+    lexicon_info_open: bool,
+    editing_idx: Option<usize>,
+    batch_input: Option<Entity<FluentTextInput>>,
+    edit_code_input: Option<Entity<FluentTextInput>>,
+    edit_text_input: Option<Entity<FluentTextInput>>,
+    edit_weight_input: Option<Entity<FluentTextInput>>,
+    edit_scheme_input: Option<Entity<FluentTextInput>>,
+}
+
+impl Global for LexiconViewState {}
+
+/// 渲染自定义短语、9 项内置快捷工具与自学习词条管理页。
 pub fn render(shell: &StudioAppShell, theme: &FluentTheme, cx: &mut Context<StudioAppShell>) -> Div {
-    let (online, tab, filter_raw, confirm_clear, user_phrases, learned_phrases) =
-        shell.controller().with_state(|s| {
-            (
-                s.snapshot.runtime_online,
-                s.lexicon_tab,
-                s.lexicon_filter.clone(),
-                s.confirm_clear_learned,
-                s.snapshot.user_phrases.clone(),
-                s.snapshot.learned_phrases.clone(),
-            )
-        });
+    let (
+        online,
+        legacy_tab,
+        filter_raw,
+        confirm_clear,
+        phrases_full,
+        legacy_phrases,
+        learned_phrases,
+        tools,
+        lex_info,
+        learning_status,
+        privacy_mode,
+    ) = shell.controller().with_state(|s| {
+        (
+            s.snapshot.runtime_online,
+            s.lexicon_tab,
+            s.lexicon_filter.clone(),
+            s.confirm_clear_learned,
+            s.snapshot.user_phrases_full.clone(),
+            s.snapshot.user_phrases.clone(),
+            s.snapshot.learned_phrases.clone(),
+            s.snapshot.config.extended.tools_enabled.clone(),
+            s.snapshot.lexicon_info.clone(),
+            s.snapshot.learning_status.clone(),
+            s.snapshot.config.privacy_mode,
+        )
+    });
+
+    // 若后端仅填充旧版 `user_phrases`，自动升格展示。
+    let effective_phrases: Vec<crate::state::FullUserPhraseEntry> = if !phrases_full.is_empty() {
+        phrases_full
+    } else {
+        legacy_phrases
+            .into_iter()
+            .map(|p| crate::state::FullUserPhraseEntry {
+                id: String::new(),
+                code: p.code,
+                text: p.text,
+                weight: p.weight as i32,
+                scheme_filter: String::new(),
+                enabled: true,
+            })
+            .collect()
+    };
 
     let live_query = shell.lexicon_filter_input().read(cx).text().trim().to_lowercase();
-    let query = if live_query.is_empty() { filter_raw.trim().to_lowercase() } else { live_query };
+    let query = if live_query.is_empty() {
+        filter_raw.trim().to_lowercase()
+    } else {
+        live_query
+    };
+
+    let cur_tab = cx
+        .default_global::<LexiconViewState>()
+        .tab
+        .unwrap_or(match legacy_tab {
+            LexiconTab::UserPhrases => LocalLexiconTab::Phrases,
+            LexiconTab::LearnedPhrases => LocalLexiconTab::Learned,
+        });
 
     let tab_options = [
-        SegmentOption::new("user", format!("自定义短语 ({})", user_phrases.len())),
+        SegmentOption::new("phrases", format!("自定义短语 ({})", effective_phrases.len())),
+        SegmentOption::new("tools", "内置工具 (9)"),
         SegmentOption::new("learned", format!("自学习短语 ({})", learned_phrases.len())),
     ];
-    let selected_tab = match tab {
-        LexiconTab::UserPhrases => "user",
-        LexiconTab::LearnedPhrases => "learned",
-    };
     let shell_tab = cx.entity().clone();
 
     let toolbar = div()
-        .w_full().min_w_0().flex().flex_wrap().items_center().justify_between().gap(px(12.0))
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(px(12.0))
         .child(segmented_control(
-            "lexicon-tab",
+            "lexicon-tab-v3",
             &tab_options,
-            selected_tab,
+            cur_tab.as_key(),
             theme,
             move |id: SharedString, _w, cx| {
-                let next = if id.as_ref() == "learned" {
-                    LexiconTab::LearnedPhrases
-                } else {
-                    LexiconTab::UserPhrases
+                let next = match id.as_ref() {
+                    "tools" => LocalLexiconTab::Tools,
+                    "learned" => LocalLexiconTab::Learned,
+                    _ => LocalLexiconTab::Phrases,
                 };
+                cx.default_global::<LexiconViewState>().tab = Some(next);
                 shell_tab.update(cx, |s, cx| {
-                    s.controller().set_lexicon_tab(next);
+                    if next == LocalLexiconTab::Phrases {
+                        s.controller().set_lexicon_tab(LexiconTab::UserPhrases);
+                    } else if next == LocalLexiconTab::Learned {
+                        s.controller().set_lexicon_tab(LexiconTab::LearnedPhrases);
+                    }
                     cx.notify();
                 });
             },
         ))
         .child(
-            div().flex_1().min_w(px(200.0)).max_w(px(300.0)).child(shell.lexicon_filter_input().clone()),
+            div()
+                .flex_1()
+                .min_w(px(200.0))
+                .max_w(px(300.0))
+                .child(shell.lexicon_filter_input().clone()),
         );
 
-    let body = match tab {
-        LexiconTab::UserPhrases => {
-            render_user_phrases_panel(shell, online, &query, &user_phrases, theme, cx)
+    let body = match cur_tab {
+        LocalLexiconTab::Phrases => {
+            phrases_tab::render_phrases_tab(shell, online, &query, &effective_phrases, theme, cx)
         }
-        LexiconTab::LearnedPhrases => render_learned_phrases_panel(
-            online,
-            &query,
-            confirm_clear,
-            &learned_phrases,
+        LocalLexiconTab::Tools => {
+            tools_tab::render_tools_tab(online, &tools, lex_info.as_ref(), theme, cx)
+        }
+        LocalLexiconTab::Learned => learned_tab::render_learned_tab(
+            learned_tab::LearnedTabCtx {
+                online,
+                privacy_mode,
+                query: &query,
+                confirm_clear,
+                learning_status: learning_status.as_ref(),
+                phrases: &learned_phrases,
+            },
             theme,
             cx,
         ),
@@ -83,205 +181,17 @@ pub fn render(shell: &StudioAppShell, theme: &FluentTheme, cx: &mut Context<Stud
 
     div()
         .w_full()
+        .min_w_0()
         .flex()
         .flex_col()
         .gap(px(18.0))
         .child(page_header(
             "词库与短语",
-            Some("管理自定义快捷展开短语与本地隐私可控的自学习词条".into()),
+            Some("管理自定义快捷短语、9 项内置实用工具与隐私可控的本地自学习词库".into()),
             None,
             None,
             theme,
         ))
         .child(toolbar)
         .child(body)
-}
-
-fn render_user_phrases_panel(
-    shell: &StudioAppShell,
-    online: bool,
-    query: &str,
-    phrases: &[crate::state::UserPhraseEntry],
-    theme: &FluentTheme,
-    cx: &mut Context<StudioAppShell>,
-) -> Div {
-    let add_bar = panel_surface(theme)
-        .w_full().min_w_0().p(px(14.0)).flex().flex_wrap().items_center().gap(px(8.0))
-        .child(div().w(px(140.0)).flex_shrink_0().child(shell.phrase_code_input().clone()))
-        .child(div().flex_1().min_w(px(180.0)).child(shell.phrase_text_input().clone()))
-        .child(
-            button("lexicon-add-phrase", "新增短语", ButtonVariant::Primary, theme).on_click(
-                cx.listener(move |this, _ev, _w, cx| {
-                    if !online {
-                        return;
-                    }
-                    let code = this.phrase_code_input().read(cx).text().trim().to_owned();
-                    let text = this.phrase_text_input().read(cx).text().trim().to_owned();
-                    if code.is_empty() || text.is_empty() {
-                        return;
-                    }
-                    this.controller().dispatch(StudioAction::AddUserPhrase { code, text });
-                    this.phrase_code_input().update(cx, |i, cx| i.set_text("", cx));
-                    this.phrase_text_input().update(cx, |i, cx| i.set_text("", cx));
-                    cx.notify();
-                }),
-            ),
-        );
-
-    let filtered: Vec<_> = phrases
-        .iter()
-        .filter(|p| {
-            query.is_empty()
-                || p.code.to_lowercase().contains(query)
-                || p.text.to_lowercase().contains(query)
-        })
-        .collect();
-
-    let mut list = sunken_well(theme).flex().flex_col().gap(px(8.0));
-    if filtered.is_empty() {
-        list = list.child(
-            div()
-                .text_size(px(12.5))
-                .text_color(theme.text_muted)
-                .child("未找到匹配的自定义短语。"),
-        );
-    } else {
-        for (idx, entry) in filtered.into_iter().enumerate() {
-            let code_del = entry.code.clone();
-            let text_del = entry.text.clone();
-            list = list.child(
-                div().w_full().min_w_0().flex().items_center().justify_between().gap(px(12.0))
-                    .child(
-                        div().flex_1().min_w_0().flex().items_center().gap(px(10.0))
-                            .child(status_badge(entry.code.clone(), BadgeTone::Primary, false, theme))
-                            .child(div().flex_1().min_w_0().text_size(px(13.0)).text_color(theme.text).child(entry.text.clone())),
-                    )
-                    .child(
-                        button(format!("lex-del-user-{idx}"), "删除", ButtonVariant::Ghost, theme)
-                            .h(px(26.0))
-                            .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                if online {
-                                    this.controller().dispatch(StudioAction::RemoveUserPhrase {
-                                        code: code_del.clone(),
-                                        text: text_del.clone(),
-                                    });
-                                    cx.notify();
-                                }
-                            })),
-                    ),
-            );
-        }
-    }
-
-    div()
-        .w_full()
-        .flex()
-        .flex_col()
-        .gap(px(12.0))
-        .child(add_bar)
-        .child(panel_surface(theme).w_full().p(px(14.0)).child(list))
-}
-
-fn render_learned_phrases_panel(
-    online: bool,
-    query: &str,
-    confirm_clear: bool,
-    phrases: &[crate::state::LearnedPhraseEntry],
-    theme: &FluentTheme,
-    cx: &mut Context<StudioAppShell>,
-) -> Div {
-    let has_phrases = !phrases.is_empty();
-    let clear_controls = if confirm_clear {
-        div()
-            .flex()
-            .items_center()
-            .gap(px(8.0))
-            .child(
-                button("lex-clear-cancel", "取消", ButtonVariant::Ghost, theme).on_click(
-                    cx.listener(|this, _ev, _w, cx| {
-                        this.controller().set_confirm_clear_learned(false);
-                        cx.notify();
-                    }),
-                ),
-            )
-            .child(
-                button("lex-clear-confirm", "确认清空全部自学习", ButtonVariant::Danger, theme)
-                    .on_click(cx.listener(move |this, _ev, _w, cx| {
-                        if online {
-                            this.controller().dispatch(StudioAction::ClearLearnedPhrases);
-                            cx.notify();
-                        }
-                    })),
-            )
-    } else {
-        div().child(
-            button("lex-clear-ask", "清空全部自学习", ButtonVariant::Danger, theme).on_click(
-                cx.listener(move |this, _ev, _w, cx| {
-                    if online && has_phrases {
-                        this.controller().set_confirm_clear_learned(true);
-                        cx.notify();
-                    }
-                }),
-            ),
-        )
-    };
-
-    let filtered: Vec<_> = phrases
-        .iter()
-        .filter(|p| {
-            query.is_empty()
-                || p.pinyin.to_lowercase().contains(query)
-                || p.text.to_lowercase().contains(query)
-        })
-        .collect();
-
-    let mut list = sunken_well(theme).flex().flex_col().gap(px(8.0));
-    if filtered.is_empty() {
-        list = list.child(
-            div()
-                .text_size(px(12.5))
-                .text_color(theme.text_muted)
-                .child("暂无自学习词条（开启隐私无痕 ZDR 时不会记录新词条）。"),
-        );
-    } else {
-        for (idx, entry) in filtered.into_iter().enumerate() {
-            let text_forget = entry.text.clone();
-            list = list.child(
-                div().w_full().min_w_0().flex().items_center().justify_between().gap(px(12.0))
-                    .child(
-                        div().flex_1().min_w_0().flex().flex_wrap().items_center().gap(px(8.0))
-                            .child(div().min_w_0().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(theme.text).child(entry.text.clone()))
-                            .child(status_badge(entry.pinyin.clone(), BadgeTone::Neutral, false, theme))
-                            .child(div().text_size(px(11.5)).text_color(theme.text_muted).child(format!("{} 次 · {}", entry.freq, entry.last_used))),
-                    )
-                    .child(
-                        button(format!("lex-forget-{idx}"), "遗忘", ButtonVariant::Ghost, theme)
-                            .h(px(26.0))
-                            .on_click(cx.listener(move |this, _ev, _w, cx| {
-                                if online {
-                                    this.controller()
-                                        .dispatch(StudioAction::ForgetLearnedPhrase(text_forget.clone()));
-                                    cx.notify();
-                                }
-                            })),
-                    ),
-            );
-        }
-    }
-
-    panel_surface(theme)
-        .w_full()
-        .p(px(16.0))
-        .flex()
-        .flex_col()
-        .gap(px(12.0))
-        .child(
-            div().w_full().min_w_0().flex().flex_wrap().items_center().justify_between().gap(px(10.0))
-                .child(
-                    div().flex_1().min_w_0().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).text_color(theme.text)
-                        .child("本地自学习词条（仅存于本机 SQLite）"),
-                )
-                .child(clear_controls.flex_shrink_0()),
-        )
-        .child(list)
 }
