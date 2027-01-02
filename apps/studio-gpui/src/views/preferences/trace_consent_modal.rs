@@ -16,7 +16,7 @@ use otoha_fluent_widgets::{
 use crate::data::{
     StudioActionExt, TRACE_CONSENT_MANIFEST_VERSION, TraceKeyInfo, format_fingerprint_grouped,
 };
-use crate::shell::StudioAppShell;
+use crate::shell::{StudioAppShell, lock_overlay_scroll};
 
 use super::state::PreferencesViewState;
 use super::trace_actions::{
@@ -175,7 +175,7 @@ pub(super) fn render_trace_consent_modal(
         .into_any_element();
 
     let entity = cx.entity().clone();
-    modal_dialog_with_options(
+    lock_overlay_scroll(modal_dialog_with_options(
         "pref-trace-consent-modal",
         "高危开发者功能：开启本地 OpenPGP 加密输入诊断语料采集",
         Some(subtitle.into()),
@@ -195,7 +195,7 @@ pub(super) fn render_trace_consent_modal(
                 }
             });
         },
-    )
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -11,7 +11,7 @@ use otoha_fluent_widgets::{
 
 use crate::data::StudioActionExt;
 use crate::data::prefs::StudioUiPrefs;
-use crate::shell::StudioAppShell;
+use crate::shell::{StudioAppShell, lock_overlay_scroll};
 
 use super::state::PreferencesViewState;
 
@@ -170,7 +170,7 @@ pub(super) fn render_clear_learning_modal(
         .into_any_element();
 
     let entity = cx.entity().clone();
-    modal_dialog_with_options(
+    lock_overlay_scroll(modal_dialog_with_options(
         "pref-clear-learning-modal",
         "确认清除全部个人学习记录",
         None,
@@ -184,5 +184,5 @@ pub(super) fn render_clear_learning_modal(
                 cx.notify();
             });
         },
-    )
+    ))
 }

@@ -13,16 +13,15 @@ mod phrases_tab;
 mod tools_tab;
 
 use gpui::{
-    AnyElement, AnyView, App, AppContext, AvailableSpace, Bounds, Context, Div, Element, ElementId,
-    Entity, Global, GlobalElementId, InspectorElementId, IntoElement, LayoutId, ParentElement,
-    Pixels, Render, SharedString, Style, Styled, Window, div, point, px, size,
+    AnyView, App, AppContext, Context, Div, Entity, Global, IntoElement, ParentElement, Render,
+    SharedString, Styled, Window, div, px,
 };
 use otoha_fluent_widgets::{
     FluentTextInput, FluentTheme, SegmentOption, ThemeMode, page_header, segmented_control,
 };
 
 use crate::data::{FullUserPhraseEntry, LexiconTab};
-use crate::shell::StudioAppShell;
+use crate::shell::{StudioAppShell, viewport_modal_overlay};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(super) enum LexiconSection {
@@ -172,7 +171,7 @@ pub fn render(shell: &StudioAppShell, theme: &FluentTheme, cx: &mut Context<Stud
 
     if clear_open {
         let modal = clear_modal::render_clear_learning_modal(snap.runtime_online, theme, cx);
-        page = page.child(FullWindowOverlay::new(modal.into_any_element()));
+        page = page.child(viewport_modal_overlay(modal));
     } else if import_open {
         let modal = phrase_editor::render_import_modal(
             snap.runtime_online,
@@ -180,7 +179,7 @@ pub fn render(shell: &StudioAppShell, theme: &FluentTheme, cx: &mut Context<Stud
             theme,
             cx,
         );
-        page = page.child(FullWindowOverlay::new(modal.into_any_element()));
+        page = page.child(viewport_modal_overlay(modal));
     }
 
     page
@@ -216,72 +215,6 @@ fn sync_lexicon_input_themes(theme: FluentTheme, cx: &mut Context<StudioAppShell
     for entity in entities {
         entity.update(cx, |i, cx| i.set_theme(theme, cx));
     }
-}
-
-/// 在全窗口视口坐标系 `(0, 0)` 上延迟绘制模态弹窗，不受外层滚动容器裁切影响。
-struct FullWindowOverlay {
-    child: Option<AnyElement>,
-}
-
-impl FullWindowOverlay {
-    fn new(child: AnyElement) -> Self {
-        Self { child: Some(child) }
-    }
-}
-
-impl Element for FullWindowOverlay {
-    type RequestLayoutState = ();
-    type PrepaintState = ();
-
-    fn id(&self) -> Option<ElementId> { None }
-    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> { None }
-
-    fn request_layout(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> (LayoutId, ()) {
-        let lid = window.request_layout(
-            Style { size: size(px(0.0).into(), px(0.0).into()), ..Default::default() },
-            [],
-            cx,
-        );
-        (lid, ())
-    }
-
-    fn prepaint(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        _: Bounds<Pixels>,
-        _: &mut (),
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        if let Some(child) = self.child.take() {
-            let vp = window.viewport_size();
-            let mut root = div().w(vp.width).h(vp.height).relative().child(child).into_any_element();
-            root.layout_as_root(
-                size(AvailableSpace::Definite(vp.width), AvailableSpace::Definite(vp.height)),
-                window,
-                cx,
-            );
-            window.defer_draw(root, point(px(0.0), px(0.0)), 10, None);
-        }
-    }
-
-    fn paint(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&InspectorElementId>,
-        _: Bounds<Pixels>,
-        _: &mut (),
-        _: &mut (),
-        _: &mut Window,
-        _: &mut App,
-    ) {}
 }
 
 struct LexTooltip {

@@ -16,7 +16,7 @@ use crate::data::{
     rasterize_share_card_png, share_card_filename, write_unique_share_card,
 };
 use crate::platform::default_host;
-use crate::shell::StudioAppShell;
+use crate::shell::{StudioAppShell, lock_overlay_scroll};
 use crate::views::dashboard::share_card_controls::{ShareControlsView, render_controls_column};
 use crate::views::dashboard::state::{
     ShareFeedbackTone, cached_share_preview, current_share_options, ensure_signature_input,
@@ -93,7 +93,7 @@ pub(super) fn render(
         .into_any_element();
 
     let shell_close = cx.entity().clone();
-    modal_dialog_with_options(
+    lock_overlay_scroll(modal_dialog_with_options(
         "dash-share-card-modal",
         "生成本地打字统计分享图",
         Some("仅聚合本机零明文统计数值，绝不包含任何汉字、拼音或应用原文".into()),
@@ -108,7 +108,7 @@ pub(super) fn render(
             update_ui_state(cx, |st| st.share_open = false);
             shell_close.update(cx, |_s, cx| cx.notify());
         },
-    )
+    ))
 }
 
 fn render_preview_stage(

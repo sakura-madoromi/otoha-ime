@@ -11,7 +11,7 @@ use otoha_fluent_widgets::{
 
 use super::LexiconViewState;
 use crate::data::{FullUserPhraseEntry, StudioActionExt, validate_user_phrase};
-use crate::shell::StudioAppShell;
+use crate::shell::{StudioAppShell, lock_overlay_scroll};
 
 /// 全部 10 项生效方案过滤选项（`all` + 9 套拼音方案）。
 pub(super) const SCHEME_FILTER_OPTIONS: &[(&str, &str)] = &[
@@ -307,7 +307,7 @@ pub(super) fn render_import_modal(
         .into_any_element();
 
     let shell_close = cx.entity().clone();
-    modal_dialog_with_options(
+    lock_overlay_scroll(modal_dialog_with_options(
         "lex-import-modal",
         "批量导入自定义短语（Rime / 搜狗格式）",
         Some("支持 Tab 分隔（短语<Tab>编码<Tab>权重）与搜狗格式（编码,序号=短语）".into()),
@@ -319,7 +319,7 @@ pub(super) fn render_import_modal(
             cx.default_global::<LexiconViewState>().import_modal_open = false;
             shell_close.update(cx, |_s, cx| cx.notify());
         },
-    )
+    ))
 }
 
 fn ensure_import_line_input(

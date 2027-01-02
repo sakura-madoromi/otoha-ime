@@ -14,7 +14,7 @@ use otoha_fluent_widgets::{
 
 use super::LexiconViewState;
 use crate::data::StudioActionExt;
-use crate::shell::StudioAppShell;
+use crate::shell::{StudioAppShell, lock_overlay_scroll};
 
 pub(super) fn render_clear_learning_modal(
     online: bool,
@@ -128,7 +128,7 @@ pub(super) fn render_clear_learning_modal(
         .into_any_element();
 
     let shell_close = cx.entity().clone();
-    modal_dialog_with_options(
+    lock_overlay_scroll(modal_dialog_with_options(
         "lex-clear-learning-modal",
         "确认清除全部个人学习记录",
         None,
@@ -140,5 +140,5 @@ pub(super) fn render_clear_learning_modal(
             cx.default_global::<LexiconViewState>().clear_modal_open = false;
             shell_close.update(cx, |_s, cx| cx.notify());
         },
-    )
+    ))
 }

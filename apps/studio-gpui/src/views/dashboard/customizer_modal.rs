@@ -18,7 +18,7 @@ use crate::data::{
     DashboardPresetId, WIDGET_CATALOG, WidgetLayoutItem, build_dashboard_preset,
     detect_dashboard_preset, normalize_layout, set_widget_enabled, set_widget_span,
 };
-use crate::shell::StudioAppShell;
+use crate::shell::{StudioAppShell, lock_overlay_scroll};
 use crate::views::dashboard::state::{update_ui_state, with_ui_state};
 
 const CATEGORIES: [(&str, &str); 3] = [
@@ -274,7 +274,7 @@ pub(super) fn render(
         }))
         .into_any_element();
 
-    modal_dialog_with_options(
+    lock_overlay_scroll(modal_dialog_with_options(
         "dash-customizer-modal",
         "自定义统计模块（共 12 项）",
         Some("按分组独立开关卡片、调节 12 列网格栏宽或一键应用预设布局".into()),
@@ -289,7 +289,7 @@ pub(super) fn render(
             update_ui_state(cx, |st| st.customizer_open = false);
             shell_close.update(cx, |_s, cx| cx.notify());
         },
-    )
+    ))
 }
 
 fn span_label(span: u8) -> &'static str {

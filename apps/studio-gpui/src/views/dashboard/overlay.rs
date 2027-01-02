@@ -1,12 +1,9 @@
 //! 仪表板通用排版辅助（千分位格式化、颜色插值、9 项动态副标题）与全视口浮层容器。
 
-use gpui::{
-    AnyElement, App, Bounds, Display, Element, ElementId, GlobalElementId, Hsla,
-    InspectorElementId, IntoElement, LayoutId, Pixels, Position, Style, Window, deferred, point,
-    size,
-};
+use gpui::{AnyElement, Div, Hsla};
 
 use crate::data::StatsReport;
+use crate::shell::viewport_modal_overlay;
 
 /// 将无符号整数格式化为千分位逗号字符串（如 `12,345`）。
 pub(super) fn format_u64(value: u64) -> String {
@@ -55,72 +52,7 @@ pub(super) fn subtitle_for(id: &str, report: &StatsReport) -> Option<String> {
     }
 }
 
-/// 将模态浮层元素提升至整窗视口顶层（脱离滚动容器裁切并覆盖整个窗口）。
-pub(super) fn viewport_overlay(child: impl IntoElement) -> AnyElement {
-    deferred(ViewportOverlay { child: child.into_any_element() })
-        .with_priority(10)
-        .into_any_element()
-}
-
-struct ViewportOverlay {
-    child: AnyElement,
-}
-
-impl Element for ViewportOverlay {
-    type RequestLayoutState = ();
-    type PrepaintState = ();
-
-    fn id(&self) -> Option<ElementId> {
-        None
-    }
-
-    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
-        None
-    }
-
-    fn request_layout(
-        &mut self,
-        _id: Option<&GlobalElementId>,
-        _inspector_id: Option<&InspectorElementId>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> (LayoutId, ()) {
-        let vp = window.viewport_size();
-        let child_id = self.child.request_layout(window, cx);
-        let style = Style {
-            position: Position::Absolute,
-            display: Display::Flex,
-            size: size(vp.width.into(), vp.height.into()),
-            ..Style::default()
-        };
-        (window.request_layout(style, [child_id], cx), ())
-    }
-
-    fn prepaint(
-        &mut self,
-        _id: Option<&GlobalElementId>,
-        _inspector_id: Option<&InspectorElementId>,
-        bounds: Bounds<Pixels>,
-        _state: &mut (),
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        let offset = point(-bounds.origin.x, -bounds.origin.y);
-        window.with_element_offset(offset, |window| {
-            self.child.prepaint(window, cx);
-        });
-    }
-
-    fn paint(
-        &mut self,
-        _id: Option<&GlobalElementId>,
-        _inspector_id: Option<&InspectorElementId>,
-        _bounds: Bounds<Pixels>,
-        _state: &mut (),
-        _prepaint: &mut (),
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        self.child.paint(window, cx);
-    }
+/// 将模态浮层元素提升至整窗视口顶层（脱离滚动容器裁切并锁定下层滚轮与命中）。
+pub(super) fn viewport_overlay(modal: Div) -> AnyElement {
+    viewport_modal_overlay(modal)
 }

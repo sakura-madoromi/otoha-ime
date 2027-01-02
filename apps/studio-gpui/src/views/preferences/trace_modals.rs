@@ -12,7 +12,7 @@ use otoha_fluent_widgets::{
 };
 
 use crate::data::{StudioActionExt, TraceStatus, format_byte_size};
-use crate::shell::StudioAppShell;
+use crate::shell::{StudioAppShell, lock_overlay_scroll};
 
 use super::state::PreferencesViewState;
 
@@ -98,7 +98,7 @@ pub(super) fn render_trace_disable_modal(
         .into_any_element();
 
     let entity = cx.entity().clone();
-    modal_dialog_with_options(
+    lock_overlay_scroll(modal_dialog_with_options(
         "pref-trace-disable-modal",
         "关闭加密输入诊断语料采集",
         None,
@@ -112,7 +112,7 @@ pub(super) fn render_trace_disable_modal(
                 cx.notify();
             });
         },
-    )
+    ))
 }
 
 /// 渲染「确认一键彻底删除全部加密密文」二次确认弹窗。
@@ -204,7 +204,7 @@ pub(super) fn render_trace_clear_modal(
         .into_any_element();
 
     let entity = cx.entity().clone();
-    modal_dialog_with_options(
+    lock_overlay_scroll(modal_dialog_with_options(
         "pref-trace-clear-modal",
         "确认一键彻底删除全部加密密文",
         None,
@@ -218,5 +218,5 @@ pub(super) fn render_trace_clear_modal(
                 cx.notify();
             });
         },
-    )
+    ))
 }

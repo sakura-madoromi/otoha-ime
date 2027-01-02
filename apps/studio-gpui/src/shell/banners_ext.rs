@@ -12,7 +12,7 @@ use otoha_fluent_widgets::{
 use crate::data::{
     AnnouncementSummary, OnlineModelEntry, Route, StudioAction, StudioActionExt, UpdaterProgress,
 };
-use crate::shell::StudioAppShell;
+use crate::shell::{StudioAppShell, lock_overlay_scroll};
 
 /// 渲染首次安装「零模型」引导卡（支持实时模型下载进度条、联网拉取与本地导入）。
 pub(super) fn render_zero_model_banner(
@@ -287,7 +287,7 @@ pub(super) fn render_clear_trace_confirm_modal(
     let opts = ModalOptions::default()
         .with_max_w(px(440.0))
         .with_transition(tr.is_closing(), tr.generation());
-    modal_dialog_with_options(
+    lock_overlay_scroll(modal_dialog_with_options(
         "otoha-trace-clear-confirm",
         "确认一键删除全部加密诊断密文",
         None,
@@ -298,5 +298,5 @@ pub(super) fn render_clear_trace_confirm_modal(
         move |_w, cx| {
             entity.update(cx, |s, cx| s.close_trace_clear_confirm(cx));
         },
-    )
+    ))
 }

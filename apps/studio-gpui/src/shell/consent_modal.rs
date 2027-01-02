@@ -15,7 +15,7 @@ use otoha_fluent_widgets::{
 };
 
 use crate::data::StudioActionExt;
-use crate::shell::StudioAppShell;
+use crate::shell::{StudioAppShell, lock_overlay_scroll};
 
 /// 首次联网授权弹窗草稿状态。
 #[derive(Debug, Clone, Copy)]
@@ -200,7 +200,7 @@ pub(super) fn render(
         .with_close_button(false)
         .with_transition(closing, generation);
 
-    modal_dialog_with_options(
+    lock_overlay_scroll(modal_dialog_with_options(
         "otoha-consent-dialog",
         "选择联网与更新偏好",
         Some("随时可在「更新与公告」中修改或切回完全离线模式".into()),
@@ -209,7 +209,7 @@ pub(super) fn render(
         opts,
         theme,
         |_w, _cx| {},
-    )
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]

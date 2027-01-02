@@ -10,7 +10,7 @@ use gpui::{
 use otoha_fluent_widgets::{FluentTheme, IconName, command_palette_overlay, icon, mono_text};
 
 use super::palette_commands::{execute_entry, filtered_entries};
-use crate::shell::StudioAppShell;
+use crate::shell::{StudioAppShell, lock_overlay_scroll};
 
 /// 渲染 `Ctrl+K` 顶锚定快速命令面板。
 pub(super) fn render(
@@ -187,7 +187,7 @@ pub(super) fn render(
         .into_any_element();
 
     let entity = cx.entity().clone();
-    command_palette_overlay(
+    lock_overlay_scroll(command_palette_overlay(
         "otoha-command-palette",
         px(560.0),
         body,
@@ -197,5 +197,5 @@ pub(super) fn render(
         move |_w, cx| {
             entity.update(cx, |s, cx| s.close_command_palette(cx));
         },
-    )
+    ))
 }

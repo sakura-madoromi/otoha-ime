@@ -102,6 +102,25 @@ fn animate_overlay_panel(
     }
 }
 
+/// 为浮层最外层遮罩节点挂载全量遮挡（`.occlude()`）与冒泡阶段指针/滚轮事件阻断。
+fn guard_overlay_root(mut root: Div) -> Div {
+    root = root
+        .occlude()
+        .on_any_mouse_down(|_ev, _window, cx| cx.stop_propagation())
+        .on_scroll(|_ev, _window, cx| cx.stop_propagation());
+    root.interactivity().on_any_mouse_up(|_ev, _window, cx| cx.stop_propagation());
+    root
+}
+
+/// 在弹窗主体卡片上阻断鼠标按下/抬起/点击事件向遮罩关闭回调冒泡（冒泡阶段执行，不影响内部控件）。
+fn guard_panel_clicks(mut panel: Stateful<Div>) -> Stateful<Div> {
+    panel = panel
+        .on_any_mouse_down(|_ev, _window, cx| cx.stop_propagation())
+        .on_click(|_ev, _window, cx| cx.stop_propagation());
+    panel.interactivity().on_any_mouse_up(|_ev, _window, cx| cx.stop_propagation());
+    panel
+}
+
 fn animate_overlay_backdrop(
     id: &ElementId,
     backdrop: Div,
@@ -110,7 +129,7 @@ fn animate_overlay_backdrop(
     theme: &FluentTheme,
 ) -> Div {
     if theme.reduced_motion {
-        return backdrop;
+        return guard_overlay_root(backdrop);
     }
     let animated = if closing {
         backdrop
@@ -129,7 +148,7 @@ fn animate_overlay_backdrop(
             )
             .into_any_element()
     };
-    div().absolute().inset_0().child(animated)
+    guard_overlay_root(div().absolute().inset_0().child(animated))
 }
 
 /// 构造居中模态对话框浮层（`ModalDialog`，兼容既有签名）。
@@ -146,14 +165,9 @@ where
     F: Fn(&mut Window, &mut App) + 'static,
 {
     modal_dialog_with_options(
-        id,
-        title,
-        description,
-        body,
-        footer,
+        id, title, description, body, footer,
         ModalOptions { show_close_button: false, ..Default::default() },
-        theme,
-        on_backdrop_click,
+        theme, on_backdrop_click,
     )
 }
 
@@ -216,22 +230,23 @@ where
         );
     }
 
-    let mut panel = div()
-        .id(ElementId::Name(format!("otoha-modal-panel-{id}").into()))
-        .w_full()
-        .max_w(max_w)
-        .bg(theme.bg_panel)
-        .rounded(theme.radius.lg)
-        .border_1()
-        .border_color(theme.border_strong)
-        .shadow(theme.modal_shadows())
-        .p(px(20.0))
-        .flex()
-        .flex_col()
-        .gap(px(16.0))
-        .on_click(|_ev, _window, _cx| {})
-        .child(header)
-        .child(body);
+    let mut panel = guard_panel_clicks(
+        div()
+            .id(ElementId::Name(format!("otoha-modal-panel-{id}").into()))
+            .w_full()
+            .max_w(max_w)
+            .bg(theme.bg_panel)
+            .rounded(theme.radius.lg)
+            .border_1()
+            .border_color(theme.border_strong)
+            .shadow(theme.modal_shadows())
+            .p(px(20.0))
+            .flex()
+            .flex_col()
+            .gap(px(16.0)),
+    )
+    .child(header)
+    .child(body);
 
     if let Some(footer_el) = footer {
         panel = panel.child(
@@ -259,6 +274,7 @@ where
         .items_center()
         .justify_center()
         .on_click(move |_ev, window, cx| {
+            cx.stop_propagation();
             if dismissible && !closing {
                 cb_bg(window, cx);
             }
@@ -292,18 +308,19 @@ where
     F: Fn(&mut Window, &mut App) + 'static,
 {
     let id = id.into();
-    let panel = div()
-        .id(ElementId::Name(format!("otoha-palette-panel-{id}").into()))
-        .w_full()
-        .max_w(max_w.min(px(780.0)))
-        .bg(theme.bg_panel)
-        .rounded(theme.radius.lg)
-        .border_1()
-        .border_color(theme.border_strong)
-        .shadow(theme.modal_shadows())
-        .overflow_hidden()
-        .on_click(|_ev, _window, _cx| {})
-        .child(body);
+    let panel = guard_panel_clicks(
+        div()
+            .id(ElementId::Name(format!("otoha-palette-panel-{id}").into()))
+            .w_full()
+            .max_w(max_w.min(px(780.0)))
+            .bg(theme.bg_panel)
+            .rounded(theme.radius.lg)
+            .border_1()
+            .border_color(theme.border_strong)
+            .shadow(theme.modal_shadows())
+            .overflow_hidden(),
+    )
+    .child(body);
 
     let animated_panel = animate_overlay_panel(&id, panel, closing, generation, theme);
     let inner = div()
@@ -315,6 +332,7 @@ where
         .pt(px(84.0))
         .px(px(20.0))
         .on_click(move |_ev, window, cx| {
+            cx.stop_propagation();
             if !closing {
                 on_backdrop_click(window, cx);
             }

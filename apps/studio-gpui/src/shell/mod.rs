@@ -30,12 +30,14 @@ mod chrome;
 mod consent_modal;
 pub mod controller;
 mod inputs;
+mod overlay_guard;
 mod palette;
 mod palette_commands;
 mod sidebar_chrome;
 mod window_resize;
 
 pub use controller::ShellController;
+pub(crate) use overlay_guard::{lock_overlay_scroll, viewport_modal_overlay};
 
 use banners::{render_clear_trace_confirm_modal, render_global_banners};
 use chrome::render_titlebar;
@@ -316,14 +318,14 @@ impl Render for StudioAppShell {
                     cx.notify();
                 }))
                 .into_any_element();
-            root = root.child(
+            root = root.child(lock_overlay_scroll(
                 div()
                     .absolute()
                     .right(px(24.0))
                     .bottom(px(20.0))
                     .max_w(px(420.0))
                     .child(toast_banner(toast_data.message, toast_data.tone, Some(dismiss_btn), &theme)),
-            );
+            ));
         }
         root.children(window_resize::render_resize_handles(decorations, window))
     }

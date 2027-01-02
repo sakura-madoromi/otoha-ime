@@ -3,15 +3,11 @@
 //! 隔离于 `StudioAppShell` 私有字段之外，维护 `ClearLearningModal`、`TraceCaptureSection`
 //! 与两步 10 秒倒计时 `TraceCaptureConsentModal` 的局部交互态，并为壳层共享输入框挂载回车提交订阅。
 
-use gpui::{
-    AnyElement, App, AppContext, AvailableSpace, Bounds, Context, Div, Entity, FocusHandle, Global,
-    IntoElement, ParentElement, Pixels, Styled, Subscription, Task, Window, canvas, div, point, px,
-    size,
-};
+use gpui::{AnyElement, AppContext, Context, Div, Entity, FocusHandle, Global, Subscription, Task};
 use otoha_fluent_widgets::{FluentTextInput, FluentTheme, TextInputEvent, ThemeMode};
 
 use crate::data::{ExtendedConfigPatch, StudioActionExt, TraceKeyInfo};
-use crate::shell::StudioAppShell;
+use crate::shell::{StudioAppShell, viewport_modal_overlay};
 
 use super::trace_actions::{submit_trace_keyword, validate_key_file};
 
@@ -216,25 +212,7 @@ pub(super) fn submit_excluded_app(
     cx.notify();
 }
 
-/// 将模态浮层以窗口全视口尺寸延迟绘制于滚动容器之上，避免被 `overflow_y_scroll` 裁切。
+/// 将模态浮层以窗口全视口尺寸延迟绘制于滚动容器之上，避免裁切并锁定下层滚轮与命中。
 pub(super) fn viewport_overlay(modal: Div) -> AnyElement {
-    let mut modal_opt = Some(modal);
-    canvas(
-        move |_bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App| {
-            let Some(modal_div) = modal_opt.take() else {
-                return;
-            };
-            let vp = window.viewport_size();
-            let mut root = div().w(vp.width).h(vp.height).relative().child(modal_div).into_any_element();
-            root.layout_as_root(
-                size(AvailableSpace::Definite(vp.width), AvailableSpace::Definite(vp.height)),
-                window,
-                cx,
-            );
-            window.defer_draw(root, point(px(0.0), px(0.0)), 10, None);
-        },
-        |_bounds, _state, _window, _cx| {},
-    )
-    .size(px(0.0))
-    .into_any_element()
+    viewport_modal_overlay(modal)
 }

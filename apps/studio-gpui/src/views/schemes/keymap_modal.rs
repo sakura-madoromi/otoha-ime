@@ -22,7 +22,7 @@ use super::keymap_sibilants::{render_finals_matrix, render_sibilant_picker};
 use crate::data::{
     CustomKeymapSummary, SchemeSummary, StudioActionExt, import_keymap_template, mirror_ve_to_ue,
 };
-use crate::shell::StudioAppShell;
+use crate::shell::{StudioAppShell, lock_overlay_scroll};
 
 pub(super) const ALL_KEYS: &[&str] = &[
     "q", "w", "e", "r", "t", "y", "u", "i", "o", "p",
@@ -281,7 +281,7 @@ pub(crate) fn render(
         .into_any_element();
 
     let entity = cx.entity().clone();
-    modal_dialog_with_options(
+    lock_overlay_scroll(modal_dialog_with_options(
         "otoha-custom-keymap-modal",
         "编辑自定义双拼键位表",
         Some("保存位置：~/.config/otoha/custom_double_pinyin.json · 保存时自动镜像 ve 与 ue".into()),
@@ -292,5 +292,5 @@ pub(crate) fn render(
         move |_w, cx| {
             entity.update(cx, |s, cx| s.close_custom_keymap_modal(cx));
         },
-    )
+    ))
 }
