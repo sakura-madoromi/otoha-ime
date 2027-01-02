@@ -87,6 +87,31 @@ impl ShellController {
         }
     }
 
+    /// 派发 Stage 3 扩展业务指令并在完成后同步系统托盘。
+    pub fn dispatch_ext(&self, ext: crate::state::StudioActionExt) {
+        self.dispatch(StudioAction::Ext(Box::new(ext)));
+    }
+
+    /// 原子更新 `fcitx5-otoha-ui` 流畅动效候选框偏好并持久化到 `studio_ui.json`。
+    pub fn update_fluent_ui_prefs(&self, patch: crate::state::FluentUiPrefsPatch) {
+        self.update_prefs(|p| patch.apply_to(p));
+    }
+
+    /// 静默刷新后端快照（供窗口打开期间 8s 周期同步，不打扰临时确认态与提示）。
+    pub fn silent_refresh(&self) {
+        let Ok(next) = self.backend.fetch_snapshot() else {
+            return;
+        };
+        let snapshot = {
+            let mut state = self.state.lock().unwrap();
+            state.snapshot = next;
+            state.snapshot.clone()
+        };
+        if let Some(tray) = self.tray.lock().unwrap().as_ref() {
+            tray.sync_snapshot(&snapshot);
+        }
+    }
+
     /// 派发托盘快捷动作并立即同步托盘菜单。
     pub fn dispatch_tray(&self, tray_action: TrayAction) {
         let snapshot = {

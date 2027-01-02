@@ -1,19 +1,11 @@
-//! 偏好设置页的解码参数与应用模式分组渲染子模块。
-//!
-//! 从 `preferences_view` 拆出，使每个界面模块聚焦且不超过 350 行预算：
-//! - `render_decoding_group`：神经整句推理、未完音节续写、繁体输出、候选数与解码束宽；
-//! - `render_app_modes_group`：凹槽规则清单与内嵌 `FluentTextInput` 实时添加/移除。
+//! 偏好设置页的解码参数与习惯学习/语境消歧分组渲染子模块。
 
-use gpui::{
-    Context, Div, FontWeight, IntoElement, ParentElement, StatefulInteractiveElement, Styled, div,
-    px,
-};
+use gpui::{Context, Div, IntoElement, StatefulInteractiveElement};
 use otoha_fluent::{
-    BadgeTone, ButtonVariant, FluentTheme, IconName, button, settings_card, settings_group,
-    slider_row, status_badge, sunken_well, toggle_switch,
+    FluentTheme, IconName, settings_card, settings_group, slider_row, toggle_switch,
 };
 
-use crate::state::{AppModeRule, StudioAction, StudioConfigSummary};
+use crate::state::{ExtendedConfigPatch, StudioAction, StudioActionExt, StudioConfigSummary};
 use crate::ui::StudioAppShell;
 
 pub(super) fn render_decoding_group(
@@ -27,6 +19,9 @@ pub(super) fn render_decoding_group(
     let traditional = cfg.traditional_chinese;
     let page_size = cfg.candidate_page_size;
     let beam_width = cfg.beam_width;
+    let learning = cfg.extended.learning_enabled;
+    let ctx_disambig = cfg.extended.context_disambiguation_enabled;
+    let stats_on = cfg.extended.stats_enabled;
 
     let shell_dec_page = cx.entity().clone();
     let shell_inc_page = cx.entity().clone();
@@ -34,8 +29,8 @@ pub(super) fn render_decoding_group(
     let shell_inc_beam = cx.entity().clone();
 
     settings_group(
-        "解码与候选",
-        Some("调整本地离线神经推理行为与候选栏分页参数".into()),
+        "解码、习惯学习与统计",
+        Some("调整本地离线神经推理、语境消歧与零明文统计行为".into()),
         None,
         vec![
             settings_card(
@@ -80,6 +75,60 @@ pub(super) fn render_decoding_group(
                         if online {
                             this.controller()
                                 .dispatch(StudioAction::SetTraditional(!traditional));
+                            cx.notify();
+                        }
+                    }))
+                    .into_any_element(),
+                None,
+                theme,
+            )
+            .into_any_element(),
+            settings_card(
+                Some(IconName::BookOpen),
+                "本地习惯学习",
+                Some("自动记录高频选词偏好（仅存本机 SQLite，隐私模式下暂停）".into()),
+                toggle_switch("pref-learning-enabled", learning, !online, theme)
+                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                        if online {
+                            this.controller().dispatch_ext(StudioActionExt::PatchConfig(
+                                ExtendedConfigPatch::LearningEnabled(!learning),
+                            ));
+                            cx.notify();
+                        }
+                    }))
+                    .into_any_element(),
+                None,
+                theme,
+            )
+            .into_any_element(),
+            settings_card(
+                Some(IconName::Layers),
+                "前文语境消歧（纯内存）",
+                Some("利用当前窗口短前文提升同音词准确度，绝不落盘".into()),
+                toggle_switch("pref-ctx-disambig", ctx_disambig, !online, theme)
+                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                        if online {
+                            this.controller().dispatch_ext(StudioActionExt::PatchConfig(
+                                ExtendedConfigPatch::ContextDisambiguationEnabled(!ctx_disambig),
+                            ));
+                            cx.notify();
+                        }
+                    }))
+                    .into_any_element(),
+                None,
+                theme,
+            )
+            .into_any_element(),
+            settings_card(
+                Some(IconName::BarChart),
+                "本地零明文打字统计",
+                Some("仅累计字数、击键率与延迟分位数，绝不存储输入文本".into()),
+                toggle_switch("pref-stats-enabled", stats_on, !online, theme)
+                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                        if online {
+                            this.controller().dispatch_ext(StudioActionExt::PatchConfig(
+                                ExtendedConfigPatch::StatsEnabled(!stats_on),
+                            ));
                             cx.notify();
                         }
                     }))
@@ -145,138 +194,6 @@ pub(super) fn render_decoding_group(
                 )
                 .into_any_element(),
                 None,
-                theme,
-            )
-            .into_any_element(),
-        ],
-        theme,
-    )
-}
-
-pub(super) fn render_app_modes_group(
-    shell: &StudioAppShell,
-    online: bool,
-    cfg: &StudioConfigSummary,
-    theme: &FluentTheme,
-    cx: &mut Context<StudioAppShell>,
-) -> Div {
-    let mut rules_well = sunken_well(theme).w_full().min_w_0().flex().flex_col().gap(px(8.0));
-    if cfg.app_modes.is_empty() {
-        rules_well = rules_well.child(
-            div()
-                .text_size(px(12.0))
-                .text_color(theme.text_muted)
-                .child("尚未配置应用模式覆盖规则。"),
-        );
-    } else {
-        for (idx, rule) in cfg.app_modes.iter().enumerate() {
-            let remove_id = rule.app_id.clone();
-            let (mode_label, tone) = match rule.mode.as_str() {
-                "ascii" => ("默认英文", BadgeTone::Info),
-                "privacy_zdr" => ("强制无痕 ZDR", BadgeTone::Warning),
-                _ => ("默认中文", BadgeTone::Primary),
-            };
-            rules_well = rules_well.child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(10.0))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme.text)
-                                    .child(rule.app_id.clone()),
-                            )
-                            .child(status_badge(mode_label, tone, false, theme)),
-                    )
-                    .child(
-                        button(
-                            format!("pref-remove-appmode-{idx}"),
-                            "移除",
-                            ButtonVariant::Ghost,
-                            theme,
-                        )
-                        .h(px(26.0))
-                        .on_click(cx.listener(move |this, _ev, _w, cx| {
-                            if online {
-                                this.controller()
-                                    .dispatch(StudioAction::RemoveAppMode(remove_id.clone()));
-                                cx.notify();
-                            }
-                        })),
-                    ),
-            );
-        }
-    }
-
-    let add_bar = div()
-        .w_full()
-        .min_w_0()
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .gap(px(8.0))
-        .child(div().flex_1().min_w(px(180.0)).child(shell.app_mode_input().clone()))
-        .child(
-            button("pref-add-ascii-rule", "添加为英文应用", ButtonVariant::Secondary, theme)
-                .on_click(cx.listener(move |this, _ev, _w, cx| {
-                    if !online {
-                        return;
-                    }
-                    let app_id = this.app_mode_input().read(cx).text().trim().to_owned();
-                    if app_id.is_empty() {
-                        return;
-                    }
-                    this.controller().dispatch(StudioAction::UpsertAppMode(AppModeRule {
-                        app_id,
-                        mode: "ascii".to_owned(),
-                    }));
-                    this.app_mode_input()
-                        .update(cx, |input, cx| input.set_text("", cx));
-                    cx.notify();
-                })),
-        );
-
-    settings_group(
-        "应用模式",
-        Some("按前台应用进程或窗口类自动切换初始中英文与无痕策略".into()),
-        None,
-        vec![
-            settings_card(
-                Some(IconName::AppWindow),
-                "按应用自动覆盖模式",
-                Some("新规则立即写入本地配置并在切换窗口时生效".into()),
-                status_badge(
-                    format!("{} 条规则", cfg.app_modes.len()),
-                    BadgeTone::Neutral,
-                    false,
-                    theme,
-                )
-                .into_any_element(),
-                Some(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap(px(10.0))
-                        .child(add_bar)
-                        .child(rules_well)
-                        .into_any_element(),
-                ),
                 theme,
             )
             .into_any_element(),

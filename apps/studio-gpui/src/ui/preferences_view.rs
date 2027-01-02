@@ -1,11 +1,23 @@
 //! Magpie 风格偏好设置视图（`PreferencesView`）。
 //!
-//! 严格遵循 `DESIGN.md` 的 Magpie 设置轨道组织五个设置分组：
-//! - 外观（深浅双主题分段切换与左侧导航栏折叠偏好）；
-//! - 托盘与开机自启（关闭最小化到托盘、开机自动最小化驻留托盘）；
-//! - 解码与候选（委托 `preferences_sections::render_decoding_group`）；
-//! - 隐私无痕（全局 ZDR 与密码框自动进入 `ComposeNoRecord`）；
-//! - 应用模式（委托 `preferences_sections::render_app_modes_group`）。
+//! 完整对齐旧版 Studio 偏好设置能力并拆分至 `preferences_view/` 子模块：
+//! - 外观与 `FluentUiSection`（流畅动效候选框 5 项热同步）；
+//! - 托盘与开机自启；
+//! - 常用输入手感（标点顶屏 + 8 标点芯片、双拼预编辑、整句轮换键）；
+//! - `ChunkMatrixSection`（二维词组修订矩阵）；
+//! - 解码、习惯学习、语境消歧与统计；
+//! - 隐私无痕（ZDR）、完整 `AppModeSection` 与高级手感/隐私直通折叠区。
+
+#[path = "preferences_view/advanced_section.rs"]
+mod advanced_section;
+#[path = "preferences_view/app_modes_section.rs"]
+mod app_modes_section;
+#[path = "preferences_view/chunk_matrix_section.rs"]
+mod chunk_matrix_section;
+#[path = "preferences_view/fluent_ui_section.rs"]
+mod fluent_ui_section;
+#[path = "preferences_view/typing_section.rs"]
+mod typing_section;
 
 use gpui::{
     Context, Div, IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled,
@@ -18,17 +30,19 @@ use otoha_fluent::{
 
 use crate::state::StudioAction;
 use crate::ui::StudioAppShell;
-use crate::ui::preferences_sections::{render_app_modes_group, render_decoding_group};
+use crate::ui::preferences_sections::render_decoding_group;
 
-/// 渲染 Magpie 风格偏好设置页。
+/// 渲染 Magpie 风格完整偏好设置页。
 pub fn render(shell: &StudioAppShell, theme: &FluentTheme, cx: &mut Context<StudioAppShell>) -> Div {
-    let (prefs, online, cfg) = shell.controller().with_state(|s| {
+    let (prefs, online, cfg, observed) = shell.controller().with_state(|s| {
         (
             s.prefs.clone(),
             s.snapshot.runtime_online,
             s.snapshot.config.clone(),
+            s.snapshot.observed_app_modes.clone(),
         )
     });
+    let (adv_expanded, confirm_reset_apps) = shell.pref_ui_flags();
 
     let shell_for_theme = cx.entity().clone();
     let theme_options = [
@@ -182,14 +196,33 @@ pub fn render(shell: &StudioAppShell, theme: &FluentTheme, cx: &mut Context<Stud
         .gap(px(22.0))
         .child(page_header(
             "偏好设置",
-            Some("管理桌面外观、无窗托盘驻留、神经解码参数与零数据留存策略".into()),
+            Some("管理桌面外观、流畅候选框、输入手感、修订矩阵、神经解码与隐私策略".into()),
             None,
             None,
             theme,
         ))
         .child(appearance_group)
+        .child(fluent_ui_section::render_fluent_ui_group(&prefs, theme, cx))
         .child(tray_group)
+        .child(typing_section::render_typing_group(online, &cfg.extended, theme, cx))
+        .child(chunk_matrix_section::render_chunk_matrix_group(online, &cfg.extended, theme, cx))
         .child(render_decoding_group(online, &cfg, theme, cx))
         .child(privacy_group)
-        .child(render_app_modes_group(shell, online, &cfg, theme, cx))
+        .child(app_modes_section::render_app_modes_group(
+            shell,
+            online,
+            &cfg,
+            &observed,
+            confirm_reset_apps,
+            theme,
+            cx,
+        ))
+        .child(advanced_section::render_advanced_disclosure(
+            shell,
+            online,
+            &cfg.extended,
+            adv_expanded,
+            theme,
+            cx,
+        ))
 }

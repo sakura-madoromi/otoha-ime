@@ -14,7 +14,7 @@ use otoha_fluent::{
     mono_text, panel_surface, status_badge, toggle_switch,
 };
 
-use crate::state::{Route, StudioAction};
+use crate::state::StudioAction;
 use crate::ui::StudioAppShell;
 
 pub(super) fn render_brand_header(collapsed: bool, theme: &FluentTheme) -> Div {
@@ -108,8 +108,8 @@ pub(super) fn render_titlebar(
         .rounded(theme.radius.sm).bg(theme.bg_sunken).border_1().border_color(theme.border_subtle)
         .flex().items_center().justify_between().gap(px(10.0)).cursor_pointer()
         .hover(move |s| s.border_color(hover_border))
-        .on_click(cx.listener(|this, _ev, _w, cx| {
-            this.open_route(Route::Lexicon, cx);
+        .on_click(cx.listener(|this, _ev, window, cx| {
+            this.open_command_palette(window, cx);
         }))
         .child(
             div().flex().items_center().gap(px(6.0)).text_size(px(12.0)).text_color(theme.text_muted)

@@ -6,6 +6,7 @@
 //! - `preferences_view` / `lexicon_view` / `updates_view`：Magpie 设置轨道视图。
 
 pub mod app_shell;
+mod command_palette;
 pub mod controller;
 pub mod diagnostics_view;
 mod inputs;
@@ -14,6 +15,7 @@ pub mod models_view;
 mod preferences_sections;
 pub mod preferences_view;
 pub mod schemes_view;
+mod shell_banners;
 mod shell_chrome;
 pub mod stats_view;
 mod updates_cards;
