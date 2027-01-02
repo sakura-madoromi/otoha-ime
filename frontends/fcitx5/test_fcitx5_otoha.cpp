@@ -224,8 +224,7 @@ class MockRuntimeServer {
         }
         const std::string type = req.value("type", "");
         auto make_config = [&]() -> J {
-          return J{{"enabled", true},
-                   {"input_scheme", "full_pinyin"},
+          return J{{"input_scheme", "full_pinyin"},
                    {"scheme_uses_semicolon", false},
                    {"sentence_cycle_key", "tab"},
                    {"sentence_cycle_hint_delay_ms", 400},

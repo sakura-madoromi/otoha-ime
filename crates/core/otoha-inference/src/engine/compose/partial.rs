@@ -264,8 +264,7 @@ pub(super) fn compose_single_syllable_classic(
             req.context_before_cursor.as_deref()
         };
         let ctx_hash = model.context_hash(effective_ctx);
-        if cfg.enabled
-            && !private
+        if !private
             && !parsed.paths[0].is_empty()
             && model.supports_context()
             && ctx_hash != 0
@@ -535,7 +534,7 @@ pub(super) fn compose_partial_tail(
                 }
             }
         } else {
-            // 多音节 + 未完尾段：仅在启用神经引擎、非隐私上下文且开启上下文消歧时注入前文。
+            // 多音节 + 未完尾段：非隐私上下文且开启上下文消歧时注入前文。
             let effective_ctx = if no_cache || !cfg.context_disambiguation_active() {
                 None
             } else {
@@ -543,7 +542,7 @@ pub(super) fn compose_partial_tail(
             };
             let ctx_hash = model.context_hash(effective_ctx);
             type CachedNeuralSlice = (Vec<Hypothesis>, Vec<Vec<ParsedSyllable>>, usize, bool);
-            let neural_cached: Option<CachedNeuralSlice> = if !private && cfg.enabled {
+            let neural_cached: Option<CachedNeuralSlice> = if !private {
                     if let Some(cached) = session.find_complete_exact(
                         req.seg_start,
                         seg_prefix_raw,

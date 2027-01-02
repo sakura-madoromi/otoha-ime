@@ -177,7 +177,6 @@ std::string LiveConfig::lookup_app_mode_override(const std::string& app) const {
 void apply_config_json(LiveConfig& cfg, uint64_t* config_version, const nlohmann::json& c,
                        uint64_t ver) {
   if (!c.is_object()) return;
-  cfg.enabled = get_bool_or(c, "enabled", cfg.enabled);
   if (c.contains("input_scheme") && c["input_scheme"].is_string()) {
     cfg.input_scheme = c["input_scheme"].get<std::string>();
   }

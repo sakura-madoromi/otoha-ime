@@ -135,7 +135,6 @@ pub(super) fn build_status_value(shared: &RuntimeState) -> Value {
         "step": meta.step,
         "supports_dag": meta.supports_dag,
         "active_sae_patch_id": active_sae_patch_id,
-        "enabled": cfg.enabled,
         "input_scheme": cfg.input_scheme,
         "scheme_uses_semicolon": cfg.scheme_uses_semicolon,
         "traditional_chinese": cfg.traditional_chinese,

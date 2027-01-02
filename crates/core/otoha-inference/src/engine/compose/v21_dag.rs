@@ -140,7 +140,7 @@ pub(super) fn try_run_v21_dag_compose(
     capture_eval_telemetry: bool,
     out: &mut ComposeOutcome,
 ) -> bool {
-    if !model.is_v21_dag() || !cfg.enabled {
+    if !model.is_v21_dag() {
         return false;
     }
     let is_double_pinyin = pinyin.is_double_pinyin(active_scheme);

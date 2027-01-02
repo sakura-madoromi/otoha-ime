@@ -41,7 +41,6 @@ mod tests {
             r#"{"classic_short_lexicon_enabled":true,"classic_short_lexicon_max_chars":4,"fuzzy_pinyin":{"enabled":true,"en_eng":true},"candidate_nav_mode":"vertical","inline_preedit":true,"beam_width":5,"second_sentence_margin":1.1}"#,
         )
         .unwrap();
-        assert!(legacy.enabled);
         assert_eq!(legacy.beam_width, 5);
         assert!(legacy.beam_prune_gap_auto);
         assert!(legacy.second_sentence_margin_auto);
@@ -202,15 +201,22 @@ mod tests {
     #[test]
     fn legacy_config_ignores_removed_inference_backend_and_short_lexicon() {
         let cfg: RuntimeConfig = serde_json::from_str(
-            r#"{"inference_backend":"ort","effective_inference_backend":"native","short_lexicon_only":{"enabled":true},"beam_width":3}"#,
+            r#"{"enabled":false,"inference_backend":"ort","effective_inference_backend":"native","short_lexicon_only":{"enabled":true},"beam_width":3}"#,
         )
         .unwrap();
         assert_eq!(cfg.beam_width, 3);
+        let serialized = serde_json::to_value(&cfg).unwrap();
+        assert!(serialized.get("enabled").is_none(), "{serialized}");
+
         let patch: ConfigPatch = serde_json::from_str(
-            r#"{"inference_backend":"ort","beam_width":4}"#,
+            r#"{"enabled":false,"inference_backend":"ort","beam_width":4}"#,
         )
         .unwrap();
         assert_eq!(patch.beam_width, Some(4));
+        let mut applied = cfg.clone();
+        applied.apply_patch(patch);
+        assert_eq!(applied.beam_width, 4);
+        assert!(applied.learning_active());
     }
 
     #[test]

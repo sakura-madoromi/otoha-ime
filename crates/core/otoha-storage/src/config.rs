@@ -232,13 +232,12 @@ mod tests {
         let path = dir.join("config.json");
         fs::write(
             &path,
-            r#"{"inference_backend":"ort","capture_enabled":true,"context_window_chars":4,"excluded_apps":["keepassxc","keepassxc"]}"#,
+            r#"{"enabled":false,"inference_backend":"ort","capture_enabled":true,"context_window_chars":4,"excluded_apps":["keepassxc","keepassxc"]}"#,
         )
         .unwrap();
         let store = ConfigStore::load(path.clone(), "m-1110".into());
         let (v1, c1) = store.snapshot();
         assert_eq!(v1, 1);
-        assert!(c1.enabled);
         assert!(c1.abbr_pinyin_enabled);
         assert_eq!(c1.input_scheme, "full_pinyin");
         assert!((c1.beam_prune_gap - 5.5).abs() < 1e-6);

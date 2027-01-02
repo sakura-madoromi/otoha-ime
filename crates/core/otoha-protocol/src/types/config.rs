@@ -143,8 +143,6 @@ impl ToolsConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
 pub struct RuntimeConfig {
-    #[serde(default = "default_true")]
-    pub enabled: bool,
     #[serde(default)]
     pub active_model_id: String,
     /// 当前活跃输入方案：`full_pinyin` | `flypy` | `zrm` | `mspy` | `sogou` | `abc` | `ziguang` | `jiajia` | `custom`
@@ -329,7 +327,6 @@ pub struct RuntimeConfig {
 impl Default for RuntimeConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
             active_model_id: String::new(),
             input_scheme: default_input_scheme(),
             beam_width: default_beam_width(),
@@ -545,9 +542,6 @@ impl RuntimeConfig {
 
     /// 将 `ConfigPatch` 增量应用到当前配置并执行合法性归一化。
     pub fn apply_patch(&mut self, patch: ConfigPatch) {
-        if let Some(v) = patch.enabled {
-            self.enabled = v;
-        }
         if let Some(v) = patch.input_scheme {
             self.input_scheme = v;
         }
@@ -735,10 +729,9 @@ impl RuntimeConfig {
         self.stats_enabled && !self.privacy_mode
     }
 
-    /// 计算加密输入诊断语料采集当前是否真正激活（开启总开关、非隐私模式、公钥指纹已校验且已签署当前清单版本）。
+    /// 计算加密输入诊断语料采集当前是否真正激活（非隐私模式、开启诊断采集、公钥指纹已校验且已签署当前清单版本）。
     pub fn compute_trace_capture_active(&self) -> bool {
-        self.enabled
-            && !self.privacy_mode
+        !self.privacy_mode
             && self.trace_capture.enabled
             && !self.trace_capture.recipient_fingerprint.is_empty()
             && !self.trace_capture.recipient_public_key.is_empty()
@@ -821,9 +814,6 @@ pub fn app_id_matches(rule: &str, app: &str) -> bool {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
 pub struct ConfigPatch {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "ts-export", ts(optional))]
-    pub enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-export", ts(optional))]
     pub input_scheme: Option<String>,

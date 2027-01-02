@@ -438,7 +438,7 @@ pub(super) fn try_compose_mixed_zh_en(
         return false;
     };
 
-    let no_cache = private || cfg.privacy_mode || !cfg.enabled;
+    let no_cache = private || cfg.privacy_mode;
     let max_model_len = model.manifest.config.max_length;
 
     // 逐段解码中文并保留英文段原样与规范大小写
@@ -479,7 +479,6 @@ pub(super) fn try_compose_mixed_zh_en(
                 let zh_text = decode_zh_segment(
                     syls,
                     max_model_len,
-                    cfg,
                     private,
                     no_cache,
                     model,
@@ -627,7 +626,6 @@ fn decode_zh_segment_lexicon_fallback(
 fn decode_zh_segment(
     syls: &[ParsedSyllable],
     max_model_len: usize,
-    cfg: &RuntimeConfig,
     private: bool,
     no_cache: bool,
     model: &mut Model,
@@ -642,7 +640,7 @@ fn decode_zh_segment(
     if syls.is_empty() {
         return String::new();
     }
-    if syls.len() == 1 || !cfg.enabled || private || syls.len() > max_model_len {
+    if syls.len() == 1 || private || syls.len() > max_model_len {
         return decode_zh_segment_lexicon_fallback(syls, lex, rules);
     }
     if let Ok(hyps) = predict_cached_path(

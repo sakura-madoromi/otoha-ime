@@ -78,7 +78,7 @@ fn real_worker_latest_request_protocol_error_and_peer_permissions() {
     send(&mut stream, json!({"type":"status"}));
     let status = receive(&mut reader);
     assert_eq!(status["model_ready"], true);
-    assert_eq!(status["enabled"], true);
+    assert!(status.get("enabled").is_none());
     assert_eq!(status["partial_completion_enabled"], true);
     assert!(status.get("capture_ready").is_none());
 
@@ -275,30 +275,28 @@ fn real_worker_latest_request_protocol_error_and_peer_permissions() {
     let after_non_ascii = receive(&mut reader);
     assert_eq!(after_non_ascii["candidates"][0]["text"], "你好");
 
-    // 禁用神经引擎后，即使同一会话此前产生过缓存，Tab 轮换与未完尾段也不得继续吐出旧神经缓存。
+    // 历史客户端发送旧字段 `enabled: false` 时应静默忽略，绝不关闭神经网络预测。
     send(
         &mut stream,
         json!({"type":"update_config","patch":{"enabled":false}}),
     );
-    assert_eq!(receive(&mut reader)["ok"], true);
+    let legacy_patch_res = receive(&mut reader);
+    assert_eq!(legacy_patch_res["ok"], true);
+    assert!(legacy_patch_res["config"].get("enabled").is_none());
     send(
         &mut stream,
-        json!({"type":"compose","version":1,"session":1,"request":413,"raw":"nihaow","seg_start":0}),
+        json!({"type":"compose","version":1,"session":1,"request":413,"raw":"nihao","seg_start":0}),
     );
-    let disabled_partial = receive(&mut reader);
-    assert!(
-        disabled_partial["candidates"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|c| c["source"] != "otoha_top1" && c["source"] != "otoha_alt"),
-        "关闭神经引擎后仍返回了神经缓存候选: {disabled_partial}"
-    );
+    let still_neural = receive(&mut reader);
+    assert!(still_neural["error"].is_null());
+    assert_eq!(still_neural["candidates"][0]["text"], "你好");
     send(
         &mut stream,
-        json!({"type":"update_config","patch":{"enabled":true}}),
+        json!({"type":"predict","version":1,"session":1,"request":414,"pinyin":["ni","hao"],"spans":[{"start":0,"end":2},{"start":2,"end":5}]}),
     );
-    assert_eq!(receive(&mut reader)["ok"], true);
+    let still_predict = receive(&mut reader);
+    assert!(still_predict["error"].is_null());
+    assert_eq!(still_predict["hypotheses"][0]["text"], "你好");
 
     // Protocol error & oversized frame handling (> 4 MiB).
     send(

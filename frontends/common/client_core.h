@@ -37,7 +37,6 @@ inline constexpr uint64_t kEarlyAppModeSwitchWindowUs = 5ULL * 1000000ULL;
 
 /// 与 otoha-runtime 保持热同步的运行时配置镜像。
 struct LiveConfig {
-  bool enabled = true;
   std::string input_scheme = "full_pinyin";
   bool scheme_uses_semicolon = false;
   std::string sentence_cycle_key = "tab";

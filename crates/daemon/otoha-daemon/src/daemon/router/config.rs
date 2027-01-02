@@ -134,8 +134,7 @@ pub(super) fn handle_update_config<W: Write + Send + 'static>(
             {
                 shared.reload_extension_stacks();
             }
-            if cfg.enabled != prev.enabled
-                || cfg.beam_width != prev.beam_width
+            if cfg.beam_width != prev.beam_width
                 || cfg.effective_beam_width != prev.effective_beam_width
                 || cfg.beam_prune_gap_auto != prev.beam_prune_gap_auto
                 || (cfg.beam_prune_gap - prev.beam_prune_gap).abs() > 1e-5
@@ -175,5 +174,45 @@ mod tests {
         cfg.trace_capture.enabled = false;
         cfg.trace_capture.recipient_public_key = "not-a-valid-pgp-key".into();
         assert!(validate_and_enrich_config_patch(&mut cfg, true).is_err());
+    }
+
+    #[test]
+    fn legacy_enabled_false_patch_is_ignored_while_privacy_and_excluded_apps_hold() {
+        use crate::daemon::state::tests::make_test_runtime_state;
+        use std::io::Cursor;
+
+        let (state, dir) = make_test_runtime_state("router-legacy-enabled");
+        let shared = Arc::new(state);
+        let input = concat!(
+            "{\"type\":\"update_config\",\"patch\":{\"enabled\":false,\"excluded_apps\":[\"keepassxc\"],\"privacy_mode\":true}}\n",
+            "{\"type\":\"status\"}\n",
+            "{\"type\":\"predict\",\"version\":1,\"session\":1,\"request\":1,\"pinyin\":[\"ni\",\"hao\"],\"spans\":[{\"start\":0,\"end\":2},{\"start\":2,\"end\":5}],\"app\":\"keepassxc\"}\n",
+        );
+        let reader = Cursor::new(input.as_bytes());
+        let writer = Arc::new(Mutex::new(Vec::<u8>::new()));
+
+        super::super::handle_client(reader, writer.clone(), shared.clone(), true);
+
+        let raw_out = String::from_utf8(writer.lock().unwrap().clone()).unwrap();
+        let lines: Vec<serde_json::Value> = raw_out
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert_eq!(lines[0]["ok"], true);
+        assert!(lines[0]["config"].get("enabled").is_none());
+        assert_eq!(lines[0]["config"]["privacy_mode"], true);
+        assert_eq!(lines[0]["config"]["excluded_apps"][0], "keepassxc");
+
+        assert_eq!(lines[1]["type"], "status");
+        assert!(lines[1].get("enabled").is_none());
+        assert_eq!(lines[1]["privacy_mode"], true);
+
+        // 排除应用仍被阻断返回 "private"，而非已移除的 "disabled"
+        assert_eq!(lines[2]["error"], "private");
+
+        shared.learning_store.shutdown_flush();
+        shared.trace_recorder.shutdown_flush();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

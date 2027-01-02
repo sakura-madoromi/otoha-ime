@@ -127,8 +127,7 @@ pub fn spawn_inference_worker(
             let job = match task {
                 WorkerTask::Warmup(warmup) => {
                     let (_, cfg) = shared.config_store.snapshot();
-                    if cfg.enabled
-                        && cfg.context_disambiguation_active()
+                    if cfg.context_disambiguation_active()
                         && let Some(active_model) = model.as_mut()
                     {
                         let _ = active_model

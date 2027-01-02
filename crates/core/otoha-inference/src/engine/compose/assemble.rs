@@ -296,7 +296,7 @@ pub(super) fn finalize_composed_outcome(
             }
         }
     } else if can_inject_abbr {
-        // 神经暂停或隐私态下，2–4 段简拼仍可通过 OLEX 倒排表直接产出高频短词
+        // 无神经假说（如超时或隐私阻断态）时，2–4 段简拼仍可通过 OLEX 倒排表直接产出高频短词
         append_abbr_phrase_candidates(
             &mut out.candidates,
             &mut seen,

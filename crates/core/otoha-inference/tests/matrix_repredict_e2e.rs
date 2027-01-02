@@ -504,7 +504,6 @@ fn matrix_live_model_lock_left_refresh_right_and_encoder_cache_hit() {
     );
     let cfg = RuntimeConfig {
         input_scheme: "full_pinyin".into(),
-        enabled: true,
         ..Default::default()
     };
     pack.model.apply_runtime_config(&cfg);

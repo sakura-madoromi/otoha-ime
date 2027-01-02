@@ -45,7 +45,7 @@ pub(super) fn handle_predict<W: Write + Send + 'static>(
     } else {
         session_privacy
     };
-    if !cfg.enabled || privacy.blocks_compose() {
+    if privacy.blocks_compose() {
         let (cfg_ver, cfg_now) = shared.config_store.snapshot();
         let meta = shared.snapshot_meta();
         let attach_cfg = request.client_config_version != cfg_ver;
@@ -57,11 +57,7 @@ pub(super) fn handle_predict<W: Write + Send + 'static>(
                 request: request.request,
                 hypotheses: vec![],
                 elapsed_ms: 0.0,
-                error: Some(if !cfg.enabled {
-                    "disabled".into()
-                } else {
-                    "private".into()
-                }),
+                error: Some("private".into()),
                 config_version: Some(cfg_ver),
                 config: if attach_cfg {
                     Some(cfg_now.redacted_for_frontend())
@@ -184,7 +180,7 @@ pub(super) fn handle_compose<W: Write + Send + 'static>(
     );
 }
 
-/// 处理焦点切入异步前文预热：过总开关、隐私与长度校验后投递至可被实时击键抢占的低优先级预热槽。
+/// 处理焦点切入异步前文预热：通过隐私与长度校验后投递至可被实时击键抢占的低优先级预热槽。
 pub(super) fn handle_context_warmup(
     session: u64,
     app: Option<String>,
@@ -199,8 +195,7 @@ pub(super) fn handle_context_warmup(
         .copied()
         .unwrap_or_default()
         .suppresses_recording();
-    if !cfg.enabled
-        || !cfg.context_disambiguation_active()
+    if !cfg.context_disambiguation_active()
         || session_private
         || app_excluded
         || context_before_cursor.is_empty()

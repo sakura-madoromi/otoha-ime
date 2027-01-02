@@ -370,8 +370,8 @@ pub(super) fn run_neural_decoding(
         req.context_before_cursor.as_deref()
     };
     let ctx_hash = model.context_hash(effective_ctx);
-    // 仅在启用神经引擎且非隐私直通上下文时复用会话精确缓存（覆盖 Tab 轮换、低分差提示及退格回退）。
-    let cached_exact_hyps: Option<Vec<Hypothesis>> = if !private && cfg.enabled {
+    // 非隐私阻断上下文时复用会话精确缓存（覆盖 Tab 轮换、低分差提示及退格回退）。
+    let cached_exact_hyps: Option<Vec<Hypothesis>> = if !private {
         session
             .find_complete_exact(
                 req.seg_start,
@@ -395,7 +395,7 @@ pub(super) fn run_neural_decoding(
     let was_session_hit = cached_exact_hyps.is_some();
     let mut hypotheses = if let Some(hit) = cached_exact_hyps {
         hit
-    } else if !cfg.enabled || private {
+    } else if private {
         Vec::new()
     } else if continuing {
         decode_continuing_suffix(
@@ -438,7 +438,7 @@ pub(super) fn run_neural_decoding(
     let mut final_paths = plan.active_paths.clone();
     let mut final_end = target_end;
     let mut fallback_partial = false;
-    if hypotheses.is_empty() && cfg.enabled && !private && !continuing {
+    if hypotheses.is_empty() && !private && !continuing {
         if let Some(fb) = session.find_complete_longest_prefix(
             req.seg_start,
             &req.raw,
