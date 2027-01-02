@@ -21,7 +21,8 @@ use crate::matrix_layout::{
     build_matrix_layout,
 };
 use crate::matrix_paint::render_matrix_pixmap;
-use crate::motion::{ExitReason, MotionState};
+use crate::motion::{ExitReason, MotionState, VisibilityPhase};
+pub use crate::motion::MotionTier;
 use crate::paint::{copy_rgba_to_bgra, render_frame_pixmap};
 use crate::tokens::{
     DEFAULT_MAX_LOGICAL_W, SHADOW_BOTTOM, SHADOW_LEFT, SHADOW_RIGHT, SHADOW_TOP, ThemeMode,
@@ -254,6 +255,7 @@ pub struct OtohaUiRenderer {
     fonts: ResolvedFonts,
     swash_cache: SwashCache,
     config: RenderConfig,
+    motion_tier: MotionTier,
     mode: ActiveMode,
     snapshot: PanelSnapshot,
     layout: PanelLayout,
@@ -301,6 +303,7 @@ impl OtohaUiRenderer {
             fonts,
             swash_cache: SwashCache::new(),
             config: RenderConfig::default(),
+            motion_tier: MotionTier::Full,
             mode: ActiveMode::SingleLine,
             snapshot: PanelSnapshot::default(),
             layout: PanelLayout::empty(),
@@ -343,13 +346,56 @@ impl OtohaUiRenderer {
         }
     }
 
+    /// 计算当前生效的动效档位；当 `config.reduced_motion` 启用时始终优先降级为 `Reduced`。
+    pub fn effective_motion_tier(&self) -> MotionTier {
+        if self.config.reduced_motion {
+            MotionTier::Reduced
+        } else {
+            self.motion_tier
+        }
+    }
+
+    fn cleanup_for_reduced_motion(&mut self) {
+        self.hovered_hit = -1;
+        self.matrix_hovered_hit = MatrixHit::None;
+        self.motion.hover.clear();
+        if self.motion.phase == VisibilityPhase::Exiting {
+            self.motion.hide_immediate();
+            self.layout = PanelLayout::empty();
+            self.matrix_layout = MatrixLayout::empty();
+            self.mode = ActiveMode::SingleLine;
+        } else if self.snapshot.visible || self.matrix_snapshot.visible {
+            self.layout_dirty = true;
+        }
+    }
+
+    /// 设置动效性能感知档位；仅在生效档位实际切入 `Reduced` 时清理悬停与退场状态。
+    pub fn set_motion_tier(&mut self, tier: MotionTier) {
+        if self.motion_tier == tier {
+            return;
+        }
+        let prev_effective = self.effective_motion_tier();
+        self.motion_tier = tier;
+        if prev_effective != MotionTier::Reduced
+            && self.effective_motion_tier() == MotionTier::Reduced
+        {
+            self.cleanup_for_reduced_motion();
+        }
+    }
+
     pub fn set_config(&mut self, cfg: RenderConfig) {
+        let prev_effective = self.effective_motion_tier();
         let changed = self.config.theme != cfg.theme
             || self.config.reduced_motion != cfg.reduced_motion
             || (self.config.font_size_px - cfg.font_size_px).abs() > 0.05
             || (self.config.scale_factor - cfg.scale_factor).abs() > 0.005
             || (self.config.max_logical_w - cfg.max_logical_w).abs() > 1.0;
         self.config = cfg;
+        if prev_effective != MotionTier::Reduced
+            && self.effective_motion_tier() == MotionTier::Reduced
+        {
+            self.cleanup_for_reduced_motion();
+        }
         if changed && (self.snapshot.visible || self.matrix_snapshot.visible) {
             self.layout_dirty = true;
         }
@@ -447,9 +493,8 @@ impl OtohaUiRenderer {
         }
         self.hovered_hit = normalized;
         let rect = self.single_hover_rect(normalized);
-        self.motion
-            .hover
-            .set_target(rect, now_ms, self.config.reduced_motion);
+        let tier = self.effective_motion_tier();
+        self.motion.hover.set_target(rect, now_ms, tier);
         true
     }
 
@@ -494,8 +539,9 @@ impl OtohaUiRenderer {
             self.layout_dirty = false;
             self.hovered_hit = -1;
             self.matrix_hovered_hit = MatrixHit::None;
+            let tier = self.effective_motion_tier();
             if self.mode == ActiveMode::Matrix {
-                if self.config.reduced_motion
+                if tier != MotionTier::Full
                     || self.matrix_layout.panel_w <= 0.0
                     || self.matrix_layout.panel_h <= 0.0
                 {
@@ -505,16 +551,16 @@ impl OtohaUiRenderer {
                     self.motion.hide_immediate();
                 } else {
                     self.matrix_snapshot = MatrixSnapshot::default();
-                    self.motion.begin_matrix_exit(now_ms, false, reason);
+                    self.motion.begin_matrix_exit(now_ms, tier, reason);
                 }
                 return;
             }
-            if self.config.reduced_motion || self.layout.panel_w <= 0.0 || self.layout.panel_h <= 0.0 {
+            if tier != MotionTier::Full || self.layout.panel_w <= 0.0 || self.layout.panel_h <= 0.0 {
                 self.layout = PanelLayout::empty();
                 self.motion.hide_immediate();
             } else {
                 // 保留上一帧 layout 进行极短语义化淡出，随时可被新按键打断
-                self.motion.begin_exit(now_ms, false, reason);
+                self.motion.begin_exit(now_ms, tier, reason);
             }
             return;
         }
@@ -532,17 +578,18 @@ impl OtohaUiRenderer {
         let has_content = snap.visible && (!snap.chunks.is_empty() || !snap.char_cols.is_empty());
         if !has_content {
             let reason = std::mem::take(&mut self.next_exit_reason);
+            let tier = self.effective_motion_tier();
             self.matrix_snapshot = MatrixSnapshot::default();
             self.layout_dirty = false;
             self.matrix_hovered_hit = MatrixHit::None;
-            if self.config.reduced_motion
+            if tier != MotionTier::Full
                 || self.matrix_layout.panel_w <= 0.0
                 || self.matrix_layout.panel_h <= 0.0
             {
                 self.matrix_layout = MatrixLayout::empty();
                 self.motion.hide_immediate();
             } else {
-                self.motion.begin_matrix_exit(now_ms, false, reason);
+                self.motion.begin_matrix_exit(now_ms, tier, reason);
             }
             return;
         }
@@ -566,9 +613,8 @@ impl OtohaUiRenderer {
         }
         self.matrix_hovered_hit = normalized;
         let rect = self.matrix_hover_rect(normalized);
-        self.motion
-            .hover
-            .set_target(rect, now_ms, self.config.reduced_motion);
+        let tier = self.effective_motion_tier();
+        self.motion.hover.set_target(rect, now_ms, tier);
         true
     }
 
@@ -602,6 +648,7 @@ impl OtohaUiRenderer {
         {
             self.hovered_hit = -1;
         }
+        let tier = self.effective_motion_tier();
         self.motion.on_layout_updated(
             self.layout.panel_w,
             self.layout.panel_h,
@@ -613,7 +660,7 @@ impl OtohaUiRenderer {
             &self.snapshot.preedit,
             top1,
             now_ms,
-            self.config.reduced_motion,
+            tier,
         );
         self.motion
             .hover
@@ -644,6 +691,7 @@ impl OtohaUiRenderer {
             .iter()
             .map(|c| (c.col_idx, c.scroll_offset))
             .collect();
+        let tier = self.effective_motion_tier();
         self.motion.on_matrix_updated(
             self.matrix_layout.panel_w,
             self.matrix_layout.panel_h,
@@ -653,7 +701,7 @@ impl OtohaUiRenderer {
             self.matrix_layout.vis_col_start,
             &col_scrolls,
             now_ms,
-            self.config.reduced_motion,
+            tier,
         );
         self.motion
             .hover
@@ -940,6 +988,22 @@ pub unsafe extern "C" fn otoha_ui_set_config(
             DEFAULT_MAX_LOGICAL_W
         },
     });
+}
+
+/// # Safety
+/// `ui` 必须有效或为 NULL。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn otoha_ui_set_motion_tier(ui: *mut OtohaUiRenderer, tier: u8) {
+    if ui.is_null() {
+        return;
+    }
+    let parsed = match tier {
+        1 => MotionTier::Lite,
+        2 => MotionTier::Reduced,
+        _ => MotionTier::Full,
+    };
+    // SAFETY: 非空指针。
+    unsafe { (&mut *ui).set_motion_tier(parsed) };
 }
 
 /// # Safety
@@ -2702,5 +2766,380 @@ mod tests {
             "cancel exit should sink slightly downward"
         );
         assert_eq!(r.measure(1035).visible, 0);
+    }
+
+    #[test]
+    fn motion_tier_lite_single_line_branches() {
+        let mut r = OtohaUiRenderer::new();
+        assert_eq!(r.effective_motion_tier(), MotionTier::Full);
+        r.set_motion_tier(MotionTier::Lite);
+        assert_eq!(r.effective_motion_tier(), MotionTier::Lite);
+
+        // 1. 首次呼出入场：85ms Decelerate（alpha 0.65 -> 1.0，offset_y +2.5px -> 0），关闭 caret_pulse
+        r.update_snapshot(sample_snapshot("今天", "", 0), 1000);
+        assert!((r.motion.entrance_alpha(1000) - 0.65).abs() < 1e-3);
+        assert!((r.motion.entrance_offset_y(1000) - 2.5).abs() < 1e-3);
+        assert_eq!(r.motion.caret_pulse_intensity(1000), 0.0);
+        assert_eq!(r.motion.caret_pulse_intensity(1020), 0.0);
+        assert_eq!(r.measure(1040).needs_next_frame, 1);
+        assert!(r.motion.entrance_alpha(1040) > 0.65 && r.motion.entrance_alpha(1040) < 1.0);
+        assert!(r.motion.entrance_offset_y(1040) > 0.0 && r.motion.entrance_offset_y(1040) < 2.5);
+        assert_eq!(r.measure(1085).needs_next_frame, 0);
+        assert!((r.motion.entrance_alpha(1085) - 1.0).abs() < 1e-3);
+        assert!(r.motion.entrance_offset_y(1085).abs() < 1e-3);
+
+        // 2. 面板外框宽高：跳过微缩防抖，统一高速临界阻尼 ω=72.0 ζ=1.0（零过冲且比 Full 收缩更快）
+        let w_short = r.layout.panel_w;
+        let mut s_long = sample_snapshot("今天天气确实非常晴朗舒适", "", 0);
+        s_long.preedit = "jin'tian'tian'qi'que'shi'fei'chang'qing'lang'shu'shi".into();
+        s_long.preedit_cursor = Some(s_long.preedit.len());
+        r.update_snapshot(s_long, 1200);
+        let w_long = r.layout.panel_w;
+        assert!(w_long > w_short + 60.0);
+        for dt in (5..=160).step_by(5) {
+            assert!(
+                r.motion.panel_w.value(1200 + dt) <= w_long + 0.01,
+                "Lite 面板变宽不应过冲 (dt={dt})"
+            );
+        }
+        assert_eq!(r.measure(1380).needs_next_frame, 0);
+
+        // 验证微缩场景下 Lite 跳过 140ms 微缩防抖，收敛速度明显高于 Full
+        let mut m_full = MotionState::default();
+        let mut m_lite = MotionState::default();
+        m_full.on_layout_updated(200.0, 60.0, None, None, 0.0, Some(0), Some(0), "ab", Some("一"), 0, MotionTier::Full);
+        m_lite.on_layout_updated(200.0, 60.0, None, None, 0.0, Some(0), Some(0), "ab", Some("一"), 0, MotionTier::Lite);
+        m_full.on_layout_updated(240.0, 60.0, None, None, 0.0, Some(0), Some(0), "abc", Some("一二"), 200, MotionTier::Full);
+        m_lite.on_layout_updated(240.0, 60.0, None, None, 0.0, Some(0), Some(0), "abc", Some("一二"), 200, MotionTier::Lite);
+        // 扩张后 50ms 内微缩 4px（命中 Full 微缩防抖 ω=22.0，Lite 直接走 ω=72.0）
+        m_full.on_layout_updated(236.0, 60.0, None, None, 0.0, Some(0), Some(0), "abcd", Some("一二"), 250, MotionTier::Full);
+        m_lite.on_layout_updated(236.0, 60.0, None, None, 0.0, Some(0), Some(0), "abcd", Some("一二"), 250, MotionTier::Lite);
+        assert!(
+            (m_lite.panel_w.value(280) - 236.0).abs() < (m_full.panel_w.value(280) - 236.0).abs(),
+            "Lite 微缩应跳过防抖并更快收敛"
+        );
+
+        // 3. 单行焦点胶囊：高速临界阻尼 ω=64.0 ζ=1.0（保留滑动但无过冲），pill_accent_height_scale 恒为 1.0
+        r.update_snapshot(sample_snapshot("今天", "", 0), 1500);
+        assert_eq!(r.measure(1700).needs_next_frame, 0);
+        let pill_start_x = r.motion.pill_x.value(1800);
+        r.update_snapshot(sample_snapshot("今天", "", 2), 1800);
+        let (pill_target_x, _, _, _) = r.layout.active_pill_rect().expect("selected pill");
+        assert!(pill_target_x > pill_start_x + 40.0);
+        let mid_x = r.motion.pill_x.value(1820);
+        assert!(mid_x > pill_start_x && mid_x < pill_target_x, "Lite 胶囊应保留平滑滑动");
+        for dt in (5..=200).step_by(5) {
+            let x = r.motion.pill_x.value(1800 + dt);
+            assert!(x <= pill_target_x + 0.01, "Lite 胶囊不应产生欠阻尼过冲 (dt={dt})");
+            assert_eq!(
+                r.motion.pill_accent_height_scale(1800 + dt),
+                1.0,
+                "Lite 主色竖条高度比例应恒为 1.0"
+            );
+        }
+        assert_eq!(r.measure(2000).needs_next_frame, 0);
+
+        // 4. 预编辑光标瞬移、关闭 caret_pulse、预编辑横滚瞬切
+        r.set_config(RenderConfig {
+            max_logical_w: 360.0,
+            ..RenderConfig::default()
+        });
+        let mut s_scroll = sample_snapshot("测试超长预编辑横向滚动瞬切", "", 0);
+        s_scroll.preedit = "ce'shi'chao'chang'yu'bian'ji'heng'xiang'gun'dong'shun'qie'yi'chu".into();
+        s_scroll.preedit_cursor = Some(s_scroll.preedit.len());
+        r.update_snapshot(s_scroll.clone(), 2100);
+        let pre = r.layout.preedit_row.as_ref().expect("preedit row");
+        assert!(pre.preedit_scroll_x > 0.0);
+        assert!(!r.motion.caret_x.is_active(2100));
+        assert!((r.motion.caret_x.value(2100) - pre.caret_x.unwrap()).abs() < 0.01);
+        assert_eq!(r.motion.caret_pulse_intensity(2100), 0.0);
+        assert!(!r.motion.preedit_scroll_x.is_active(2100));
+        assert!((r.motion.preedit_scroll_x.value(2100) - pre.preedit_scroll_x).abs() < 0.01);
+
+        // 5. 翻页轻滑关闭（瞬切）
+        r.set_config(RenderConfig::default());
+        let mut p0 = sample_snapshot("今天", "", 0);
+        p0.page_index = Some(0);
+        r.update_snapshot(p0, 2300);
+        let _ = r.measure(2500);
+        let mut p1 = sample_snapshot("昨天", "", 0);
+        p1.page_index = Some(1);
+        p1.has_prev_page = true;
+        r.update_snapshot(p1, 2600);
+        assert_eq!(r.motion.page_slide_x.value(2600), 0.0);
+        assert_eq!(r.motion.page_alpha.value(2600), 1.0);
+        assert!(!r.motion.page_slide_x.is_active(2600));
+        assert!(!r.motion.page_alpha.is_active(2600));
+
+        // 6. 差异字柔光与上浮关闭（同长 Tab 替换与前文纠错均不触发）
+        r.update_snapshot(sample_snapshot("今天天气真不错", "", 0), 2800);
+        r.update_snapshot(sample_snapshot("今天天汽真不错", "2/3", 0), 2850);
+        assert!(r.motion.diff_anim.is_none());
+        let mut rev0 = sample_snapshot("我在公园洽", "", 0);
+        rev0.preedit = "wo'zai'gong'yuan'qia".into();
+        r.update_snapshot(rev0, 2900);
+        let mut rev1 = sample_snapshot("我在公元前", "", 0);
+        rev1.preedit = "wo'zai'gong'yuan'qian".into();
+        r.update_snapshot(rev1, 2950);
+        assert!(r.motion.diff_anim.is_none());
+
+        // 7. 鼠标悬停底纹瞬切（关闭 85ms 交叉淡入淡出）
+        let _ = r.measure(3200);
+        assert!(r.set_hover_at(1, 3200));
+        assert!(!r.motion.hover.is_active(3200));
+        assert!(r.set_hover_at(2, 3210));
+        assert!(!r.motion.hover.is_active(3210));
+        let ov = r.motion.hover_overlays(3210);
+        assert!(ov[0].is_none(), "Lite 悬停不应保留旧项淡出通道");
+        let active_ov = ov[1].expect("Lite 悬停应立即点亮新项");
+        assert!((active_ov.alpha - 1.0).abs() < 1e-3);
+
+        // 8. 退场跳过淡出直接隐藏（含 Commit 与 Cancel，以及直接调用 begin_exit）
+        r.set_next_exit_reason(ExitReason::Commit);
+        r.update_snapshot(PanelSnapshot::default(), 3300);
+        assert_eq!(r.motion.phase, VisibilityPhase::Hidden);
+        assert_eq!(r.measure(3300).visible, 0);
+        assert_eq!(r.measure(3300).needs_next_frame, 0);
+
+        let mut direct_exit = MotionState::default();
+        direct_exit.on_layout_updated(200.0, 60.0, None, None, 0.0, Some(0), Some(0), "a", Some("啊"), 0, MotionTier::Full);
+        direct_exit.begin_exit(200, MotionTier::Lite, ExitReason::Cancel);
+        assert_eq!(direct_exit.phase, VisibilityPhase::Hidden);
+    }
+
+    #[test]
+    fn motion_tier_lite_matrix_branches() {
+        let mut r = OtohaUiRenderer::new();
+        r.set_motion_tier(MotionTier::Lite);
+
+        // 1. 直接展开矩阵：缩短至 100ms（alpha 0.65 -> 1.0，offset_y +2.5px -> 0）
+        r.update_matrix(sample_matrix_snapshot(MatrixZone::WordRows, 3, 0, 0, None), 0);
+        assert!((r.motion.entrance_alpha(0) - 0.65).abs() < 1e-3);
+        assert!((r.motion.entrance_offset_y(0) - 2.5).abs() < 1e-3);
+        assert_eq!(r.measure(50).needs_next_frame, 1);
+        assert_eq!(r.measure(100).needs_next_frame, 0);
+
+        // 2. 2D 高亮胶囊统一高速临界阻尼 ω=68.0 ζ=1.0（平滑滑移但零过冲）
+        let wide_rect = r.matrix_layout().active_pill_rect.expect("wide pill");
+        r.update_matrix(sample_matrix_snapshot(MatrixZone::CharRows, 3, 0, 0, None), 200);
+        let narrow_rect = r.matrix_layout().active_pill_rect.expect("narrow pill");
+        let mid = r.motion.matrix_pill_rect(220).expect("mid pill");
+        assert!(mid.1 > wide_rect.1 && mid.1 < narrow_rect.1);
+        for dt in (5..=200).step_by(5) {
+            let cur = r.motion.matrix_pill_rect(200 + dt).expect("pill");
+            assert!(cur.1 <= narrow_rect.1 + 0.01, "Lite 2D 胶囊 y 不应过冲 (dt={dt})");
+            assert!(cur.2 >= narrow_rect.2 - 0.01, "Lite 2D 胶囊 w 不应过冲 (dt={dt})");
+        }
+        assert_eq!(r.measure(400).needs_next_frame, 0);
+
+        // 3. 单列纵向滚动轻滑关闭（瞬切）
+        r.update_matrix(sample_matrix_snapshot(MatrixZone::CharRows, 3, 1, 1, None), 500);
+        assert!(r.motion.matrix_col_scroll_slide.is_none());
+        assert_eq!(r.motion.matrix_col_scroll_offset_y(3, 505), 0.0);
+
+        // 4. 超长句视口横移轻滑关闭（瞬切）
+        r.set_config(RenderConfig {
+            max_logical_w: 420.0,
+            ..RenderConfig::default()
+        });
+        let make_long_matrix = |focus_col: usize| -> MatrixSnapshot {
+            let n = 20usize;
+            MatrixSnapshot {
+                preedit: "ce'shi".repeat(10),
+                preedit_cursor: Some(60),
+                chunks: (0..n / 2)
+                    .map(|i| MatrixChunkInput {
+                        col_start: i * 2,
+                        col_end: i * 2 + 2,
+                        current_text: "测试".into(),
+                        min_margin: 1.0,
+                        pinned: false,
+                        explicit_pin: false,
+                        alt_words: vec!["策士".into()],
+                    })
+                    .collect(),
+                char_cols: (0..n)
+                    .map(|i| MatrixCharColInput {
+                        col_idx: i,
+                        current_char: "测".into(),
+                        margin: 1.0,
+                        pinned: false,
+                        scroll_offset: 0,
+                        alt_chars: vec!["策".into()],
+                    })
+                    .collect(),
+                word_row_count: 1,
+                visible_char_rows: 4,
+                focus_zone: MatrixZone::CharRows,
+                focus_col_idx: focus_col,
+                focus_row_in_zone: 0,
+                low_margin_threshold: 0.35,
+                visible: true,
+                ..MatrixSnapshot::default()
+            }
+        };
+        r.update_matrix(make_long_matrix(0), 700);
+        let vis0 = r.matrix_layout().vis_col_start;
+        r.update_matrix(make_long_matrix(18), 750);
+        assert_ne!(r.matrix_layout().vis_col_start, vis0);
+        assert_eq!(r.motion.matrix_viewport_slide_x.value(750), 0.0);
+        assert!(!r.motion.matrix_viewport_slide_x.is_active(750));
+
+        // 5. 矩阵悬停瞬切
+        assert!(r.matrix_set_hover_at(
+            MatrixHit::CharCell {
+                col_idx: 18,
+                row_in_zone: 0,
+            },
+            800
+        ));
+        assert!(!r.motion.hover.is_active(800));
+
+        // 6. 矩阵退场直接隐藏（跳过 90ms 淡出）
+        r.update_matrix(MatrixSnapshot::default(), 900);
+        assert_eq!(r.motion.phase, VisibilityPhase::Hidden);
+        assert_eq!(r.measure(900).visible, 0);
+        assert_eq!(r.measure(900).needs_next_frame, 0);
+
+        let mut direct_exit = MotionState::default();
+        direct_exit.on_matrix_updated(300.0, 220.0, None, None, 0.0, 0, &[], 0, MotionTier::Full);
+        direct_exit.begin_matrix_exit(250, MotionTier::Lite, ExitReason::Cancel);
+        assert_eq!(direct_exit.phase, VisibilityPhase::Hidden);
+    }
+
+    #[test]
+    fn motion_tier_reduced_cleanup_config_priority_and_c99_ffi() {
+        // 验证 re-export 与 repr(u8) 数值
+        assert_eq!(MotionTier::default(), MotionTier::Full);
+        assert_eq!(MotionTier::Full as u8, 0);
+        assert_eq!(MotionTier::Lite as u8, 1);
+        assert_eq!(MotionTier::Reduced as u8, 2);
+
+        let mut r = OtohaUiRenderer::new();
+
+        // 1. Reduced 档位：单行与矩阵全部直接落位且无后续补间帧
+        r.set_motion_tier(MotionTier::Reduced);
+        r.update_snapshot(sample_snapshot("今天天气真不错", "", 0), 0);
+        assert_eq!(r.measure(0).visible, 1);
+        assert_eq!(r.measure(0).needs_next_frame, 0);
+        assert!((r.motion.entrance_alpha(0) - 1.0).abs() < 1e-3);
+        assert_eq!(r.motion.entrance_offset_y(0), 0.0);
+        assert_eq!(r.motion.caret_pulse_intensity(0), 0.0);
+        assert_eq!(r.motion.pill_accent_height_scale(0), 1.0);
+
+        r.update_snapshot(sample_snapshot("今天天汽真不错", "2/3", 2), 50);
+        assert_eq!(r.measure(50).needs_next_frame, 0);
+        assert!(r.motion.diff_anim.is_none());
+
+        r.update_matrix(sample_matrix_snapshot(MatrixZone::WordRows, 3, 0, 0, None), 100);
+        assert_eq!(r.measure(100).needs_next_frame, 0);
+        r.update_matrix(sample_matrix_snapshot(MatrixZone::CharRows, 3, 1, 1, None), 120);
+        assert_eq!(r.measure(120).needs_next_frame, 0);
+        r.update_matrix(MatrixSnapshot::default(), 150);
+        assert_eq!(r.measure(150).visible, 0);
+
+        // 2. 运行时从 Full 切到 Reduced：立即清理悬停交叉淡入淡出与单行/矩阵退出态
+        r.set_motion_tier(MotionTier::Full);
+        r.update_snapshot(sample_snapshot("今天天气真不错", "", 0), 200);
+        assert!(r.set_hover_at(1, 220));
+        assert!(r.set_hover_at(2, 230));
+        assert!(r.motion.hover.is_active(235));
+        r.set_motion_tier(MotionTier::Reduced);
+        assert_eq!(r.hovered_hit, -1);
+        assert!(!r.motion.hover.is_active(235));
+        assert!(r.motion.hover_overlays(235).iter().all(Option::is_none));
+        assert_eq!(r.measure(235).needs_next_frame, 0);
+
+        // 单行退场途中切到 Reduced：立即收敛为隐藏
+        r.set_motion_tier(MotionTier::Full);
+        r.update_snapshot(sample_snapshot("今天", "", 0), 300);
+        let _ = r.measure(500);
+        r.update_snapshot(PanelSnapshot::default(), 520);
+        assert_eq!(r.motion.phase, VisibilityPhase::Exiting);
+        assert_eq!(r.measure(540).visible, 1);
+        r.set_motion_tier(MotionTier::Reduced);
+        assert_eq!(r.motion.phase, VisibilityPhase::Hidden);
+        assert_eq!(r.measure(540).visible, 0);
+
+        // 矩阵退场途中切到 Reduced：立即收敛为隐藏并复位模式
+        r.set_motion_tier(MotionTier::Full);
+        r.update_matrix(sample_matrix_snapshot(MatrixZone::HeaderRow0, 0, 0, 0, None), 600);
+        let _ = r.measure(850);
+        r.update_matrix(MatrixSnapshot::default(), 900);
+        assert_eq!(r.motion.phase, VisibilityPhase::Exiting);
+        r.set_motion_tier(MotionTier::Reduced);
+        assert_eq!(r.motion.phase, VisibilityPhase::Hidden);
+        assert_eq!(r.mode, ActiveMode::SingleLine);
+        assert_eq!(r.measure(920).visible, 0);
+
+        // 3. config.reduced_motion == true 优先级高于 motion_tier（Full / Lite 均降为 Reduced），
+        //    且生效档位始终维持 Reduced 时，外部电源变化切换 motion_tier 不应误清空悬停或无故标脏
+        r.set_motion_tier(MotionTier::Full);
+        r.set_config(RenderConfig {
+            reduced_motion: true,
+            ..RenderConfig::default()
+        });
+        assert_eq!(r.effective_motion_tier(), MotionTier::Reduced);
+        r.update_snapshot(sample_snapshot("优先级测试", "", 0), 1000);
+        assert_eq!(r.measure(1000).needs_next_frame, 0);
+        assert!(!r.layout_dirty);
+        assert!(r.set_hover_at(1, 1010));
+        assert_eq!(r.hovered_hit, 1);
+        assert!(r.motion.hover_overlays(1010)[1].is_some());
+        r.set_motion_tier(MotionTier::Lite);
+        assert_eq!(r.effective_motion_tier(), MotionTier::Reduced);
+        assert_eq!(r.hovered_hit, 1, "生效档位维持 Reduced 时不应清空当前悬停");
+        assert!(r.motion.hover_overlays(1010)[1].is_some());
+        assert!(!r.layout_dirty, "生效档位未变化时不应无故标脏重排");
+        r.set_motion_tier(MotionTier::Full);
+        assert_eq!(r.hovered_hit, 1);
+        assert!(!r.layout_dirty);
+        r.set_motion_tier(MotionTier::Lite);
+        assert_eq!(r.measure(1020).needs_next_frame, 0);
+        // 关闭 config.reduced_motion 后恢复先前设置的 Lite 档位
+        r.set_config(RenderConfig {
+            reduced_motion: false,
+            ..RenderConfig::default()
+        });
+        assert_eq!(r.effective_motion_tier(), MotionTier::Lite);
+
+        // 3.5 HoverTransition 在 Full 档位移出淡出途中，以 Lite/Reduced 传入 None 时应清理残留淡出通道
+        let mut hover = crate::motion::HoverTransition::default();
+        let rect = LogicalRect {
+            x: 10.0,
+            y: 10.0,
+            w: 60.0,
+            h: 28.0,
+        };
+        hover.set_target(Some(rect), 0, MotionTier::Full);
+        hover.set_target(None, 50, MotionTier::Full);
+        assert!(hover.is_active(60));
+        assert!(hover.overlays(60)[0].is_some());
+        hover.set_target(None, 60, MotionTier::Lite);
+        assert!(!hover.is_active(60));
+        assert!(hover.overlays(60).iter().all(Option::is_none));
+
+        hover.set_target(Some(rect), 100, MotionTier::Full);
+        hover.set_target(None, 150, MotionTier::Full);
+        assert!(hover.is_active(160));
+        hover.set_target(None, 160, MotionTier::Reduced);
+        assert!(!hover.is_active(160));
+        assert!(hover.overlays(160).iter().all(Option::is_none));
+
+        // 4. C99 ABI otoha_ui_set_motion_tier 映射与 NULL 安全
+        unsafe {
+            otoha_ui_set_motion_tier(std::ptr::null_mut(), 1);
+            let ui = otoha_ui_new();
+            assert_eq!((&*ui).effective_motion_tier(), MotionTier::Full);
+            otoha_ui_set_motion_tier(ui, 1);
+            assert_eq!((&*ui).effective_motion_tier(), MotionTier::Lite);
+            otoha_ui_set_motion_tier(ui, 2);
+            assert_eq!((&*ui).effective_motion_tier(), MotionTier::Reduced);
+            otoha_ui_set_motion_tier(ui, 0);
+            assert_eq!((&*ui).effective_motion_tier(), MotionTier::Full);
+            otoha_ui_set_motion_tier(ui, 99);
+            assert_eq!((&*ui).effective_motion_tier(), MotionTier::Full);
+            otoha_ui_free(ui);
+        }
     }
 }

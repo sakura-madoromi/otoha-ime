@@ -31,6 +31,14 @@ typedef struct OtohaUiConfig {
   uint32_t max_logical_w;   /**< 预编辑/候选窗最大逻辑宽度（0=默认 920px，防长句溢出屏幕） */
 } OtohaUiConfig;
 
+typedef enum OtohaUiMotionTier {
+  OTOHA_UI_MOTION_TIER_FULL = 0,
+  OTOHA_UI_MOTION_TIER_LITE = 1,
+  OTOHA_UI_MOTION_TIER_REDUCED = 2,
+} OtohaUiMotionTier;
+
+void otoha_ui_set_motion_tier(OtohaUiRenderer *ui, uint8_t tier);
+
 typedef struct OtohaUiCandidateInput {
   const char *label_ptr;
   size_t label_len;
