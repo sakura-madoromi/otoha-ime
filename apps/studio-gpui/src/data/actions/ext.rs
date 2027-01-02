@@ -24,8 +24,10 @@ pub struct FluentUiPrefsPatch {
     pub palette: Option<String>,
     /// 候选框字号（以 `0.1px` 定标，如 `175` 代表 `17.5px`，自动钳制至 `11.0..=28.0`）。
     pub font_size_x10: Option<u16>,
-    /// 候选框是否开启减弱动效。
+    /// 候选框是否开启减弱动效（兼容旧调用；与 `motion_mode` 双向同步）。
     pub reduced_motion: Option<bool>,
+    /// 候选框动效模式（`"auto"` / `"full"` / `"reduced"`；优先于 `reduced_motion`）。
+    pub motion_mode: Option<String>,
 }
 
 impl FluentUiPrefsPatch {
@@ -49,8 +51,15 @@ impl FluentUiPrefsPatch {
             let snapped = (raw * 2.0).round() / 2.0;
             prefs.fcitx5_fluent_ui_font_size = snapped.clamp(11.0, 28.0);
         }
-        if let Some(v) = self.reduced_motion {
+        if let Some(mode) = &self.motion_mode {
+            if matches!(mode.as_str(), "auto" | "full" | "reduced") {
+                prefs.fcitx5_fluent_ui_motion_mode = Some(mode.clone());
+                prefs.fcitx5_fluent_ui_reduced_motion = mode == "reduced";
+            }
+        } else if let Some(v) = self.reduced_motion {
             prefs.fcitx5_fluent_ui_reduced_motion = v;
+            prefs.fcitx5_fluent_ui_motion_mode =
+                Some(if v { "reduced" } else { "auto" }.to_owned());
         }
     }
 }

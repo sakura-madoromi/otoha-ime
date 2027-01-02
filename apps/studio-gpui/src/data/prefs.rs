@@ -87,6 +87,10 @@ pub struct StudioUiPrefs {
     pub fcitx5_fluent_ui_font_size: f64,
     /// 流畅候选框是否开启减弱动效。
     pub fcitx5_fluent_ui_reduced_motion: bool,
+    /// 流畅候选框动效模式（`"auto"` 自动性能感知 / `"full"` 完整 / `"reduced"` 减弱）。
+    /// 缺省为 `None` 时自动按旧键 `fcitx5_fluent_ui_reduced_motion` 迁移兼容。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fcitx5_fluent_ui_motion_mode: Option<String>,
     /// 未知扩展字段透传（供未来新增键无损保留），避免保存时被静默清空。
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
@@ -105,6 +109,7 @@ impl Default for StudioUiPrefs {
             fcitx5_fluent_ui_palette: "otoha".to_owned(),
             fcitx5_fluent_ui_font_size: DEFAULT_FLUENT_UI_FONT_SIZE,
             fcitx5_fluent_ui_reduced_motion: false,
+            fcitx5_fluent_ui_motion_mode: None,
             extra: BTreeMap::new(),
         }
     }
@@ -114,6 +119,25 @@ impl StudioUiPrefs {
     /// 返回与 `otoha-fluent-widgets` 对齐的主题模式枚举。
     pub fn theme_mode(&self) -> ThemeMode {
         self.theme.into()
+    }
+
+    /// 返回生效的流畅候选框动效模式（`"auto"` / `"full"` / `"reduced"`）。
+    ///
+    /// 当 `fcitx5_fluent_ui_motion_mode` 为合法三态值时优先使用；缺省或非法值时按旧键
+    /// `fcitx5_fluent_ui_reduced_motion` 迁移（`true` 为 `"reduced"`，`false` 为 `"auto"`）。
+    pub fn effective_fluent_ui_motion_mode(&self) -> &'static str {
+        match self.fcitx5_fluent_ui_motion_mode.as_deref() {
+            Some("auto") => "auto",
+            Some("full") => "full",
+            Some("reduced") => "reduced",
+            _ => {
+                if self.fcitx5_fluent_ui_reduced_motion {
+                    "reduced"
+                } else {
+                    "auto"
+                }
+            }
+        }
     }
 
     /// 返回当前用户默认的 `studio_ui.json` 路径（尊重 `XDG_CONFIG_HOME`）。
@@ -268,7 +292,55 @@ mod tests {
         assert_eq!(parsed.fcitx5_fluent_ui_palette, "otoha");
         assert_eq!(parsed.fcitx5_fluent_ui_font_size, 17.5);
         assert!(!parsed.fcitx5_fluent_ui_reduced_motion);
+        assert_eq!(parsed.fcitx5_fluent_ui_motion_mode, None);
+        assert_eq!(parsed.effective_fluent_ui_motion_mode(), "auto");
         assert_eq!(parsed.dashboard_layout.len(), 12);
         assert!(parsed.extra.is_empty());
+    }
+
+    #[test]
+    fn prefs_motion_mode_migrates_legacy_roundtrips_and_preserves_unknown() {
+        let legacy_reduced: StudioUiPrefs =
+            serde_json::from_str(r#"{"fcitx5_fluent_ui_reduced_motion":true}"#).unwrap();
+        assert_eq!(legacy_reduced.fcitx5_fluent_ui_motion_mode, None);
+        assert_eq!(legacy_reduced.effective_fluent_ui_motion_mode(), "reduced");
+
+        let legacy_auto: StudioUiPrefs =
+            serde_json::from_str(r#"{"fcitx5_fluent_ui_reduced_motion":false}"#).unwrap();
+        assert_eq!(legacy_auto.fcitx5_fluent_ui_motion_mode, None);
+        assert_eq!(legacy_auto.effective_fluent_ui_motion_mode(), "auto");
+
+        let invalid_fallback: StudioUiPrefs = serde_json::from_str(
+            r#"{"fcitx5_fluent_ui_reduced_motion":true,"fcitx5_fluent_ui_motion_mode":"turbo"}"#,
+        )
+        .unwrap();
+        assert_eq!(invalid_fallback.effective_fluent_ui_motion_mode(), "reduced");
+
+        let dir = std::env::temp_dir().join(format!(
+            "otoha-studio-prefs-motion-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("studio_ui.json");
+
+        let mut prefs = StudioUiPrefs {
+            fcitx5_fluent_ui_motion_mode: Some("full".to_owned()),
+            ..StudioUiPrefs::default()
+        };
+        prefs
+            .extra
+            .insert("unknown_ext".to_owned(), serde_json::json!({"flag": true}));
+        prefs.save_to(&path).expect("save motion_mode");
+
+        let loaded = StudioUiPrefs::load_from(&path);
+        assert_eq!(loaded.fcitx5_fluent_ui_motion_mode.as_deref(), Some("full"));
+        assert_eq!(loaded.effective_fluent_ui_motion_mode(), "full");
+        assert_eq!(loaded.extra.get("unknown_ext"), Some(&serde_json::json!({"flag": true})));
+
+        let raw: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(raw["fcitx5_fluent_ui_motion_mode"], "full");
+        assert_eq!(raw["unknown_ext"], serde_json::json!({"flag": true}));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -4,7 +4,8 @@
 //! - 关闭总开关时条件隐藏下方 4 项子配置；
 //! - 配色顺序严格为「跟随 Studio / 深色 / 浅色」；
 //! - 色调分段选项附带 `SegmentOption::with_dot` 色点（音羽青蓝 `#24c4b6` / 朦胧微樱 `#e6a4b5`）；
-//! - 字号整数按 `14 px` 显示、半像素按 `17.5 px` 显示；减弱动效文案限定于候选框。
+//! - 字号整数按 `14 px` 显示、半像素按 `17.5 px` 显示；
+//! - 动效模式采用三态分段选择器（自动 / 完整 / 减弱），仅作用于候选框，不影响 Studio 自身界面。
 
 use gpui::{
     Context, Div, Hsla, IntoElement, ParentElement, Rgba, SharedString, StatefulInteractiveElement,
@@ -39,7 +40,7 @@ pub(super) fn render_fluent_ui_group(
     let ui_theme = prefs.fcitx5_fluent_ui_theme.clone();
     let palette = prefs.fcitx5_fluent_ui_palette.clone();
     let font_size_x10 = (prefs.fcitx5_fluent_ui_font_size * 10.0).round() as u16;
-    let reduced = prefs.fcitx5_fluent_ui_reduced_motion;
+    let motion_mode = prefs.effective_fluent_ui_motion_mode();
 
     let mut rows = vec![
         settings_card(
@@ -71,11 +72,17 @@ pub(super) fn render_fluent_ui_group(
             SegmentOption::new("otoha", "音羽青蓝").with_dot(swatch_hsla(0x24, 0xc4, 0xb6)),
             SegmentOption::new("sakura", "朦胧微樱").with_dot(swatch_hsla(0xe6, 0xa4, 0xb5)),
         ];
+        let motion_opts = [
+            SegmentOption::new("auto", "自动"),
+            SegmentOption::new("full", "完整"),
+            SegmentOption::new("reduced", "减弱"),
+        ];
 
         let shell_theme = cx.entity().clone();
         let shell_palette = cx.entity().clone();
         let shell_dec = cx.entity().clone();
         let shell_inc = cx.entity().clone();
+        let shell_motion = cx.entity().clone();
 
         let ratio = ((f32::from(font_size_x10) - 110.0) / (280.0 - 110.0)).clamp(0.0, 1.0);
         let font_label = if font_size_x10 % 10 == 0 {
@@ -185,20 +192,31 @@ pub(super) fn render_fluent_ui_group(
 
         rows.push(
             settings_card(
-                Some(IconName::EyeOff),
-                "减弱候选框动态效果",
+                Some(IconName::Sliders),
+                "候选框动效模式",
                 Some(
-                    "关闭呼出上浮、焦点胶囊滑动与 Tab 差异字微动效，保留高精 Mica 材质并瞬切落位"
+                    "自动：笔记本优先读取 TLP 档位（平衡轻量 / 省电瞬切），无 TLP 时按交流电源切换；台式机保持完整动效"
                         .into(),
                 ),
-                toggle_switch("pref-fluent-reduced", reduced, false, theme)
-                    .on_click(cx.listener(move |this, _ev, _w, cx| {
-                        this.controller().update_fluent_ui_prefs(FluentUiPrefsPatch {
-                            reduced_motion: Some(!reduced),
-                            ..Default::default()
-                        });
-                        cx.notify();
-                    }))
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .justify_end()
+                    .child(segmented_control(
+                        "pref-fluent-motion-mode",
+                        &motion_opts,
+                        motion_mode,
+                        theme,
+                        move |id: SharedString, _w, cx| {
+                            shell_motion.update(cx, |s, cx| {
+                                s.controller().update_fluent_ui_prefs(FluentUiPrefsPatch {
+                                    motion_mode: Some(id.to_string()),
+                                    ..Default::default()
+                                });
+                                cx.notify();
+                            });
+                        },
+                    ))
                     .into_any_element(),
                 None,
                 theme,

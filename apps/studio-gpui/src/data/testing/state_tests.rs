@@ -99,6 +99,7 @@ fn fluent_ui_prefs_patch_clamps_font_and_validates_enums() {
         palette: Some("sakura".to_owned()),
         font_size_x10: Some(303),
         reduced_motion: Some(true),
+        motion_mode: None,
     }
     .apply_to(&mut prefs);
     assert!(!prefs.fcitx5_fluent_ui_enabled);
@@ -106,6 +107,31 @@ fn fluent_ui_prefs_patch_clamps_font_and_validates_enums() {
     assert_eq!(prefs.fcitx5_fluent_ui_palette, "sakura");
     assert_eq!(prefs.fcitx5_fluent_ui_font_size, 28.0);
     assert!(prefs.fcitx5_fluent_ui_reduced_motion);
+    assert_eq!(prefs.fcitx5_fluent_ui_motion_mode.as_deref(), Some("reduced"));
+    assert_eq!(prefs.effective_fluent_ui_motion_mode(), "reduced");
+
+    // 仅传旧字段 `reduced_motion: false` 时同步回 `"auto"`。
+    FluentUiPrefsPatch {
+        reduced_motion: Some(false),
+        ..Default::default()
+    }
+    .apply_to(&mut prefs);
+    assert!(!prefs.fcitx5_fluent_ui_reduced_motion);
+    assert_eq!(prefs.fcitx5_fluent_ui_motion_mode.as_deref(), Some("auto"));
+    assert_eq!(prefs.effective_fluent_ui_motion_mode(), "auto");
+
+    // 三态 `motion_mode` 合法值往返，并与 `reduced_motion` 双向同步（优先于旧字段）。
+    for (mode, expected_reduced) in [("full", false), ("reduced", true), ("auto", false)] {
+        FluentUiPrefsPatch {
+            motion_mode: Some(mode.to_owned()),
+            reduced_motion: Some(!expected_reduced),
+            ..Default::default()
+        }
+        .apply_to(&mut prefs);
+        assert_eq!(prefs.fcitx5_fluent_ui_motion_mode.as_deref(), Some(mode));
+        assert_eq!(prefs.fcitx5_fluent_ui_reduced_motion, expected_reduced);
+        assert_eq!(prefs.effective_fluent_ui_motion_mode(), mode);
+    }
 
     // 非法枚举值被忽略，过小字号钳制至 11.0，步进 0.5 对齐。
     FluentUiPrefsPatch {
@@ -114,11 +140,14 @@ fn fluent_ui_prefs_patch_clamps_font_and_validates_enums() {
         palette: Some("invalid".to_owned()),
         font_size_x10: Some(80),
         reduced_motion: None,
+        motion_mode: Some("turbo".to_owned()),
     }
     .apply_to(&mut prefs);
     assert_eq!(prefs.fcitx5_fluent_ui_theme, "light");
     assert_eq!(prefs.fcitx5_fluent_ui_palette, "sakura");
     assert_eq!(prefs.fcitx5_fluent_ui_font_size, 11.0);
+    assert_eq!(prefs.fcitx5_fluent_ui_motion_mode.as_deref(), Some("auto"));
+    assert!(!prefs.fcitx5_fluent_ui_reduced_motion);
 }
 
 #[test]
