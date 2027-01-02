@@ -77,20 +77,32 @@ pub fn panel_interactive(theme: &FluentTheme) -> Div {
         .hover(move |style| style.border_color(hover_border).bg(hover_bg).shadow(hover_shadows))
 }
 
-/// 构造带完整悬停抬升与按压阴影收敛的可交互卡片（`Stateful<Div>`）。
+/// 构造带完整悬停抬升与物理下压触感的可交互卡片（`Stateful<Div>`）。
 ///
-/// 适合方案选择卡、模型槽位卡等可点击卡片，可直接链式挂载 `.on_click(...)`。
+/// 适合方案选择卡、模型槽位卡等可点击卡片，可直接链式挂载 `.on_click(...)`；
+/// 按压时卡片下沉 `1px`、底部 `2px` 压边收薄为 `1px`、外投影塌陷并切入下沉表面底色。
 pub fn panel_interactive_card(id: impl Into<ElementId>, theme: &FluentTheme) -> Stateful<Div> {
     let (hover_border, hover_bg) = (theme.border_strong, theme.bg_elevated);
     let hover_shadows = theme.card_shadows_hover();
-    let active_bg = theme.bg_panel;
+    let active_bg = theme.bg_sunken;
     let active_shadows = theme.pressed_btn_shadows();
 
     panel_surface(theme)
         .id(id.into())
+        .relative()
+        .border_t_1()
+        .border_l_1()
+        .border_r_1()
+        .border_b_2()
         .cursor_pointer()
         .hover(move |s| s.border_color(hover_border).bg(hover_bg).shadow(hover_shadows))
-        .active(move |s| s.border_color(hover_border).bg(active_bg).shadow(active_shadows))
+        .active(move |s| {
+            s.top(px(1.0))
+                .border_b_1()
+                .border_color(hover_border)
+                .bg(active_bg)
+                .shadow(active_shadows)
+        })
 }
 
 /// 构造下沉凹槽容器（`--c-bg-sunken`）。
@@ -109,11 +121,14 @@ pub fn sunken_well(theme: &FluentTheme) -> Div {
 /// 构造静态键帽表面容器（`.keycap-surface`，兼容既有调用）。
 ///
 /// 显式约束 `.line_height(relative(1.0))` 避免继承外层 `1.55` 阅读行高，
-/// 并附带物理实体键帽底部斜边阴影。
+/// 并附带物理实体键帽 `2px` 底部斜边与方向性阴影。
 pub fn keycap_surface(theme: &FluentTheme, active: bool) -> Div {
     let base = div()
         .rounded(theme.radius.xs)
-        .border_1()
+        .border_t_1()
+        .border_l_1()
+        .border_r_1()
+        .border_b_2()
         .px(px(8.0))
         .py(px(5.0))
         .flex()
@@ -135,29 +150,41 @@ pub fn keycap_surface(theme: &FluentTheme, active: bool) -> Div {
     }
 }
 
-/// 构造可交互双拼实体键帽按钮（支持选中高亮、`;` 警示色、悬停反馈与按压底边收敛）。
+/// 构造可交互双拼实体键帽按钮（机械键帽斜边 + 选中高亮 + `;` 警示色 + `2px` 实体下压行程）。
 ///
-/// 调用方可继续链式挂载 `.on_hover(...)` 与 `.on_click(...)`，内部行元素显式居中不继承 `1.55` 行高。
+/// 常态具备 `3px` 机械键帽底唇与外投影；按压时底唇塌陷为 `1px`、整枚键帽下沉 `2px`
+/// 并切入深凹阴影，调用方可继续链式挂载 `.on_hover(...)` 与 `.on_click(...)`。
 pub fn keycap_button(
     id: impl Into<ElementId>,
     active: bool,
     is_semicolon: bool,
     theme: &FluentTheme,
 ) -> Stateful<Div> {
-    let (bg, border, hover_bg, hover_border) = if active {
-        (theme.primary_bg, theme.primary, theme.primary_bg, theme.primary)
+    let (bg, border, hover_bg, hover_border, pressed_bg, pressed_border) = if active {
+        (
+            theme.primary_bg,
+            theme.primary,
+            theme.primary_bg,
+            theme.primary,
+            theme.primary.opacity(0.24),
+            theme.primary_active,
+        )
     } else if is_semicolon {
         (
             theme.warning_bg,
-            theme.warning.opacity(0.40),
+            theme.warning.opacity(0.45),
             theme.warning_bg,
+            theme.warning,
+            theme.warning.opacity(0.24),
             theme.warning,
         )
     } else {
         (
             theme.bg_sunken,
-            theme.border,
+            theme.border_strong,
             theme.bg_elevated.opacity(0.75),
+            theme.border_strong,
+            theme.keycap_pressed_bg(),
             theme.border_strong,
         )
     };
@@ -165,11 +192,16 @@ pub fn keycap_button(
 
     div()
         .id(id.into())
+        .relative()
         .min_h(px(56.0))
         .px(px(9.0))
-        .py(px(6.0))
+        .pt(px(6.0))
+        .pb(px(5.0))
         .rounded(px(7.0))
-        .border_1()
+        .border_t_1()
+        .border_l_1()
+        .border_r_1()
+        .border_b_3()
         .border_color(border)
         .bg(bg)
         .shadow(theme.keycap_shadows())
@@ -179,5 +211,13 @@ pub fn keycap_button(
         .line_height(relative(1.0))
         .cursor_pointer()
         .hover(move |s| s.bg(hover_bg).border_color(hover_border))
-        .active(move |s| s.shadow(pressed_shadows))
+        .active(move |s| {
+            s.top(px(2.0))
+                .border_b_1()
+                .pt(px(7.0))
+                .pb(px(4.0))
+                .bg(pressed_bg)
+                .border_color(pressed_border)
+                .shadow(pressed_shadows)
+        })
 }

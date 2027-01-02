@@ -195,10 +195,17 @@ impl FluentTheme {
 
     /// 返回导航项与幽灵按钮按压态底色（`--c-nav-active`）。
     pub fn nav_active(&self) -> Hsla {
-        match self.mode {
-            ThemeMode::Dark => rgba(0xffffff13).into(),
-            ThemeMode::Light => rgba(0x0f172a12).into(),
-        }
+        if self.mode == ThemeMode::Dark { rgba(0xffffff13).into() } else { rgba(0x0f172a12).into() }
+    }
+
+    /// 返回导航项与幽灵按钮按下瞬间的加深按压底色。
+    pub fn nav_pressed(&self) -> Hsla {
+        if self.mode == ThemeMode::Dark { rgba(0xffffff22).into() } else { rgba(0x0f172a1f).into() }
+    }
+
+    /// 返回双拼键帽按下瞬间的下陷底色（深色更沉、浅色更荫，避免与常态混色）。
+    pub fn keycap_pressed_bg(&self) -> Hsla {
+        if self.mode == ThemeMode::Dark { rgb(0x14161b).into() } else { rgb(0xdce2ea).into() }
     }
 
     /// 构造深色 Graphite 主题令牌。
@@ -263,25 +270,34 @@ impl FluentTheme {
         vec![inset_edge(self.elevation_top, 1.0), inset_edge(self.elevation_bottom, -1.0), drop_shadow(lg, 4.0, 12.0, 0.0), drop_shadow(sm, 1.0, 2.0, 0.0)]
     }
 
-    /// 返回主操作按钮常态的方向性顶部微高光与浅投影。
+    /// 返回次级按钮常态的方向性顶部微高光与接地软投影（配合底部 `2px` 实体斜边）。
+    pub fn secondary_btn_shadows(&self) -> Vec<BoxShadow> {
+        let drop: Hsla = if self.mode == ThemeMode::Dark { rgba(0x0000005c).into() } else { rgba(0x0f172a1e).into() };
+        vec![inset_shadow(self.elevation_top, 1.5, 0.5, 0.0), drop_shadow(drop, 2.0, 4.0, 0.0)]
+    }
+
+    /// 返回主操作按钮常态的方向性顶部亮边、底缘微压与接地软投影。
     pub fn primary_btn_shadows(&self) -> Vec<BoxShadow> {
-        vec![inset_edge(rgba(0xffffff29).into(), 1.0), drop_shadow(rgba(0x00000024).into(), 1.0, 2.0, 0.0)]
+        let drop: Hsla = if self.mode == ThemeMode::Dark { rgba(0x0000004d).into() } else { rgba(0x0d8a8038).into() };
+        vec![inset_shadow(rgba(0xffffff3d).into(), 1.5, 0.5, 0.0), inset_shadow(rgba(0x00000028).into(), -1.5, 0.5, 0.0), drop_shadow(drop, 2.0, 5.0, 0.0)]
     }
 
-    /// 返回按钮与交互卡片按压态收敛阴影（移除外投影，转为顶部微内凹阴影）。
+    /// 返回按钮与交互卡片按压态收敛阴影（彻底移除外投影，转为越过边框可见的顶部内凹阴影）。
     pub fn pressed_btn_shadows(&self) -> Vec<BoxShadow> {
-        let top: Hsla = if self.mode == ThemeMode::Dark { rgba(0x00000048).into() } else { rgba(0x0f172a20).into() };
-        vec![inset_edge(top, 1.0)]
+        let top: Hsla = if self.mode == ThemeMode::Dark { rgba(0x00000066).into() } else { rgba(0x0f172a2b).into() };
+        vec![inset_shadow(top, 2.0, 3.0, 0.0)]
     }
 
-    /// 返回双拼实体键帽常态阴影栈（顶部微高光 + 底部 `2px` 实体键帽压边 + 浅外影）。
+    /// 返回双拼实体键帽常态阴影栈（顶缘微光 + 底部实体键帽接地外投影）。
     pub fn keycap_shadows(&self) -> Vec<BoxShadow> {
-        vec![inset_edge(self.card_highlight, 1.0), inset_edge(self.border_strong, -2.0), drop_shadow(rgba(0x00000024).into(), 1.0, 2.0, 0.0)]
+        let drop: Hsla = if self.mode == ThemeMode::Dark { rgba(0x00000066).into() } else { rgba(0x0f172a24).into() };
+        vec![inset_shadow(self.elevation_top, 1.5, 0.5, 0.0), drop_shadow(drop, 2.5, 4.0, 0.0)]
     }
 
-    /// 返回双拼键帽按压态阴影栈（底边压薄至 `1px` 模拟物理按键下压）。
+    /// 返回双拼键帽按压态阴影栈（移除外投影并转为较深的顶部键槽内陷阴影）。
     pub fn keycap_shadows_pressed(&self) -> Vec<BoxShadow> {
-        vec![inset_edge(self.border_strong, -1.0), inset_edge(rgba(0x00000026).into(), 1.0)]
+        let cavity: Hsla = if self.mode == ThemeMode::Dark { rgba(0x0000006e).into() } else { rgba(0x0f172a30).into() };
+        vec![inset_shadow(cavity, 2.5, 3.5, 0.0)]
     }
 
     /// 返回分段选择器选中胶囊的方向性微投影。
@@ -298,7 +314,11 @@ impl FluentTheme {
 }
 
 fn inset_edge(color: Hsla, offset_y: f32) -> BoxShadow {
-    BoxShadow { color, offset: point(px(0.0), px(offset_y)), blur_radius: px(0.0), spread_radius: px(0.0), inset: true }
+    inset_shadow(color, offset_y, 0.0, 0.0)
+}
+
+fn inset_shadow(color: Hsla, offset_y: f32, blur: f32, spread: f32) -> BoxShadow {
+    BoxShadow { color, offset: point(px(0.0), px(offset_y)), blur_radius: px(blur), spread_radius: px(spread), inset: true }
 }
 
 fn drop_shadow(color: Hsla, offset_y: f32, blur: f32, spread: f32) -> BoxShadow {
