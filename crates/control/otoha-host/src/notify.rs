@@ -1,10 +1,12 @@
-//! Linux 系统桌面通知与冷却去重（仅在守护进程自动拉起连续失败超阈值时发送）。
+//! 系统桌面通知与自动拉起失败冷却去重封装。
+//!
+//! 职责：控制连续自动拉起失败的 60 秒冷却时间戳，并将实际桌面通知下发委托给当前 [`crate::platform::PlatformHost`]。
+//! 边界：本模块不含 `#[cfg(target_os)]`，`OTOHA_NO_NOTIFY=1` 时静默跳过所有通知。
 //!
 //! 许可证：GPL-3.0-or-later
 
+use crate::platform;
 use otoha_protocol::paths::{env_flag_enabled, xdg_state_home};
-#[cfg(target_os = "linux")]
-use std::process::{Command, Stdio};
 use std::{
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
@@ -32,61 +34,17 @@ pub(crate) fn claim_notify_slot_at(stamp_path: &Path, now_secs: u64, cooldown_se
     true
 }
 
+/// 经由当前平台宿主发送一条系统桌面通知（`OTOHA_NO_NOTIFY=1` 或平台不支持时静默跳过）。
 pub fn send_desktop_notification(title: &str, body: &str, urgent: bool) {
     if env_flag_enabled("OTOHA_NO_NOTIFY") {
         return;
     }
-    #[cfg(target_os = "linux")]
-    {
-        let urgency = if urgent { "critical" } else { "normal" };
-        let notify_ok = Command::new("notify-send")
-            .args([
-                "-a",
-                "Otoha 音羽输入法",
-                "-i",
-                "otoha-studio",
-                "-u",
-                urgency,
-                title,
-                body,
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
-
-        if !notify_ok {
-            let _ = Command::new("busctl")
-                .args([
-                    "--user",
-                    "call",
-                    "org.freedesktop.Notifications",
-                    "/org/freedesktop/Notifications",
-                    "org.freedesktop.Notifications",
-                    "Notify",
-                    "susssasa{sv}i",
-                    "Otoha 音羽输入法",
-                    "0",
-                    "otoha-studio",
-                    title,
-                    body,
-                    "0",
-                    "0",
-                    "8000",
-                ])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (title, body, urgent);
-    }
+    platform::current_host().send_desktop_notification(title, body, urgent);
 }
 
+/// 在守护进程连续自动拉起失败超阈值后发送带 60 秒冷却去重的告警桌面通知。
+///
+/// 副作用：向 `$XDG_STATE_HOME/otoha/autostart-notify.stamp` 写入上次通知时间戳。
 pub fn send_autostart_failure_notification(failures: u32, last_error: &str) {
     if env_flag_enabled("OTOHA_NO_NOTIFY") {
         return;

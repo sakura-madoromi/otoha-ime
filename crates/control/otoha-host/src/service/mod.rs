@@ -1,30 +1,66 @@
-//! `otoha-runtime` 生命周期管理与平台服务托管入口（Linux `systemd --user` / macOS `launchd`）。
+//! `otoha-runtime` 生命周期管理、自动拉起重试与跨平台服务编排入口。
+//!
+//! 职责：对外暴露零 `#[cfg(target_os)]` 的服务启停、重启、安装、体检与二进制定位函数，底层统一委托 [`crate::platform::current_host`]。
+//! 边界：不直接调用系统服务命令或读取 `/proc`；Linux 专用实现拆分在 `systemd`/`locate`/`fcitx5_probe`/`doctor` 子模块中。
 //!
 //! 许可证：GPL-3.0-or-later
 
 #[cfg(target_os = "linux")]
-pub mod linux;
-#[cfg(target_os = "macos")]
-pub mod macos;
+pub(crate) mod doctor;
+#[cfg(target_os = "linux")]
+pub(crate) mod fcitx5_probe;
+#[cfg(target_os = "linux")]
+pub(crate) mod locate;
+#[cfg(target_os = "linux")]
+pub(crate) mod systemd;
 
-use crate::{ipc, notify};
+/// Linux 平台服务与 Fcitx5 探测兼容导出层（保留既有 `service::linux::*` 路径兼容）。
+#[cfg(target_os = "linux")]
+pub mod linux {
+    pub use super::doctor::collect_linux_fcitx5_doctor_checks;
+    pub use super::fcitx5_probe::{
+        Fcitx5ProcInfo, find_fcitx5_pid, inspect_fcitx5_process, reload_fcitx5_frontend,
+    };
+    pub use super::locate::{command_in_path, is_executable_file, locate_bin, locate_runtime_bin};
+    pub use super::systemd::{
+        WORKER_UNIT, install_services, query_status, restart_via_systemd, spawn_worker,
+        stop_via_systemd, uninstall_services,
+    };
+}
+
+use crate::{ipc, notify, platform};
 use anyhow::{Result, bail};
 use otoha_protocol::paths::env_flag_enabled;
 pub use otoha_protocol::types::{DEFAULT_UPDATE_POLL_INTERVAL_SECS, ServiceStatus};
 use serde::{Deserialize, Serialize};
 use std::{path::PathBuf, time::Duration};
 
+/// 自动拉起失败触发桌面告警通知的连续失败次数阈值。
 pub const AUTOSTART_NOTIFY_FAILURE_THRESHOLD: u32 = 3;
+/// 单次 `ensure_runtime` 调用允许的最大连续拉起尝试次数。
 pub const AUTOSTART_MAX_ATTEMPTS: u32 = AUTOSTART_NOTIFY_FAILURE_THRESHOLD + 1;
 
+/// 自动拉起守护进程的结果枚举，供 CLI 与 GUI 判断在线态或告警态。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum BootstrapOutcome {
+    /// 目标端点上的守护进程已在线，无需重复拉起。
     AlreadyOnline,
-    Started { attempts: u32 },
-    FailedNotified { failures: u32, last_error: String },
+    /// 经由若干次尝试后成功拉起并确认套接字就绪。
+    Started {
+        /// 最终成功时已执行的尝试次数（从 1 开始）。
+        attempts: u32,
+    },
+    /// 超出最大尝试次数仍未就绪，且已按冷却策略触发桌面告警通知。
+    FailedNotified {
+        /// 累计失败次数。
+        failures: u32,
+        /// 最后一次尝试失败的错误摘要。
+        last_error: String,
+    },
 }
 
+/// 返回当前可用的 `otohactl` 可执行文件路径字符串（若当前进程自身即 `otohactl` 则直接返回自身路径）。
 pub fn current_ctl_bin_string() -> String {
     if let Ok(exe) = std::env::current_exe()
         && exe
@@ -37,80 +73,17 @@ pub fn current_ctl_bin_string() -> String {
     locate_ctl_bin().to_string_lossy().to_string()
 }
 
-/// 统一按优先级定位 Otoha 同组可执行文件（支持可选环境变量覆盖、便携目录软链、同目录兄弟程序、用户目录、系统路径与 `PATH`）。
+/// 统一按平台优先级定位 Otoha 同组可执行文件（支持可选环境变量覆盖、便携软链、兄弟程序与 `PATH`）。
 pub fn locate_bin(name: &str, env_override: Option<&str>) -> Result<PathBuf> {
-    #[cfg(target_os = "linux")]
-    {
-        linux::locate_bin(name, env_override)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let bin_name = if cfg!(windows) && !name.ends_with(".exe") {
-            format!("{name}.exe")
-        } else {
-            name.to_owned()
-        };
-        if let Some(var) = env_override
-            && let Ok(env_bin) = std::env::var(var)
-            && !env_bin.trim().is_empty()
-        {
-            return Ok(PathBuf::from(env_bin.trim()));
-        }
-        if let Some(home) = otoha_protocol::paths::otoha_home_dir() {
-            let cand = home.join("current/bin").join(&bin_name);
-            if cand.is_file() {
-                return Ok(cand);
-            }
-        }
-        if let Ok(exe) = std::env::current_exe()
-            && let Some(dir) = exe.parent()
-        {
-            let adj = dir.join(&bin_name);
-            if adj.is_file() {
-                return Ok(adj);
-            }
-        }
-        #[cfg(target_os = "macos")]
-        {
-            if let Ok(home) = std::env::var("HOME")
-                && !home.is_empty()
-            {
-                let user_im = PathBuf::from(&home)
-                    .join("Library/Input Methods/Otoha.app/Contents/MacOS")
-                    .join(&bin_name);
-                if user_im.is_file() {
-                    return Ok(user_im);
-                }
-            }
-            for mac_sys in [
-                PathBuf::from("/Library/Input Methods/Otoha.app/Contents/MacOS").join(&bin_name),
-                PathBuf::from("/opt/homebrew/bin").join(&bin_name),
-                PathBuf::from("/usr/local/bin").join(&bin_name),
-            ] {
-                if mac_sys.is_file() {
-                    return Ok(mac_sys);
-                }
-            }
-        }
-        #[cfg(windows)]
-        if let Ok(local_app_data) = std::env::var("LOCALAPPDATA")
-            && !local_app_data.is_empty()
-        {
-            let p = PathBuf::from(&local_app_data).join("Otoha").join(&bin_name);
-            if p.is_file() {
-                return Ok(p);
-            }
-        }
-        Ok(PathBuf::from(bin_name))
-    }
+    platform::current_host().locate_bin(name, env_override)
 }
 
-/// 定位 `otoha-runtime` 可执行文件。
+/// 定位 `otoha-runtime` 可执行文件路径（支持 `OTOHA_RUNTIME_BIN` 覆盖）。
 pub fn locate_runtime_bin() -> Result<PathBuf> {
     locate_bin("otoha-runtime", Some("OTOHA_RUNTIME_BIN"))
 }
 
-/// 定位 `otohactl` 可执行文件（查找失败时回退裸命令名）。
+/// 定位 `otohactl` 可执行文件路径（查找失败时回退裸命令名）。
 pub fn locate_ctl_bin() -> PathBuf {
     locate_bin("otohactl", Some("OTOHA_CTL_BIN")).unwrap_or_else(|_| {
         PathBuf::from(if cfg!(windows) {
@@ -121,44 +94,19 @@ pub fn locate_ctl_bin() -> PathBuf {
     })
 }
 
-/// 判断给定命令是否存在于 `PATH` 中且具备可执行权限（不依赖外部 `which`）。
+/// 判断给定外部命令是否存在于 `PATH` 中且具备可执行权限（不依赖外部 `which`）。
 pub fn command_in_path(name: &str) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        linux::command_in_path(name)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let Some(path_var) = std::env::var_os("PATH") else {
-            return false;
-        };
-        std::env::split_paths(&path_var).any(|dir| dir.join(name).is_file())
-    }
+    platform::current_host().command_in_path(name)
 }
 
+/// 通过当前平台宿主拉起本地 `otoha-runtime` 守护进程并等待 `endpoint` 就绪。
 pub fn spawn_platform_worker(endpoint: &str) -> Result<()> {
-    #[cfg(target_os = "linux")]
-    {
-        linux::spawn_worker(endpoint)
-    }
-    #[cfg(target_os = "macos")]
-    {
-        macos::spawn_worker(endpoint)
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        let _ = endpoint;
-        bail!("当前操作系统暂不支持自动拉起 otoha-runtime")
-    }
+    platform::current_host().spawn_worker(endpoint)
 }
 
+/// 停止指定端点上的 `otoha-runtime` 守护进程（优先交由平台服务管理器，未托管时回退 IPC `shutdown`）。
 pub fn stop_runtime(endpoint: &str) -> Result<String> {
-    #[cfg(target_os = "linux")]
-    if let Ok(Some(msg)) = linux::stop_via_systemd(endpoint) {
-        return Ok(msg);
-    }
-    #[cfg(target_os = "macos")]
-    if let Ok(Some(msg)) = macos::stop_via_launchd(endpoint) {
+    if let Ok(Some(msg)) = platform::current_host().stop_via_manager(endpoint) {
         return Ok(msg);
     }
 
@@ -175,13 +123,9 @@ pub fn stop_runtime(endpoint: &str) -> Result<String> {
     bail!("已发送停止指令，但 otoha-runtime 未在超时前退出")
 }
 
+/// 重启指定端点上的 `otoha-runtime` 守护进程（优先平台服务管理器，未托管时回退 IPC 停止并重新拉起）。
 pub fn restart_runtime(endpoint: &str) -> Result<String> {
-    #[cfg(target_os = "linux")]
-    if let Ok(Some(msg)) = linux::restart_via_systemd(endpoint) {
-        return Ok(msg);
-    }
-    #[cfg(target_os = "macos")]
-    if let Ok(Some(msg)) = macos::restart_via_launchd(endpoint) {
+    if let Ok(Some(msg)) = platform::current_host().restart_via_manager(endpoint) {
         return Ok(msg);
     }
 
@@ -198,6 +142,7 @@ pub fn restart_runtime(endpoint: &str) -> Result<String> {
     Ok("已重新拉起本地 otoha-runtime 后台服务".to_owned())
 }
 
+/// 带上限重试与失败通知回调的通用拉起编排函数（无全局副作用，便于确定性单测）。
 pub fn ensure_runtime_with_retries<P, L, N, S>(
     max_attempts: u32,
     mut is_online: P,
@@ -242,6 +187,9 @@ where
     }
 }
 
+/// 确保目标端点上的 `otoha-runtime` 处于在线状态；离线时按上限自动拉起并在连续失败后发送桌面告警。
+///
+/// 环境变量 `OTOHA_NO_AUTOSTART=1` 时直接返回 [`BootstrapOutcome::AlreadyOnline`] 跳过拉起。
 pub fn ensure_runtime(endpoint: &str, quiet_notify: bool) -> BootstrapOutcome {
     if env_flag_enabled("OTOHA_NO_AUTOSTART") {
         return BootstrapOutcome::AlreadyOnline;
@@ -262,78 +210,35 @@ pub fn ensure_runtime(endpoint: &str, quiet_notify: bool) -> BootstrapOutcome {
     )
 }
 
+/// 基于已知守护进程在线状态构建当前平台 [`ServiceStatus`] 摘要（不重复发起 IPC 探测）。
 pub fn query_service_status_with_online(runtime_online: bool) -> ServiceStatus {
-    #[cfg(target_os = "linux")]
-    {
-        linux::query_status(runtime_online)
-    }
-    #[cfg(target_os = "macos")]
-    {
-        macos::query_status(runtime_online)
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        ServiceStatus {
-            platform: std::env::consts::OS.to_owned(),
-            manager: "none".to_owned(),
-            runtime_online,
-            runtime_service_installed: false,
-            runtime_service_enabled: false,
-            background_updater_active: runtime_online,
-            update_poll_interval_secs: DEFAULT_UPDATE_POLL_INTERVAL_SECS,
-            runtime_bin: locate_runtime_bin()
-                .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_else(|_| "otoha-runtime".to_owned()),
-            ctl_bin: current_ctl_bin_string(),
-        }
-    }
+    platform::current_host().query_service_status(runtime_online)
 }
 
+/// 探测指定端点在线状态并返回完整的平台 [`ServiceStatus`] 摘要。
 pub fn query_service_status(endpoint: &str) -> ServiceStatus {
     let runtime_online = ipc::get_status(endpoint).is_ok();
     query_service_status_with_online(runtime_online)
 }
 
+/// 注册并启用当前平台的用户级守护进程托管服务。
 pub fn install_services() -> Result<String> {
-    #[cfg(target_os = "linux")]
-    {
-        linux::install_services()
-    }
-    #[cfg(target_os = "macos")]
-    {
-        macos::install_services()
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        bail!("当前操作系统暂不支持原生服务注册")
-    }
+    platform::current_host().install_services()
 }
 
+/// 停用并清理当前平台的用户级守护进程托管服务。
 pub fn uninstall_services() -> Result<String> {
-    #[cfg(target_os = "linux")]
-    {
-        linux::uninstall_services()
-    }
-    #[cfg(target_os = "macos")]
-    {
-        macos::uninstall_services()
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        bail!("当前操作系统暂不支持原生服务卸载")
-    }
+    platform::current_host().uninstall_services()
 }
 
+/// 重载或冷重启当前平台的输入法前端（`restart_for_so` 为 `true` 时用于使新 `.so` 生效）。
 pub fn reload_frontend(restart_for_so: bool) -> Result<String> {
-    #[cfg(target_os = "linux")]
-    {
-        linux::reload_fcitx5_frontend(restart_for_so)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = restart_for_so;
-        Ok("当前平台无需执行 Linux Fcitx5 前端重载".to_owned())
-    }
+    platform::current_host().reload_frontend(restart_for_so)
+}
+
+/// 采集当前平台输入法前端专项体检条目列表（供 `otohactl doctor` 聚合展示）。
+pub fn collect_frontend_doctor_checks() -> Vec<serde_json::Value> {
+    platform::current_host().collect_frontend_doctor_checks()
 }
 
 #[cfg(test)]

@@ -1,4 +1,7 @@
-//! 与本地 `otoha-runtime` 守护进程通信的薄型 Unix Socket IPC 封装（含流式进度）。
+//! 与本地 `otoha-runtime` 守护进程通信的薄型同步 Unix Socket IPC 封装。
+//!
+//! 职责：复用 `otoha_protocol::client` 完成同步请求-响应往返，并将传输错误与业务失败归一化为 [`crate::error::CtlError`]。
+//! 边界：仅操作本机套接字，严禁发起网络请求；不持有长连接或内部后台线程。
 //!
 //! 许可证：GPL-3.0-or-later
 
@@ -12,10 +15,12 @@ pub use otoha_protocol::client::{
     client_roundtrip as roundtrip, client_roundtrip_stream as roundtrip_stream, default_endpoint,
 };
 
+/// 查询本地 `otoha-runtime` 守护进程健康与运行态摘要（2 秒超时）。
 pub fn get_status(endpoint: &str) -> Result<Value> {
     roundtrip(endpoint, &json!({"type": "status"}), Duration::from_secs(2))
 }
 
+/// 向本地 `otoha-runtime` 守护进程发送平滑停机指令（3 秒超时）。
 pub fn shutdown_worker(endpoint: &str) -> Result<Value> {
     roundtrip(
         endpoint,
@@ -24,7 +29,7 @@ pub fn shutdown_worker(endpoint: &str) -> Result<Value> {
     )
 }
 
-/// 将单次 RPC 请求发送至 `otoha-runtime` 并将连接失败统一映射为 `RUNTIME_OFFLINE`，业务失败保留结构化错误码。
+/// 发送单次同步 RPC 请求并将连接失败映射为 `RUNTIME_OFFLINE`，业务失败保留结构化错误码。
 pub fn call_rpc(endpoint: &str, req: &Value, timeout: Duration) -> CtlResult<Value> {
     let val = roundtrip(endpoint, req, timeout).map_err(|e| {
         CtlError::runtime_offline(format!(
@@ -34,7 +39,7 @@ pub fn call_rpc(endpoint: &str, req: &Value, timeout: Duration) -> CtlResult<Val
     check_reply_ok(val)
 }
 
-/// 发送支持流式进度回推的 RPC 请求（每条 `progress` 事件反序列化为强类型 `UpdateProgressEvent`）。
+/// 发送支持流式进度回推的 RPC 请求，并将每条 `progress` 帧解析为强类型 [`UpdateProgressEvent`]。
 pub fn call_rpc_stream<F>(
     endpoint: &str,
     req: &Value,
@@ -51,7 +56,7 @@ where
     })
 }
 
-/// 发送支持流式进度回推的 RPC 请求并直接透传原始 JSON 进度事件（供 Tauri 前端事件转发使用）。
+/// 发送支持流式进度回推的 RPC 请求并透传原始 JSON 进度帧。
 pub fn call_rpc_stream_raw<F>(
     endpoint: &str,
     req: &Value,
