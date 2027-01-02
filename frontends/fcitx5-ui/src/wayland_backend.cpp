@@ -92,6 +92,7 @@ struct WaylandDisplayState {
   float scale_factor = 1.0f;
   uint32_t alloc_logical_w = 0;
   uint32_t alloc_logical_h = 0;
+  uint64_t last_render_ms = 0;
   bool mapped = false;
   bool pending_redraw = false;
   bool pointer_inside = false;
@@ -171,9 +172,20 @@ static const wl_callback_listener kFrameListener = {
         wl_callback_destroy(cb);
         st->frame_cb = nullptr;
       }
-      if (st->mapped) {
-        st->renderAndCommit();
+      if (!st->mapped) return;
+      if (st->parent && st->parent->effectiveMotionTier() == OTOHA_UI_MOTION_TIER_LITE &&
+          st->last_render_ms > 0) {
+        const uint64_t now_ms = monotonicNowMs();
+        if (now_ms >= st->last_render_ms && now_ms - st->last_render_ms < 14ULL) {
+          if (st->surface) {
+            st->scheduleNextFrame();
+            wl_surface_commit(st->surface);
+            if (st->display) wl_display_flush(st->display);
+          }
+          return;
+        }
       }
+      st->renderAndCommit();
     },
 };
 
@@ -434,6 +446,7 @@ void WaylandDisplayState::scheduleDeferRedraw() {
 void WaylandDisplayState::hide() {
   cancelFrameCallback();
   pending_redraw = false;
+  last_render_ms = 0;
   defer_redraw.reset();
   if (parent) {
     parent->onBackendHidden();
@@ -574,11 +587,13 @@ void WaylandDisplayState::renderAndCommit() {
   }
   wl_surface_commit(surface);
   if (display) wl_display_flush(display);
+  last_render_ms = now_ms;
 }
 
 void WaylandDisplayState::destroySurface() {
   cancelFrameCallback();
   pending_redraw = false;
+  last_render_ms = 0;
   defer_redraw.reset();
   for (auto& s : slots) {
     s.destroy();

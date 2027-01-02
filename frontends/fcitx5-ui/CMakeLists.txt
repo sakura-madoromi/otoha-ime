@@ -23,6 +23,7 @@ otoha_resolve_build_version(_otoha_build_ver _otoha_git_commit "${PROJECT_VERSIO
 
 set(_otoha_ui_sources
     src/otoha_ui.cpp
+    src/power_monitor.cpp
 )
 set(_otoha_ui_libs
     Fcitx5::Core
@@ -139,4 +140,14 @@ if(BUILD_TESTING)
         m
     )
     add_test(NAME test_otoha_ui_ffi COMMAND test_otoha_ui_ffi)
+
+    add_executable(test_power_monitor
+        src/power_monitor.cpp
+        src/test_power_monitor.cpp
+    )
+    target_include_directories(test_power_monitor PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
+        "${_otoha_repo_root}/crates/ime-sdk/otoha-candidate-ui/include"
+    )
+    add_test(NAME test_power_monitor COMMAND test_power_monitor)
 endif()

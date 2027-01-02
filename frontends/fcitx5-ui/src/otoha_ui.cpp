@@ -141,6 +141,15 @@ OtohaUI::OtohaUI(fcitx::Instance* instance)
       renderer_(otoha_ui_new()),
       studio_prefs_path_(resolveStudioUiPrefsPath()) {
   reloadStudioPrefsIfChanged(true);
+  power_sample_ = power_monitor_.sample();
+  if (renderer_) {
+    applyRendererConfig(last_scale_factor_, last_max_logical_w_);
+  }
+  FCITX_INFO() << "otohaui: power monitor laptop="
+               << (power_sample_.is_laptop ? "true" : "false")
+               << " source=" << powerSourceKindName(power_sample_.source)
+               << " level=" << powerPerformanceLevelName(power_sample_.level)
+               << " motion_tier=" << motionTierName(effectiveMotionTier());
 
 #ifdef OTOHA_UI_ENABLE_WAYLAND
   wayland_ = std::make_unique<WaylandBackend>(this);
@@ -163,16 +172,35 @@ OtohaUI::OtohaUI(fcitx::Instance* instance)
       fcitx::EventType::InputContextCommitStringWithCursor, fcitx::EventWatcherPhase::Default,
       on_commit);
 
-  // 轻量 2 秒周期 stat() 监听 studio_ui.json 变更，保证 Studio 切主题或一键回退经典 UI 秒生效
+  // 轻量 2 秒周期 stat() 监听 studio_ui.json 变更，并在笔记本自动动效模式下轮询电源档位
   prefs_watch_timer_ = instance_->eventLoop().addTimeEvent(
       CLOCK_MONOTONIC, fcitx::now(CLOCK_MONOTONIC) + 2000000ULL, 200000ULL,
       [this](fcitx::EventSourceTime* ev, uint64_t) {
         const bool was_enabled = settings_.enabled;
-        if (reloadStudioPrefsIfChanged(false)) {
+        const bool prefs_changed = reloadStudioPrefsIfChanged(false);
+        bool tier_changed = false;
+        if (settings_.motion_mode == UiMotionMode::Auto && power_monitor_.isLaptop()) {
+          const uint8_t prev_tier = effectiveMotionTier();
+          const PowerSample next_sample = power_monitor_.sample();
+          if (next_sample != power_sample_) {
+            power_sample_ = next_sample;
+            const uint8_t next_tier = effectiveMotionTier();
+            if (next_tier != prev_tier) {
+              tier_changed = true;
+              FCITX_INFO() << "otohaui: motion tier switched "
+                           << motionTierName(prev_tier) << " -> " << motionTierName(next_tier)
+                           << " (source=" << powerSourceKindName(power_sample_.source)
+                           << ", level=" << powerPerformanceLevelName(power_sample_.level) << ")";
+            }
+          }
+        }
+        if (prefs_changed || tier_changed) {
           if (was_enabled != settings_.enabled) {
             notifyAvailabilityChanged();
           } else if (!suspended_ && last_ic_.isValid()) {
             update(fcitx::UserInterfaceComponent::InputPanel, last_ic_.get());
+          } else if (renderer_) {
+            applyRendererConfig(last_scale_factor_, last_max_logical_w_);
           }
         }
         ev->setNextInterval(2000000ULL);
@@ -254,9 +282,28 @@ bool OtohaUI::reloadStudioPrefsIfChanged(bool force) {
         next.font_size_px = std::clamp(fs, 11.0f, 28.0f);
       }
     }
-    if (auto it = parsed.find("fcitx5_fluent_ui_reduced_motion");
-        it != parsed.end() && it->is_boolean()) {
-      next.reduced_motion = it->get<bool>();
+    bool motion_mode_parsed = false;
+    if (auto it = parsed.find("fcitx5_fluent_ui_motion_mode");
+        it != parsed.end() && it->is_string()) {
+      const auto& mode = it->get_ref<const std::string&>();
+      if (mode == "auto") {
+        next.motion_mode = UiMotionMode::Auto;
+        motion_mode_parsed = true;
+      } else if (mode == "full") {
+        next.motion_mode = UiMotionMode::Full;
+        motion_mode_parsed = true;
+      } else if (mode == "reduced") {
+        next.motion_mode = UiMotionMode::Reduced;
+        motion_mode_parsed = true;
+      }
+    }
+    if (!motion_mode_parsed) {
+      if (auto it = parsed.find("fcitx5_fluent_ui_reduced_motion");
+          it != parsed.end() && it->is_boolean() && it->get<bool>()) {
+        next.motion_mode = UiMotionMode::Reduced;
+      } else {
+        next.motion_mode = UiMotionMode::Auto;
+      }
     }
     settings_ = next;
     return true;
@@ -265,16 +312,28 @@ bool OtohaUI::reloadStudioPrefsIfChanged(bool force) {
   }
 }
 
+uint8_t OtohaUI::effectiveMotionTier() const {
+  return resolveEffectiveMotionTier(settings_.motion_mode, power_sample_);
+}
+
 void OtohaUI::reloadConfig() {
   const bool was_enabled = settings_.enabled;
   reloadStudioPrefsIfChanged(true);
+  if (settings_.motion_mode == UiMotionMode::Auto && power_monitor_.isLaptop()) {
+    power_sample_ = power_monitor_.sample();
+  }
   if (was_enabled != settings_.enabled) {
     notifyAvailabilityChanged();
+  } else if (renderer_) {
+    applyRendererConfig(last_scale_factor_, last_max_logical_w_);
   }
 }
 
 bool OtohaUI::available() {
-  reloadStudioPrefsIfChanged(false);
+  if (reloadStudioPrefsIfChanged(false) && settings_.motion_mode == UiMotionMode::Auto &&
+      power_monitor_.isLaptop()) {
+    power_sample_ = power_monitor_.sample();
+  }
   if (!settings_.enabled) return false;
   bool any_backend = false;
 #ifdef OTOHA_UI_ENABLE_WAYLAND
@@ -331,13 +390,17 @@ void OtohaUI::hideAllBackends() {
 
 void OtohaUI::applyRendererConfig(float scale_factor, uint32_t max_logical_w) {
   if (!renderer_) return;
+  last_scale_factor_ = std::clamp(scale_factor, 0.75f, 4.0f);
+  last_max_logical_w_ = max_logical_w;
+  const uint8_t tier = effectiveMotionTier();
   OtohaUiConfig cfg{};
   cfg.theme = settings_.resolvedTheme();
-  cfg.reduced_motion = settings_.reduced_motion ? 1 : 0;
+  cfg.reduced_motion = (tier == OTOHA_UI_MOTION_TIER_REDUCED) ? 1 : 0;
   cfg.font_size_px = settings_.font_size_px;
-  cfg.scale_factor = std::clamp(scale_factor, 0.75f, 4.0f);
-  cfg.max_logical_w = max_logical_w;
+  cfg.scale_factor = last_scale_factor_;
+  cfg.max_logical_w = last_max_logical_w_;
   otoha_ui_set_config(renderer_, &cfg);
+  otoha_ui_set_motion_tier(renderer_, tier);
 }
 
 bool OtohaUI::resolveMatrixBridge() {
@@ -595,7 +658,10 @@ void OtohaUI::update(fcitx::UserInterfaceComponent component, fcitx::InputContex
     return;
   }
 
-  reloadStudioPrefsIfChanged(false);
+  if (reloadStudioPrefsIfChanged(false) && settings_.motion_mode == UiMotionMode::Auto &&
+      power_monitor_.isLaptop()) {
+    power_sample_ = power_monitor_.sample();
+  }
   if (!settings_.enabled) {
     matrix_mode_active_ = false;
     if (renderer_) otoha_ui_reset_immediate(renderer_);

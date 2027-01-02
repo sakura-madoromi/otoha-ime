@@ -178,6 +178,54 @@ int main() {
   assert(back.visible == 1);
   otoha_ui_set_ghost_punct(ui, nullptr, 0);
 
+  // 验证性能感知三档动效接口（otoha_ui_set_motion_tier）：
+  // 1) LITE 档首次呼出需有入场补间并在 95ms 内收敛，退场立即隐藏（零退场残帧）
+  otoha_ui_reset_immediate(ui);
+  otoha_ui_set_motion_tier(ui, OTOHA_UI_MOTION_TIER_LITE);
+  snap.visible = 1;
+  otoha_ui_update_snapshot(ui, &snap, 2000);
+  OtohaUiFrameMetrics ml_enter = otoha_ui_measure(ui, 2000);
+  assert(ml_enter.visible == 1);
+  assert(ml_enter.needs_next_frame == 1);
+  std::vector<uint8_t> lbuf(static_cast<size_t>(ml_enter.buffer_w) * ml_enter.buffer_h * 4, 0);
+  assert(otoha_ui_render_bgra(ui, 2000, lbuf.data(), ml_enter.buffer_w, ml_enter.buffer_h,
+                              ml_enter.buffer_w * 4));
+  OtohaUiFrameMetrics ml_settled = otoha_ui_measure(ui, 2095);
+  assert(ml_settled.visible == 1);
+  assert(ml_settled.needs_next_frame == 0);
+  lbuf.assign(static_cast<size_t>(ml_settled.buffer_w) * ml_settled.buffer_h * 4, 0);
+  assert(!otoha_ui_render_bgra(ui, 2095, lbuf.data(), ml_settled.buffer_w, ml_settled.buffer_h,
+                               ml_settled.buffer_w * 4));
+
+  snap.visible = 0;
+  otoha_ui_update_snapshot(ui, &snap, 2110);
+  OtohaUiFrameMetrics ml_exit = otoha_ui_measure(ui, 2110);
+  assert(ml_exit.visible == 0);
+  assert(ml_exit.needs_next_frame == 0);
+
+  // 2) REDUCED 档首次呼出与渲染均为零后续帧，退场同样立即隐藏
+  otoha_ui_set_motion_tier(ui, OTOHA_UI_MOTION_TIER_REDUCED);
+  snap.visible = 1;
+  otoha_ui_update_snapshot(ui, &snap, 2200);
+  OtohaUiFrameMetrics mr_enter = otoha_ui_measure(ui, 2200);
+  assert(mr_enter.visible == 1);
+  assert(mr_enter.needs_next_frame == 0);
+  std::vector<uint8_t> rbuf(static_cast<size_t>(mr_enter.buffer_w) * mr_enter.buffer_h * 4, 0);
+  assert(!otoha_ui_render_bgra(ui, 2200, rbuf.data(), mr_enter.buffer_w, mr_enter.buffer_h,
+                               mr_enter.buffer_w * 4));
+  size_t r_non_zero = 0;
+  for (uint8_t b : rbuf) {
+    if (b != 0) ++r_non_zero;
+  }
+  assert(r_non_zero > 200);
+
+  snap.visible = 0;
+  otoha_ui_update_snapshot(ui, &snap, 2220);
+  OtohaUiFrameMetrics mr_exit = otoha_ui_measure(ui, 2220);
+  assert(mr_exit.visible == 0);
+  assert(mr_exit.needs_next_frame == 0);
+  otoha_ui_set_motion_tier(ui, OTOHA_UI_MOTION_TIER_FULL);
+
   otoha_ui_free(ui);
   std::cout << "test_otoha_ui_ffi passed (buf=" << m.buffer_w << "x" << m.buffer_h
             << ", non_zero_bytes=" << non_zero << ", matrix_non_zero=" << m_non_zero << ")\n";

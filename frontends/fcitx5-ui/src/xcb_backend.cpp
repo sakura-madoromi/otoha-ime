@@ -428,7 +428,10 @@ void XcbDisplayState::hide() {
 
 void XcbDisplayState::scheduleFrame(bool freeze_pos) {
   if (!parent || !parent->instance() || frame_timer) return;
-  const uint64_t interval_us = std::clamp<uint64_t>(frame_interval_us, 6000ULL, 16667ULL);
+  uint64_t interval_us = std::clamp<uint64_t>(frame_interval_us, 6000ULL, 16667ULL);
+  if (parent->effectiveMotionTier() == OTOHA_UI_MOTION_TIER_LITE) {
+    interval_us = std::max<uint64_t>(interval_us, 16667ULL);
+  }
   const uint64_t accuracy_us = std::min<uint64_t>(1000ULL, interval_us / 6ULL);
   frame_timer = parent->instance()->eventLoop().addTimeEvent(
       CLOCK_MONOTONIC, fcitx::now(CLOCK_MONOTONIC) + interval_us, accuracy_us,

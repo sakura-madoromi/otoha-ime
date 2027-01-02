@@ -3,6 +3,7 @@
 #pragma once
 
 #include "otoha_ui_renderer.h"
+#include "power_monitor.h"
 
 #include <fcitx-utils/event.h>
 #include <fcitx/addonfactory.h>
@@ -38,7 +39,7 @@ struct UiSettings {
   UiPalette palette = UiPalette::Otoha;
   bool studio_theme_light = false;
   float font_size_px = 17.5f;
-  bool reduced_motion = false;
+  UiMotionMode motion_mode = UiMotionMode::Auto;
 
   uint8_t resolvedTheme() const {
     const bool is_light =
@@ -61,6 +62,7 @@ class OtohaUI final : public fcitx::UserInterface {
   fcitx::Instance* instance() const { return instance_; }
   OtohaUiRenderer* renderer() const { return renderer_; }
   const UiSettings& settings() const { return settings_; }
+  uint8_t effectiveMotionTier() const;
 
   bool available() override;
   void suspend() override;
@@ -103,6 +105,10 @@ class OtohaUI final : public fcitx::UserInterface {
   fcitx::Instance* instance_ = nullptr;
   OtohaUiRenderer* renderer_ = nullptr;
   UiSettings settings_;
+  PowerMonitor power_monitor_;
+  PowerSample power_sample_;
+  float last_scale_factor_ = 1.0f;
+  uint32_t last_max_logical_w_ = 0;
   bool initialized_ = false;
   bool suspended_ = true;
   uint64_t last_commit_ms_ = 0;
