@@ -169,6 +169,7 @@ where
 
             row = row.child(
                 div()
+                    .flex_shrink_0()
                     .w(px(18.0))
                     .flex()
                     .items_center()
@@ -183,10 +184,12 @@ where
             );
 
             if !collapsed {
-                row = row.child(div().flex_1().child(item.label.clone()));
+                row = row.child(div().flex_1().min_w_0().truncate().child(item.label.clone()));
                 if let Some(badge) = &item.badge {
                     row = row.child(
                         div()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
                             .px(px(6.0))
                             .py(px(1.0))
                             .rounded(px(999.0))
@@ -206,7 +209,9 @@ where
     }
 
     let mut rail = div()
+        .flex_shrink_0()
         .w(width)
+        .min_w(width)
         .h_full()
         .flex()
         .flex_col()

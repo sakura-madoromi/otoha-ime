@@ -43,8 +43,9 @@ pub(super) fn fetch_daemon_snapshot(endpoint: &str, range: StatsRange) -> Studio
         partial_completion_enabled: bool_field(status, "partial_completion_enabled", true),
         traditional_chinese: bool_field(status, "traditional_chinese", false),
         privacy_mode: bool_field(status, "privacy_mode", false),
-        auto_privacy_on_password: bool_field(cfg_obj, "auto_privacy_on_password", true),
-        candidate_page_size: cfg_obj["candidate_count"].as_u64().unwrap_or(5).clamp(3, 9) as u8,
+        auto_privacy_on_password: StudioConfigSummary::default().auto_privacy_on_password,
+        candidate_page_size: cfg_obj["candidate_page_size"].as_u64().unwrap_or(5).clamp(3, 9)
+            as u8,
         beam_width: cfg_obj["beam_width"].as_u64().unwrap_or(4).clamp(2, 8) as u8,
         input_scheme: non_empty_str(status, "input_scheme").unwrap_or_else(|| "full_pinyin".into()),
         app_modes: fetch_app_modes(endpoint),
@@ -67,6 +68,8 @@ pub(super) fn fetch_daemon_snapshot(endpoint: &str, range: StatsRange) -> Studio
     let mut packs = parse_packs(&raw["lexicon_packs"]["packs"], ExtensionPackKind::Lexicon);
     packs.extend(parse_packs(&raw["rule_packs"]["packs"], ExtensionPackKind::Rule));
 
+    let daemon_diag = ipc::call_rpc(endpoint, &json!({"type": "diagnostics"}), IPC_SHORT).ok();
+
     StudioSnapshot {
         runtime_online: true,
         model_ready: bool_field(status, "model_ready", false),
@@ -81,7 +84,7 @@ pub(super) fn fetch_daemon_snapshot(endpoint: &str, range: StatsRange) -> Studio
         user_phrases: fetch_user_phrases(endpoint),
         learned_phrases: fetch_learned_phrases(endpoint),
         stats: fetch_stats(endpoint, range),
-        diagnostics: build_diagnostics(endpoint, true, &runtime_version),
+        diagnostics: build_diagnostics(endpoint, true, &runtime_version, daemon_diag.as_ref()),
     }
 }
 
@@ -99,11 +102,10 @@ pub(super) fn apply_daemon_action(endpoint: &str, action: &StudioAction) -> Resu
             patch_config(endpoint, json!({"traditional_chinese": v}))
         }
         StudioAction::SetPrivacyMode(v) => patch_config(endpoint, json!({"privacy_mode": v})),
-        StudioAction::SetAutoPrivacyOnPassword(v) => {
-            patch_config(endpoint, json!({"auto_privacy_on_password": v}))
-        }
+        // `RuntimeConfig` 中不存在 `auto_privacy_on_password` 字段，忽略写入避免污染 config.json。
+        StudioAction::SetAutoPrivacyOnPassword(_) => Ok(()),
         StudioAction::SetCandidatePageSize(n) => {
-            patch_config(endpoint, json!({"candidate_count": (*n).clamp(3, 9)}))
+            patch_config(endpoint, json!({"candidate_page_size": (*n).clamp(3, 9)}))
         }
         StudioAction::SetBeamWidth(n) => {
             patch_config(endpoint, json!({"beam_width": (*n).clamp(2, 8)}))

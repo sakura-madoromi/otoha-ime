@@ -35,11 +35,10 @@ pub fn render(shell: &StudioAppShell, theme: &FluentTheme, cx: &mut Context<Stud
     let enabled_packs = packs.iter().filter(|p| p.enabled).count();
 
     let summary_strip = div()
-        .w_full()
-        .flex()
-        .gap(px(12.0))
+        .w_full().min_w_0().flex().gap(px(12.0))
         .child(summary_tile(
             "当前激活模型",
+            if online { "在线" } else { "离线" },
             &active_label,
             if pinned.is_some() { "已手动钉选（不自动覆盖）" } else { "随目录自动追新" },
             if online { BadgeTone::Signal } else { BadgeTone::Error },
@@ -47,6 +46,7 @@ pub fn render(shell: &StudioAppShell, theme: &FluentTheme, cx: &mut Context<Stud
         ))
         .child(summary_tile(
             "SAE 微调补丁",
+            if active_patches > 0 { "已挂载" } else { "未挂载" },
             &format!("{active_patches} / {}", patches.len()),
             "叠加挂载于激活模型，支持热切换",
             BadgeTone::Primary,
@@ -54,6 +54,7 @@ pub fn render(shell: &StudioAppShell, theme: &FluentTheme, cx: &mut Context<Stud
         ))
         .child(summary_tile(
             "扩展词库与规则包",
+            if enabled_packs > 0 { "已启用" } else { "未启用" },
             &format!("{enabled_packs} / {}", packs.len()),
             "OLP 词库包与 ORP 规则包热启停",
             BadgeTone::Info,
@@ -62,12 +63,8 @@ pub fn render(shell: &StudioAppShell, theme: &FluentTheme, cx: &mut Context<Stud
 
     // 本地导入栏
     let import_bar = panel_surface(theme)
-        .w_full()
-        .p(px(14.0))
-        .flex()
-        .items_center()
-        .gap(px(10.0))
-        .child(div().flex_1().child(shell.model_import_input().clone()))
+        .w_full().min_w_0().p(px(14.0)).flex().items_center().gap(px(10.0))
+        .child(div().flex_1().min_w_0().child(shell.model_import_input().clone()))
         .child(
             button("models-import-btn", "导入本地包", ButtonVariant::Secondary, theme).on_click(
                 cx.listener(move |this, _ev, _w, cx| {
@@ -111,7 +108,7 @@ pub fn render(shell: &StudioAppShell, theme: &FluentTheme, cx: &mut Context<Stud
                 badges = badges.child(status_badge("不兼容", BadgeTone::Error, false, theme));
             }
 
-            let mut actions = div().flex().items_center().gap(px(8.0));
+            let mut actions = div().flex_shrink_0().flex().items_center().gap(px(8.0));
             if is_pinned {
                 actions = actions.child(
                     button(format!("model-unpin-{idx}"), "取消钉选", ButtonVariant::Ghost, theme)
@@ -134,28 +131,14 @@ pub fn render(shell: &StudioAppShell, theme: &FluentTheme, cx: &mut Context<Stud
             }
 
             let mut card = panel_surface(theme)
-                .w_full()
-                .p(px(16.0))
-                .flex()
-                .flex_col()
-                .gap(px(12.0))
+                .w_full().min_w_0().p(px(16.0)).flex().flex_col().gap(px(12.0))
                 .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(12.0))
+                    div().w_full().min_w_0().flex().items_center().justify_between().gap(px(12.0))
                         .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(10.0))
+                            div().flex_1().min_w_0().flex().flex_wrap().items_center().gap(px(8.0))
                                 .child(
-                                    div()
-                                        .text_size(px(13.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme.text)
+                                    div().min_w_0().truncate().text_size(px(13.5))
+                                        .font_weight(FontWeight::SEMIBOLD).text_color(theme.text)
                                         .child(model.id.clone()),
                                 )
                                 .child(badges),
@@ -236,7 +219,7 @@ fn render_sae_well(
     theme: &FluentTheme,
     cx: &mut Context<StudioAppShell>,
 ) -> Div {
-    let mut well = sunken_well(theme).flex().flex_col().gap(px(8.0)).child(
+    let mut well = sunken_well(theme).w_full().min_w_0().flex().flex_col().gap(px(8.0)).child(
         div()
             .text_size(px(11.5))
             .font_weight(FontWeight::SEMIBOLD)
@@ -258,15 +241,10 @@ fn render_sae_well(
         let pid_remove = patch.id.clone();
         let active = patch.active;
         well = well.child(
-            div()
-                .w_full()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(10.0))
+            div().w_full().min_w_0().flex().items_center().justify_between().gap(px(10.0))
                 .child(
-                    div().flex().items_center().gap(px(8.0))
-                        .child(div().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(theme.text).child(patch.name.clone()))
+                    div().flex_1().min_w_0().flex().flex_wrap().items_center().gap(px(8.0))
+                        .child(div().min_w_0().truncate().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(theme.text).child(patch.name.clone()))
                         .child(status_badge(patch.size_label.clone(), BadgeTone::Neutral, false, theme))
                         .child(status_badge(
                             if active { "已挂载" } else { "未启用" },
@@ -276,7 +254,7 @@ fn render_sae_well(
                         )),
                 )
                 .child(
-                    div().flex().items_center().gap(px(6.0))
+                    div().flex_shrink_0().flex().items_center().gap(px(6.0))
                         .child(
                             button(format!("sae-toggle-{idx}"), if active { "停用" } else { "激活" }, ButtonVariant::Secondary, theme)
                                 .h(px(26.0))
@@ -309,19 +287,14 @@ fn render_sae_well(
     well
 }
 
-fn summary_tile(label: &str, figure: &str, sub: &str, tone: BadgeTone, theme: &FluentTheme) -> Div {
+fn summary_tile(label: &str, badge: &str, figure: &str, sub: &str, tone: BadgeTone, theme: &FluentTheme) -> Div {
     panel_surface(theme)
-        .flex_1()
-        .px(px(16.0))
-        .py(px(14.0))
-        .flex()
-        .flex_col()
-        .gap(px(6.0))
+        .flex_1().min_w_0().px(px(16.0)).py(px(14.0)).flex().flex_col().gap(px(6.0))
         .child(
-            div().flex().items_center().justify_between()
-                .child(div().text_size(px(12.0)).font_weight(FontWeight::MEDIUM).text_color(theme.text_secondary).child(label.to_owned()))
-                .child(status_badge(label.to_owned(), tone, true, theme)),
+            div().w_full().min_w_0().flex().items_center().justify_between().gap(px(8.0))
+                .child(div().min_w_0().truncate().text_size(px(12.0)).font_weight(FontWeight::MEDIUM).text_color(theme.text_secondary).child(label.to_owned()))
+                .child(status_badge(badge.to_owned(), tone, true, theme)),
         )
-        .child(div().text_size(px(16.0)).font_weight(FontWeight::SEMIBOLD).text_color(theme.text).child(figure.to_owned()))
-        .child(div().text_size(px(11.5)).text_color(theme.text_muted).child(sub.to_owned()))
+        .child(div().w_full().min_w_0().truncate().text_size(px(16.0)).font_weight(FontWeight::SEMIBOLD).text_color(theme.text).child(figure.to_owned()))
+        .child(div().w_full().min_w_0().text_size(px(11.5)).text_color(theme.text_muted).child(sub.to_owned()))
 }

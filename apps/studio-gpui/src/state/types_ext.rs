@@ -189,10 +189,25 @@ pub struct LearnedPhraseEntry {
     pub pinyin: String,
     /// 学习到的词组文本。
     pub text: String,
-    /// 累计上屏频次。
+    /// 累计显式上屏频次（映射自协议 `explicit_count`）。
     pub freq: u32,
-    /// 最近使用日期描述。
+    /// 最近使用日期描述（由协议 `updated_at` 格式化）。
     pub last_used: String,
+    /// 毕业所需显式确认次数（映射自协议 `required_count`）。
+    #[serde(default)]
+    pub required_count: u32,
+    /// 累计拒绝次数（映射自协议 `reject_count`）。
+    #[serde(default)]
+    pub reject_count: u32,
+    /// 词条来源标识（映射自协议 `origin`）。
+    #[serde(default)]
+    pub origin: String,
+    /// 当前生效阶段（`observing` / `active`，映射自协议 `stage`）。
+    #[serde(default)]
+    pub stage: String,
+    /// 最近更新 Unix 时间戳（秒，映射自协议 `updated_at`）。
+    #[serde(default)]
+    pub updated_at: i64,
 }
 
 /// 统计视图时间窗选项。

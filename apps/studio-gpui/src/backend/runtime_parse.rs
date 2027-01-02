@@ -3,17 +3,18 @@
 //! 从 `backend::runtime_rpc` 拆出以保持每个模块精炼（≤ 300 行），
 //! 纯值映射与只读查询，不包含写副作用。
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use otoha_host::{ipc, service};
 use otoha_protocol::types::UserPhrase;
 use serde_json::{Value, json};
 
+use super::runtime_metrics::{parse_learned_entries, parse_stats_report};
 use crate::state::{
-    AppModeRule, DailyTrendPoint, DiagnosticCheck, DiagnosticReport, DiagnosticSeverity,
-    DistributionItem, ExtensionPackKind, ExtensionPackSummary, KeyCapMeta, LearnedPhraseEntry,
-    ModelSummary, SaePatchSummary, SchemeSummary, StatsRange, StatsSnapshot, StudioSnapshot,
-    UserPhraseEntry,
+    AppModeRule, DiagnosticCheck, DiagnosticReport, DiagnosticSeverity, ExtensionPackKind,
+    ExtensionPackSummary, KeyCapMeta, LearnedPhraseEntry, ModelSummary, SaePatchSummary,
+    SchemeSummary, StatsRange, StatsSnapshot, StudioSnapshot, UserPhraseEntry,
 };
 
 const IPC_SHORT: Duration = Duration::from_secs(4);
@@ -22,12 +23,29 @@ pub(super) fn build_offline_snapshot(endpoint: &str, range: StatsRange) -> Studi
     StudioSnapshot {
         runtime_online: false,
         stats: StatsSnapshot { range, ..StatsSnapshot::default() },
-        diagnostics: build_diagnostics(endpoint, false, ""),
+        diagnostics: build_diagnostics(endpoint, false, "", None),
         ..StudioSnapshot::default()
     }
 }
 
-pub(super) fn build_diagnostics(endpoint: &str, online: bool, version: &str) -> DiagnosticReport {
+pub(super) fn build_diagnostics(
+    endpoint: &str,
+    online: bool,
+    version: &str,
+    daemon_diag: Option<&Value>,
+) -> DiagnosticReport {
+    let frontend = service::collect_frontend_doctor_checks();
+    merge_diagnostic_checks(endpoint, online, version, daemon_diag, &frontend)
+}
+
+pub(super) fn merge_diagnostic_checks(
+    endpoint: &str,
+    online: bool,
+    version: &str,
+    daemon_diag: Option<&Value>,
+    frontend_checks: &[Value],
+) -> DiagnosticReport {
+    let mut seen_ids = HashSet::new();
     let mut checks = vec![DiagnosticCheck {
         id: "runtime_ipc".to_owned(),
         title: "推理守护进程 Unix Socket".to_owned(),
@@ -39,24 +57,41 @@ pub(super) fn build_diagnostics(endpoint: &str, online: bool, version: &str) -> 
         },
         suggestion: (!online).then(|| "点击右上角「重启后台守护进程」尝试恢复连接".to_owned()),
     }];
-    for raw in service::collect_frontend_doctor_checks() {
-        let severity = match raw["status"].as_str().unwrap_or("ok") {
-            "ok" | "pass" => DiagnosticSeverity::Ok,
-            "warn" | "warning" => DiagnosticSeverity::Warning,
-            _ => DiagnosticSeverity::Error,
-        };
-        checks.push(DiagnosticCheck {
-            id: str_field(&raw, "id"),
-            title: non_empty_str(&raw, "title").unwrap_or_else(|| str_field(&raw, "name")),
-            severity,
-            summary: non_empty_str(&raw, "detail").unwrap_or_else(|| str_field(&raw, "message")),
-            suggestion: non_empty_str(&raw, "suggestion").or_else(|| non_empty_str(&raw, "hint")),
-        });
+    seen_ids.insert("runtime_ipc".to_owned());
+
+    if let Some(arr) = daemon_diag.and_then(|v| v["checks"].as_array()) {
+        for raw in arr {
+            let item = parse_diagnostic_check(raw);
+            if item.id.is_empty() || seen_ids.insert(item.id.clone()) {
+                checks.push(item);
+            }
+        }
+    }
+    for raw in frontend_checks {
+        let item = parse_diagnostic_check(raw);
+        if item.id.is_empty() || seen_ids.insert(item.id.clone()) {
+            checks.push(item);
+        }
     }
     DiagnosticReport {
         runtime_version: version.to_owned(),
         service_endpoint: endpoint.to_owned(),
         checks,
+    }
+}
+
+fn parse_diagnostic_check(raw: &Value) -> DiagnosticCheck {
+    let severity = match raw["status"].as_str().unwrap_or("ok") {
+        "ok" | "pass" => DiagnosticSeverity::Ok,
+        "warn" | "warning" => DiagnosticSeverity::Warning,
+        _ => DiagnosticSeverity::Error,
+    };
+    DiagnosticCheck {
+        id: str_field(raw, "id"),
+        title: non_empty_str(raw, "title").unwrap_or_else(|| str_field(raw, "name")),
+        severity,
+        summary: non_empty_str(raw, "detail").unwrap_or_else(|| str_field(raw, "message")),
+        suggestion: non_empty_str(raw, "suggestion").or_else(|| non_empty_str(raw, "hint")),
     }
 }
 
@@ -162,9 +197,15 @@ pub(super) fn parse_schemes(val: &Value) -> Vec<SchemeSummary> {
 pub(super) fn fetch_app_modes(endpoint: &str) -> Vec<AppModeRule> {
     ipc::call_rpc(endpoint, &json!({"type": "list_app_modes"}), IPC_SHORT)
         .ok()
-        .and_then(|v| v["apps"].as_array().cloned())
+        .map(|v| parse_app_modes(&v))
+        .unwrap_or_default()
+}
+
+pub(super) fn parse_app_modes(val: &Value) -> Vec<AppModeRule> {
+    val["entries"]
+        .as_array()
         .map(|arr| {
-            arr.into_iter()
+            arr.iter()
                 .filter_map(|a| {
                     let mode = a["override_mode"].as_str()?;
                     Some(AppModeRule {
@@ -202,19 +243,7 @@ pub(super) fn fetch_learned_phrases(endpoint: &str) -> Vec<LearnedPhraseEntry> {
         IPC_SHORT,
     )
     .ok()
-    .and_then(|v| v["entries"].as_array().cloned())
-    .map(|arr| {
-        arr.into_iter()
-            .filter_map(|e| {
-                Some(LearnedPhraseEntry {
-                    pinyin: e["pinyin_key"].as_str()?.to_owned(),
-                    text: e["word"].as_str()?.to_owned(),
-                    freq: e["count"].as_u64().unwrap_or(1) as u32,
-                    last_used: str_field(&e, "last_used"),
-                })
-            })
-            .collect()
-    })
+    .map(|v| parse_learned_entries(&v))
     .unwrap_or_default()
 }
 
@@ -226,53 +255,7 @@ pub(super) fn fetch_stats(endpoint: &str, range: StatsRange) -> StatsSnapshot {
     ) else {
         return StatsSnapshot { range, ..StatsSnapshot::default() };
     };
-    let s = &v["stats"];
-    let total_chars = s["total_chars"].as_u64().unwrap_or(0);
-    let total_keystrokes = s["total_keystrokes"].as_u64().unwrap_or(0);
-    let trend = s["daily_trend"]
-        .as_array()
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|p| {
-                    Some(DailyTrendPoint {
-                        label: p["date"].as_str()?.to_owned(),
-                        chars: p["chars"].as_u64().unwrap_or(0),
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    StatsSnapshot {
-        range,
-        total_chars,
-        total_keystrokes,
-        chars_per_keystroke: if total_keystrokes > 0 {
-            total_chars as f32 / total_keystrokes as f32
-        } else {
-            0.0
-        },
-        top1_hit_rate: s["top1_hit_rate"].as_f64().unwrap_or(0.0) as f32,
-        avg_latency_ms: s["avg_latency_ms"].as_f64().unwrap_or(0.0) as f32,
-        trend,
-        model_distribution: parse_dist(&s["model_distribution"]),
-        source_distribution: parse_dist(&s["source_distribution"]),
-    }
-}
-
-fn parse_dist(val: &Value) -> Vec<DistributionItem> {
-    val.as_array()
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|d| {
-                    Some(DistributionItem {
-                        label: d["label"].as_str()?.to_owned(),
-                        count: d["count"].as_u64().unwrap_or(0),
-                        ratio: d["ratio"].as_f64().unwrap_or(0.0) as f32,
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+    parse_stats_report(&v, range)
 }
 
 pub(super) fn normalize_app_mode_for_ui(mode: &str) -> &'static str {

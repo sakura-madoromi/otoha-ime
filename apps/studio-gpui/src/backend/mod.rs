@@ -8,7 +8,10 @@
 //! - `poller`：无窗托盘常驻期间运行的 6 小时轻量后台更新轮询线程（严格受隐私授权门控）。
 
 pub mod poller;
+mod runtime_metrics;
 mod runtime_parse;
+#[cfg(test)]
+mod runtime_parse_tests;
 mod runtime_rpc;
 mod updater_ops;
 

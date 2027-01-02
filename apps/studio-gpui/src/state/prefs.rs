@@ -4,10 +4,12 @@
 //! - 主题模式（深色 Graphite / 浅色 Cool Alabaster）；
 //! - 关闭窗口时最小化驻留托盘（`minimize_to_tray`）；
 //! - 开机自动最小化驻留托盘（`autostart_tray`）；
-//! - 左侧导航栏折叠状态（`sidebar_collapsed`）。
+//! - 左侧导航栏折叠状态（`sidebar_collapsed`）；
+//! - `fcitx5-otoha-ui` 候选框流畅外观 5 项偏好及未知扩展键透传。
 //!
 //! 所有写入均通过同目录临时文件落盘并原子重命名，避免中断产生半写入配置。
 
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -16,6 +18,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use anyhow::{Context, Result};
 use otoha_fluent::ThemeMode;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+const DEFAULT_FLUENT_UI_FONT_SIZE: f64 = 17.5;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -48,8 +53,8 @@ impl From<ThemeMode> for PersistedThemeMode {
     }
 }
 
-/// Studio 私有界面偏好数据结构（兼容旧版 `studio_ui.json` 字段名）。
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+/// Studio 私有界面偏好数据结构（兼容旧版 `studio_ui.json` 字段名与 `fcitx5-otoha-ui` 候选框偏好）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StudioUiPrefs {
     /// 界面主题明暗模式。
@@ -60,6 +65,36 @@ pub struct StudioUiPrefs {
     pub autostart_tray: bool,
     /// 左侧 `NavigationView` 导航栏是否处于折叠状态。
     pub sidebar_collapsed: bool,
+    /// 是否启用 `fcitx5-otoha-ui` 流畅动效候选框。
+    pub fcitx5_fluent_ui_enabled: bool,
+    /// 流畅候选框主题模式（`"auto"` / `"dark"` / `"light"`）。
+    pub fcitx5_fluent_ui_theme: String,
+    /// 流畅候选框配色方案（`"otoha"` / `"sakura"`）。
+    pub fcitx5_fluent_ui_palette: String,
+    /// 流畅候选框基础字号（像素）。
+    pub fcitx5_fluent_ui_font_size: f64,
+    /// 流畅候选框是否开启减弱动效。
+    pub fcitx5_fluent_ui_reduced_motion: bool,
+    /// 未知扩展字段透传（如 `dashboard_layout` 及未来新增键），避免保存时被静默清空。
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+impl Default for StudioUiPrefs {
+    fn default() -> Self {
+        Self {
+            theme: PersistedThemeMode::default(),
+            minimize_to_tray: false,
+            autostart_tray: false,
+            sidebar_collapsed: false,
+            fcitx5_fluent_ui_enabled: true,
+            fcitx5_fluent_ui_theme: "auto".to_owned(),
+            fcitx5_fluent_ui_palette: "otoha".to_owned(),
+            fcitx5_fluent_ui_font_size: DEFAULT_FLUENT_UI_FONT_SIZE,
+            fcitx5_fluent_ui_reduced_motion: false,
+            extra: BTreeMap::new(),
+        }
+    }
 }
 
 impl StudioUiPrefs {
@@ -147,6 +182,7 @@ mod tests {
             minimize_to_tray: true,
             autostart_tray: true,
             sidebar_collapsed: true,
+            ..StudioUiPrefs::default()
         };
         prefs.save_to(&path).expect("atomic save should succeed");
         assert_eq!(StudioUiPrefs::load_from(&path), prefs);
@@ -156,5 +192,69 @@ mod tests {
         assert_eq!(StudioUiPrefs::load_from(&path), StudioUiPrefs::default());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prefs_preserve_fluent_ui_fields_and_unknown_keys_across_save() {
+        let dir = std::env::temp_dir().join(format!(
+            "otoha-studio-prefs-preserve-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("studio_ui.json");
+
+        let seed = serde_json::json!({
+            "theme": "dark",
+            "minimize_to_tray": false,
+            "autostart_tray": false,
+            "fcitx5_fluent_ui_enabled": false,
+            "fcitx5_fluent_ui_theme": "light",
+            "fcitx5_fluent_ui_palette": "sakura",
+            "fcitx5_fluent_ui_font_size": 19.0,
+            "fcitx5_fluent_ui_reduced_motion": true,
+            "dashboard_layout": [{"id": "speed_kpi", "enabled": true, "span": 6}],
+            "future_plugin_flag": {"nested": 42}
+        });
+        fs::write(&path, serde_json::to_string_pretty(&seed).unwrap()).unwrap();
+
+        let mut loaded = StudioUiPrefs::load_from(&path);
+        assert!(!loaded.fcitx5_fluent_ui_enabled);
+        assert_eq!(loaded.fcitx5_fluent_ui_theme, "light");
+        assert_eq!(loaded.fcitx5_fluent_ui_palette, "sakura");
+        assert_eq!(loaded.fcitx5_fluent_ui_font_size, 19.0);
+        assert!(loaded.fcitx5_fluent_ui_reduced_motion);
+        assert!(loaded.extra.contains_key("dashboard_layout"));
+        assert!(loaded.extra.contains_key("future_plugin_flag"));
+
+        // 模拟在 GPUI 中切换主题与侧栏后保存，校验 5 个候选框字段与未知键均完好保留。
+        loaded.theme = PersistedThemeMode::Light;
+        loaded.sidebar_collapsed = true;
+        loaded.save_to(&path).unwrap();
+
+        let raw: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(raw["theme"], "light");
+        assert_eq!(raw["sidebar_collapsed"], true);
+        assert_eq!(raw["fcitx5_fluent_ui_enabled"], false);
+        assert_eq!(raw["fcitx5_fluent_ui_theme"], "light");
+        assert_eq!(raw["fcitx5_fluent_ui_palette"], "sakura");
+        assert_eq!(raw["fcitx5_fluent_ui_font_size"], 19.0);
+        assert_eq!(raw["fcitx5_fluent_ui_reduced_motion"], true);
+        assert_eq!(raw["dashboard_layout"], seed["dashboard_layout"]);
+        assert_eq!(raw["future_plugin_flag"], seed["future_plugin_flag"]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prefs_missing_fluent_ui_fields_use_expected_defaults() {
+        let parsed: StudioUiPrefs = serde_json::from_str(r#"{"theme":"light"}"#).unwrap();
+        assert_eq!(parsed.theme, PersistedThemeMode::Light);
+        assert!(parsed.fcitx5_fluent_ui_enabled);
+        assert_eq!(parsed.fcitx5_fluent_ui_theme, "auto");
+        assert_eq!(parsed.fcitx5_fluent_ui_palette, "otoha");
+        assert_eq!(parsed.fcitx5_fluent_ui_font_size, 17.5);
+        assert!(!parsed.fcitx5_fluent_ui_reduced_motion);
+        assert!(parsed.extra.is_empty());
     }
 }

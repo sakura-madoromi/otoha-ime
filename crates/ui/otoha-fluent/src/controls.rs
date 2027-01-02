@@ -80,7 +80,7 @@ pub fn button(
         .h(px(32.0))
         .px(px(12.0))
         .rounded(theme.radius.sm)
-        .flex()
+        .flex().flex_shrink_0().whitespace_nowrap()
         .items_center()
         .justify_center()
         .gap(px(6.0))
@@ -143,7 +143,7 @@ pub fn toggle_switch(
     div()
         .id(id.into())
         .w(px(40.0))
-        .h(px(22.0))
+        .h(px(22.0)).flex_shrink_0()
         .px(px(3.0))
         .rounded(px(999.0))
         .bg(track_bg)
@@ -174,7 +174,7 @@ where
     let prefix = id_prefix.into();
     let on_select = Rc::new(on_select);
 
-    let mut track = div()
+    let mut track = div().flex_shrink_0()
         .bg(theme.bg_sunken)
         .rounded(theme.radius.md)
         .border_1()
@@ -195,7 +195,7 @@ where
             .h(px(26.0))
             .px(px(10.0))
             .rounded(theme.radius.sm)
-            .flex()
+            .flex().flex_shrink_0().whitespace_nowrap()
             .items_center()
             .justify_center()
             .cursor_pointer()
@@ -252,7 +252,7 @@ pub fn status_badge(
         .text_color(fg)
         .text_size(px(11.5))
         .font_weight(FontWeight::MEDIUM)
-        .flex()
+        .flex().flex_shrink_0().whitespace_nowrap()
         .items_center()
         .gap(px(5.0))
         .when(show_dot, |d| {

@@ -29,7 +29,9 @@ pub fn mica_shell(theme: &FluentTheme) -> Div {
 pub fn page_canvas(theme: &FluentTheme) -> Div {
     div()
         .flex_1()
+        .min_w_0()
         .h_full()
+        .overflow_hidden()
         .bg(theme.bg_page)
         .rounded_tl(theme.radius.lg)
         .border_t_1()

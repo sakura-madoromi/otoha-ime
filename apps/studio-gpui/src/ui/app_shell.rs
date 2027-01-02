@@ -8,9 +8,10 @@
 use std::sync::Arc;
 
 use gpui::{
-    App, Context, Div, ElementId, Entity, FocusHandle, Focusable, FontWeight, InteractiveElement,
-    IntoElement, KeyDownEvent, ParentElement, Render, SharedString, StatefulInteractiveElement,
-    Styled, Window, WindowControlArea, div, px,
+    App, Context, Decorations, Div, ElementId, Entity, FocusHandle, Focusable, FontWeight,
+    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, SharedString,
+    StatefulInteractiveElement, Styled, Window, WindowControlArea, WindowControls, div,
+    prelude::FluentBuilder, px,
 };
 use otoha_fluent::{
     BadgeTone, ButtonVariant, FluentTextInput, FluentTheme, NavItem, NavSection, ThemeMode,
@@ -104,39 +105,56 @@ impl StudioAppShell {
         ]
     }
 
-    fn render_titlebar(&self, theme: &FluentTheme, cx: &mut Context<Self>) -> Div {
+    fn render_titlebar(
+        &self,
+        theme: &FluentTheme,
+        decorations: Decorations,
+        controls: WindowControls,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let (mode, collapsed, online) = self.controller.with_state(|s| {
             (s.prefs.theme_mode(), s.prefs.sidebar_collapsed, s.snapshot.runtime_online)
         });
+        let is_csd = matches!(decorations, Decorations::Client { .. });
         let next_mode = if mode == ThemeMode::Dark { ThemeMode::Light } else { ThemeMode::Dark };
-        let minimize_to_tray = self.controller.minimize_to_tray();
-        let ctrl_close = Arc::clone(&self.controller);
         let icon_btn = |id: &'static str, glyph: &'static str| {
             button(id, glyph, ButtonVariant::Ghost, theme).size(px(28.0)).px(px(0.0))
         };
 
-        div()
-            .h(px(40.0))
-            .w_full()
-            .px(px(12.0))
-            .flex()
-            .items_center()
-            .justify_between()
+        let mut right = div().flex_shrink_0().flex().items_center().gap(px(4.0))
+            .child(icon_btn("titlebar-sidebar-toggle", if collapsed { "☰" } else { "◧" }).on_click(
+                cx.listener(|this, _ev, _w, cx| {
+                    this.controller.update_prefs(|p| p.sidebar_collapsed = !p.sidebar_collapsed);
+                    cx.notify();
+                }),
+            ))
+            .child(icon_btn("titlebar-theme-toggle", if mode == ThemeMode::Dark { "☀" } else { "☾" })
+                .on_click(cx.listener(move |this, _ev, _w, cx| this.set_theme_mode(next_mode, cx))));
+
+        if is_csd {
+            let minimize_to_tray = self.controller.minimize_to_tray();
+            let ctrl_close = Arc::clone(&self.controller);
+            right = right
+                .when(controls.minimize, |d| {
+                    d.child(icon_btn("csd-min", "—").window_control_area(WindowControlArea::Min)
+                        .on_click(|_ev, window, _cx| window.minimize_window()))
+                })
+                .when(controls.maximize, |d| {
+                    d.child(icon_btn("csd-max", "□").window_control_area(WindowControlArea::Max)
+                        .on_click(|_ev, window, _cx| window.zoom_window()))
+                })
+                .child(icon_btn("csd-close", "✕").window_control_area(WindowControlArea::Close)
+                    .on_click(move |_ev, window, cx| {
+                        if minimize_to_tray { window.remove_window(); }
+                        else { ctrl_close.shutdown_tray(); cx.quit(); }
+                    }));
+        }
+
+        div().h(px(40.0)).w_full().min_w_0().px(px(12.0)).flex().items_center().justify_between().gap(px(8.0))
             .child(
-                div()
-                    .flex_1()
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    .gap(px(10.0))
-                    .window_control_area(WindowControlArea::Drag)
-                    .child(
-                        div()
-                            .text_size(px(13.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.text)
-                            .child("Otoha Studio"),
-                    )
+                div().flex_1().min_w_0().h_full().flex().items_center().gap(px(10.0))
+                    .when(is_csd, |d| d.window_control_area(WindowControlArea::Drag))
+                    .child(div().flex_shrink_0().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).text_color(theme.text).child("Otoha Studio"))
                     .child(status_badge(
                         if online { "守护进程在线" } else { "离线" },
                         if online { BadgeTone::Signal } else { BadgeTone::Error },
@@ -144,51 +162,7 @@ impl StudioAppShell {
                         theme,
                     )),
             )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.0))
-                    .child(
-                        icon_btn("titlebar-sidebar-toggle", if collapsed { "☰" } else { "◧" })
-                            .on_click(cx.listener(|this, _ev, _w, cx| {
-                                this.controller
-                                    .update_prefs(|p| p.sidebar_collapsed = !p.sidebar_collapsed);
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        icon_btn(
-                            "titlebar-theme-toggle",
-                            if mode == ThemeMode::Dark { "☀" } else { "☾" },
-                        )
-                        .on_click(cx.listener(move |this, _ev, _w, cx| {
-                            this.set_theme_mode(next_mode, cx);
-                        })),
-                    )
-                    .child(
-                        icon_btn("csd-min", "—")
-                            .window_control_area(WindowControlArea::Min)
-                            .on_click(|_ev, window, _cx| window.minimize_window()),
-                    )
-                    .child(
-                        icon_btn("csd-max", "□")
-                            .window_control_area(WindowControlArea::Max)
-                            .on_click(|_ev, window, _cx| window.zoom_window()),
-                    )
-                    .child(
-                        icon_btn("csd-close", "✕")
-                            .window_control_area(WindowControlArea::Close)
-                            .on_click(move |_ev, window, cx| {
-                                if minimize_to_tray {
-                                    window.remove_window();
-                                } else {
-                                    ctrl_close.shutdown_tray();
-                                    cx.quit();
-                                }
-                            }),
-                    ),
-            )
+            .child(right)
     }
 }
 
@@ -199,7 +173,9 @@ impl Focusable for StudioAppShell {
 }
 
 impl Render for StudioAppShell {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let decorations = window.window_decorations();
+        let controls = window.window_controls();
         let (route, theme, collapsed, online, update_ver, toast) = self.controller.with_state(|s| {
             (
                 s.route,
@@ -244,7 +220,9 @@ impl Render for StudioAppShell {
 
         let mut workspace_col = div()
             .w_full()
+            .min_w_0()
             .max_w(px(1080.0))
+            .mx_auto()
             .px(px(28.0))
             .py(px(22.0))
             .flex()
@@ -262,11 +240,12 @@ impl Render for StudioAppShell {
             .on_key_down(cx.listener(Self::on_key_down))
             .flex()
             .flex_col()
-            .child(self.render_titlebar(&theme, cx))
+            .child(self.render_titlebar(&theme, decorations, controls, cx))
             .child(
                 div()
                     .flex_1()
                     .w_full()
+                    .min_w_0()
                     .min_h(px(0.0))
                     .flex()
                     .child(nav)
@@ -308,6 +287,7 @@ impl Render for StudioAppShell {
 fn render_offline_banner(theme: &FluentTheme, cx: &mut Context<StudioAppShell>) -> Div {
     panel_surface(theme)
         .w_full()
+        .min_w_0()
         .px(px(16.0))
         .py(px(12.0))
         .flex()
@@ -316,12 +296,16 @@ fn render_offline_banner(theme: &FluentTheme, cx: &mut Context<StudioAppShell>) 
         .gap(px(12.0))
         .child(
             div()
+                .flex_1()
+                .min_w_0()
                 .flex()
                 .items_center()
                 .gap(px(10.0))
                 .child(status_badge("离线模式", BadgeTone::Error, true, theme))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
                         .text_size(px(12.5))
                         .text_color(theme.text_secondary)
                         .child("后台 OtohaRuntime 守护进程未连接，配置修改暂时不可用。"),

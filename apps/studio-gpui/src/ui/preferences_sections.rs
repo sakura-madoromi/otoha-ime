@@ -160,7 +160,7 @@ pub(super) fn render_app_modes_group(
     theme: &FluentTheme,
     cx: &mut Context<StudioAppShell>,
 ) -> Div {
-    let mut rules_well = sunken_well(theme).flex().flex_col().gap(px(8.0));
+    let mut rules_well = sunken_well(theme).w_full().min_w_0().flex().flex_col().gap(px(8.0));
     if cfg.app_modes.is_empty() {
         rules_well = rules_well.child(
             div()
@@ -179,17 +179,22 @@ pub(super) fn render_app_modes_group(
             rules_well = rules_well.child(
                 div()
                     .w_full()
+                    .min_w_0()
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap(px(10.0))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
                             .items_center()
                             .gap(px(8.0))
                             .child(
                                 div()
+                                    .min_w_0()
+                                    .truncate()
                                     .text_size(px(12.5))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.text)
@@ -219,10 +224,12 @@ pub(super) fn render_app_modes_group(
 
     let add_bar = div()
         .w_full()
+        .min_w_0()
         .flex()
+        .flex_wrap()
         .items_center()
         .gap(px(8.0))
-        .child(div().flex_1().child(shell.app_mode_input().clone()))
+        .child(div().flex_1().min_w(px(180.0)).child(shell.app_mode_input().clone()))
         .child(
             button("pref-add-ascii-rule", "添加为英文应用", ButtonVariant::Secondary, theme)
                 .on_click(cx.listener(move |this, _ev, _w, cx| {
@@ -261,6 +268,8 @@ pub(super) fn render_app_modes_group(
                 .into_any_element(),
                 Some(
                     div()
+                        .w_full()
+                        .min_w_0()
                         .flex()
                         .flex_col()
                         .gap(px(10.0))

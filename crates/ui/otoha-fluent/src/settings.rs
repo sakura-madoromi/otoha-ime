@@ -27,7 +27,7 @@ pub fn page_header(
     actions: Option<AnyElement>,
     theme: &FluentTheme,
 ) -> Div {
-    let mut left = div().flex().flex_col().gap(px(4.0)).child(
+    let mut left = div().flex_1().min_w_0().flex().flex_col().gap(px(4.0)).child(
         div()
             .text_size(px(20.0))
             .font_weight(FontWeight::SEMIBOLD)
@@ -45,11 +45,20 @@ pub fn page_header(
     }
 
     if let Some(meta_el) = meta {
-        left = left.child(div().pt(px(4.0)).flex().items_center().gap(px(6.0)).child(meta_el));
+        left = left.child(
+            div()
+                .pt(px(4.0))
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.0))
+                .child(meta_el),
+        );
     }
 
     let mut header = div()
         .w_full()
+        .min_w_0()
         .flex()
         .items_start()
         .justify_between()
@@ -57,7 +66,14 @@ pub fn page_header(
         .child(left);
 
     if let Some(actions_el) = actions {
-        header = header.child(div().flex().items_center().gap(px(8.0)).child(actions_el));
+        header = header.child(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(actions_el),
+        );
     }
 
     header
@@ -73,7 +89,7 @@ pub fn settings_group(
     rows: Vec<AnyElement>,
     theme: &FluentTheme,
 ) -> Div {
-    let mut heading_left = div().flex().flex_col().gap(px(2.0)).child(
+    let mut heading_left = div().flex_1().min_w_0().flex().flex_col().gap(px(2.0)).child(
         div()
             .text_size(px(12.0))
             .font_weight(FontWeight::SEMIBOLD)
@@ -92,6 +108,7 @@ pub fn settings_group(
 
     let mut header_row = div()
         .w_full()
+        .min_w_0()
         .px(px(2.0))
         .flex()
         .items_end()
@@ -100,7 +117,7 @@ pub fn settings_group(
         .child(heading_left);
 
     if let Some(right_el) = header_right {
-        header_row = header_row.child(right_el);
+        header_row = header_row.child(div().flex_shrink_0().child(right_el));
     }
 
     let mut stack = div().w_full().flex().flex_col().gap(px(8.0));
@@ -129,7 +146,7 @@ pub fn settings_card(
     footer: Option<AnyElement>,
     theme: &FluentTheme,
 ) -> Div {
-    let mut text_col = div().flex_1().flex().flex_col().gap(px(2.0)).child(
+    let mut text_col = div().flex_1().min_w_0().flex().flex_col().gap(px(2.0)).child(
         div()
             .text_size(px(13.0))
             .font_weight(FontWeight::MEDIUM)
@@ -146,10 +163,11 @@ pub fn settings_card(
         );
     }
 
-    let mut left_group = div().flex_1().flex().items_center().gap(px(12.0));
+    let mut left_group = div().flex_1().min_w_0().flex().items_center().gap(px(12.0));
     if let Some(glyph) = icon_glyph {
         left_group = left_group.child(
             div()
+                .flex_shrink_0()
                 .w(px(20.0))
                 .flex()
                 .items_center()
@@ -163,6 +181,7 @@ pub fn settings_card(
 
     let main_row = div()
         .w_full()
+        .min_w_0()
         .px(px(16.0))
         .py(px(12.0))
         .flex()
@@ -170,7 +189,7 @@ pub fn settings_card(
         .justify_between()
         .gap(px(14.0))
         .child(left_group)
-        .child(control);
+        .child(div().flex_shrink_0().child(control));
 
     let mut card = panel_surface(theme)
         .w_full()
@@ -215,7 +234,7 @@ where
     let hover_bg = theme.hover_tint;
     let chevron = if expanded { "▾" } else { "▸" };
 
-    let mut title_block = div().flex_1().flex().flex_col().gap(px(2.0)).child(
+    let mut title_block = div().flex_1().min_w_0().flex().flex_col().gap(px(2.0)).child(
         div()
             .text_size(px(13.0))
             .font_weight(FontWeight::MEDIUM)
@@ -232,7 +251,7 @@ where
         );
     }
 
-    let mut right_meta = div().flex().items_center().gap(px(10.0));
+    let mut right_meta = div().flex_shrink_0().flex().items_center().gap(px(10.0));
     if let Some(badge_el) = badge {
         right_meta = right_meta.child(badge_el);
     }
@@ -260,6 +279,7 @@ where
 
     panel_surface(theme)
         .w_full()
+        .min_w_0()
         .flex()
         .flex_col()
         .overflow_hidden()
@@ -268,6 +288,7 @@ where
             card.child(
                 div()
                     .w_full()
+                    .min_w_0()
                     .px(px(16.0))
                     .py(px(12.0))
                     .bg(theme.bg_sunken)

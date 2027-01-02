@@ -40,7 +40,7 @@ pub fn render(shell: &StudioAppShell, theme: &FluentTheme, cx: &mut Context<Stud
         .latest_app_version
         .as_deref()
         .is_some_and(|v| v != updater.current_version);
-    let mut hero_actions = div().flex().items_center().gap(px(8.0)).child(
+    let mut hero_actions = div().flex_shrink_0().flex().flex_wrap().items_center().gap(px(8.0)).child(
         button("upd-check-now", "检查更新", ButtonVariant::Secondary, theme).on_click(
             cx.listener(|this, _ev, _w, cx| {
                 this.controller().dispatch(StudioAction::CheckUpdatesNow);
@@ -80,6 +80,7 @@ pub fn render(shell: &StudioAppShell, theme: &FluentTheme, cx: &mut Context<Stud
 
     let mut hero = panel_surface(theme)
         .w_full()
+        .min_w_0()
         .p(px(18.0))
         .flex()
         .flex_col()
@@ -87,18 +88,23 @@ pub fn render(shell: &StudioAppShell, theme: &FluentTheme, cx: &mut Context<Stud
         .child(
             div()
                 .w_full()
+                .min_w_0()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap(px(12.0))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
                         .flex()
                         .flex_col()
                         .gap(px(4.0))
                         .child(
                             div()
                                 .flex()
+                                .flex_wrap()
                                 .items_center()
                                 .gap(px(8.0))
                                 .child(
@@ -138,12 +144,16 @@ pub fn render(shell: &StudioAppShell, theme: &FluentTheme, cx: &mut Context<Stud
     if let Some(progress) = &updater.progress {
         hero = hero.child(
             sunken_well(theme)
+                .w_full()
+                .min_w_0()
                 .flex()
                 .items_center()
                 .justify_between()
                 .gap(px(12.0))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
                         .flex()
                         .flex_col()
                         .gap(px(2.0))
@@ -161,7 +171,7 @@ pub fn render(shell: &StudioAppShell, theme: &FluentTheme, cx: &mut Context<Stud
                                 .child(progress.detail.clone()),
                         ),
                 )
-                .child(slider_track(progress.ratio, theme)),
+                .child(div().flex_shrink_0().child(slider_track(progress.ratio, theme))),
         );
     }
 
@@ -184,10 +194,12 @@ pub fn render(shell: &StudioAppShell, theme: &FluentTheme, cx: &mut Context<Stud
 
     let mirror_bar = div()
         .w_full()
+        .min_w_0()
         .flex()
+        .flex_wrap()
         .items_center()
         .gap(px(8.0))
-        .child(div().flex_1().child(shell.mirror_endpoint_input().clone()))
+        .child(div().flex_1().min_w(px(180.0)).child(shell.mirror_endpoint_input().clone()))
         .child(
             button("upd-save-mirror", "保存镜像", ButtonVariant::Secondary, theme).on_click(
                 cx.listener(move |this, _ev, _w, cx| {

@@ -39,8 +39,8 @@ pub fn render(shell: &StudioAppShell, theme: &FluentTheme, cx: &mut Context<Stud
         .or_else(|| schemes.first())
         .cloned();
 
-    // 方案选择卡片网格（按行排布）
-    let mut scheme_grid = div().w_full().flex().flex_wrap().gap(px(10.0));
+    // 方案选择卡片网格（自适应宽度换行）
+    let mut scheme_grid = div().w_full().min_w_0().flex().flex_wrap().gap(px(10.0));
     for (idx, scheme) in schemes.iter().enumerate() {
         let is_active = scheme.id == active_id;
         let sid = scheme.id.clone();
@@ -51,7 +51,8 @@ pub fn render(shell: &StudioAppShell, theme: &FluentTheme, cx: &mut Context<Stud
         };
         scheme_grid = scheme_grid.child(
             card.id(format!("scheme-card-{idx}"))
-                .w(px(230.0))
+                .flex_1()
+                .min_w(px(200.0))
                 .p(px(14.0))
                 .flex()
                 .flex_col()
@@ -64,12 +65,14 @@ pub fn render(shell: &StudioAppShell, theme: &FluentTheme, cx: &mut Context<Stud
                 }))
                 .child(
                     div()
+                        .w_full().min_w_0()
                         .flex()
                         .items_center()
                         .justify_between()
                         .gap(px(6.0))
                         .child(
                             div()
+                                .min_w_0().truncate()
                                 .text_size(px(13.5))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.text)
@@ -125,18 +128,21 @@ fn render_keyboard_panel(
     cx: &mut Context<StudioAppShell>,
 ) -> Div {
     let mut panel = panel_surface(theme)
-        .w_full()
+        .w_full().min_w_0()
         .p(px(18.0))
         .flex()
         .flex_col()
         .gap(px(14.0))
         .child(
             div()
+                .w_full().min_w_0()
                 .flex()
                 .items_center()
                 .justify_between()
+                .gap(px(10.0))
                 .child(
                     div()
+                        .flex_1().min_w_0().truncate()
                         .text_size(px(14.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.text)
@@ -171,8 +177,8 @@ fn render_keyboard_panel(
 
     panel = panel
         .child(render_key_row(&ROW_1, 0.0, &lookup, selected_key, theme, cx))
-        .child(render_key_row(&row2_keys, 18.0, &lookup, selected_key, theme, cx))
-        .child(render_key_row(&ROW_3, 42.0, &lookup, selected_key, theme, cx));
+        .child(render_key_row(&row2_keys, 14.0, &lookup, selected_key, theme, cx))
+        .child(render_key_row(&ROW_3, 28.0, &lookup, selected_key, theme, cx));
 
     let detail = if let Some(cap) = lookup(selected_key) {
         let init_text = if cap.initial.is_empty() { "无独立声母" } else { &cap.initial };
@@ -220,7 +226,7 @@ fn render_key_row<'a>(
     theme: &FluentTheme,
     cx: &mut Context<StudioAppShell>,
 ) -> Div {
-    let mut row = div().flex().items_center().gap(px(6.0)).pl(px(indent_px));
+    let mut row = div().w_full().min_w_0().flex().items_center().gap(px(6.0)).pl(px(indent_px));
     for &k in keys {
         let active = k == selected_key;
         let meta = lookup(k);
@@ -236,7 +242,7 @@ fn render_key_row<'a>(
         row = row.child(
             keycap_surface(theme, active)
                 .id(format!("keycap-{k}"))
-                .w(px(64.0))
+                .flex_1().min_w_0().max_w(px(74.0)).overflow_hidden()
                 .h(px(52.0))
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _ev, _w, cx| {
@@ -245,7 +251,7 @@ fn render_key_row<'a>(
                 }))
                 .child(
                     div()
-                        .w_full()
+                        .w_full().min_w_0()
                         .flex()
                         .items_center()
                         .justify_between()
@@ -265,6 +271,7 @@ fn render_key_row<'a>(
                 )
                 .child(
                     div()
+                        .w_full().min_w_0().truncate()
                         .text_size(px(10.5))
                         .text_color(theme.text_muted)
                         .child(finals_label),
@@ -301,11 +308,11 @@ fn render_custom_editor(
         )
         .child(
             div()
-                .w_full()
-                .flex()
+                .w_full().min_w_0()
+                .flex().flex_wrap()
                 .items_center()
                 .gap(px(8.0))
-                .child(div().w(px(220.0)).child(shell.custom_scheme_input().clone()))
+                .child(div().flex_1().min_w(px(180.0)).max_w(px(260.0)).child(shell.custom_scheme_input().clone()))
                 .child(
                     button("scheme-save-custom", "应用自定义映射", ButtonVariant::Secondary, theme)
                         .on_click(cx.listener(move |this, _ev, _w, cx| {

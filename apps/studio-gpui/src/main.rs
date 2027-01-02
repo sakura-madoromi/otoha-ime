@@ -10,8 +10,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    App, AppContext, AsyncApp, Bounds, QuitMode, Task, WindowBounds, WindowHandle, WindowId,
-    WindowOptions, px, size,
+    App, AppContext, AsyncApp, Bounds, QuitMode, Task, TitlebarOptions, WindowBounds,
+    WindowDecorations, WindowHandle, WindowId, WindowOptions, px, size,
 };
 
 use otoha_studio_gpui::backend::LinuxRuntimeBackend;
@@ -64,6 +64,14 @@ fn open_studio_window(
     cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(size(px(860.0), px(580.0))),
+            app_id: Some("otoha-studio".into()),
+            titlebar: Some(TitlebarOptions {
+                title: Some("Otoha Studio".into()),
+                appears_transparent: true,
+                ..Default::default()
+            }),
+            window_decorations: Some(WindowDecorations::Client),
             ..Default::default()
         },
         move |_window, cx| cx.new(|cx| StudioAppShell::new(Arc::clone(&controller), cx)),

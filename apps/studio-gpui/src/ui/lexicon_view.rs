@@ -45,11 +45,7 @@ pub fn render(shell: &StudioAppShell, theme: &FluentTheme, cx: &mut Context<Stud
     let shell_tab = cx.entity().clone();
 
     let toolbar = div()
-        .w_full()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(12.0))
+        .w_full().min_w_0().flex().flex_wrap().items_center().justify_between().gap(px(12.0))
         .child(segmented_control(
             "lexicon-tab",
             &tab_options,
@@ -68,9 +64,7 @@ pub fn render(shell: &StudioAppShell, theme: &FluentTheme, cx: &mut Context<Stud
             },
         ))
         .child(
-            div()
-                .w(px(280.0))
-                .child(shell.lexicon_filter_input().clone()),
+            div().flex_1().min_w(px(200.0)).max_w(px(300.0)).child(shell.lexicon_filter_input().clone()),
         );
 
     let body = match tab {
@@ -112,13 +106,9 @@ fn render_user_phrases_panel(
     cx: &mut Context<StudioAppShell>,
 ) -> Div {
     let add_bar = panel_surface(theme)
-        .w_full()
-        .p(px(14.0))
-        .flex()
-        .items_center()
-        .gap(px(8.0))
-        .child(div().w(px(150.0)).child(shell.phrase_code_input().clone()))
-        .child(div().flex_1().child(shell.phrase_text_input().clone()))
+        .w_full().min_w_0().p(px(14.0)).flex().flex_wrap().items_center().gap(px(8.0))
+        .child(div().w(px(140.0)).flex_shrink_0().child(shell.phrase_code_input().clone()))
+        .child(div().flex_1().min_w(px(180.0)).child(shell.phrase_text_input().clone()))
         .child(
             button("lexicon-add-phrase", "新增短语", ButtonVariant::Primary, theme).on_click(
                 cx.listener(move |this, _ev, _w, cx| {
@@ -160,29 +150,11 @@ fn render_user_phrases_panel(
             let code_del = entry.code.clone();
             let text_del = entry.text.clone();
             list = list.child(
-                div()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.0))
+                div().w_full().min_w_0().flex().items_center().justify_between().gap(px(12.0))
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(10.0))
-                            .child(status_badge(
-                                entry.code.clone(),
-                                BadgeTone::Primary,
-                                false,
-                                theme,
-                            ))
-                            .child(
-                                div()
-                                    .text_size(px(13.0))
-                                    .text_color(theme.text)
-                                    .child(entry.text.clone()),
-                            ),
+                        div().flex_1().min_w_0().flex().items_center().gap(px(10.0))
+                            .child(status_badge(entry.code.clone(), BadgeTone::Primary, false, theme))
+                            .child(div().flex_1().min_w_0().text_size(px(13.0)).text_color(theme.text).child(entry.text.clone())),
                     )
                     .child(
                         button(format!("lex-del-user-{idx}"), "删除", ButtonVariant::Ghost, theme)
@@ -275,36 +247,12 @@ fn render_learned_phrases_panel(
         for (idx, entry) in filtered.into_iter().enumerate() {
             let text_forget = entry.text.clone();
             list = list.child(
-                div()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.0))
+                div().w_full().min_w_0().flex().items_center().justify_between().gap(px(12.0))
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(10.0))
-                            .child(
-                                div()
-                                    .text_size(px(13.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme.text)
-                                    .child(entry.text.clone()),
-                            )
-                            .child(status_badge(
-                                entry.pinyin.clone(),
-                                BadgeTone::Neutral,
-                                false,
-                                theme,
-                            ))
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(theme.text_muted)
-                                    .child(format!("{} 次 · {}", entry.freq, entry.last_used)),
-                            ),
+                        div().flex_1().min_w_0().flex().flex_wrap().items_center().gap(px(8.0))
+                            .child(div().min_w_0().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(theme.text).child(entry.text.clone()))
+                            .child(status_badge(entry.pinyin.clone(), BadgeTone::Neutral, false, theme))
+                            .child(div().text_size(px(11.5)).text_color(theme.text_muted).child(format!("{} 次 · {}", entry.freq, entry.last_used))),
                     )
                     .child(
                         button(format!("lex-forget-{idx}"), "遗忘", ButtonVariant::Ghost, theme)
@@ -328,19 +276,12 @@ fn render_learned_phrases_panel(
         .flex_col()
         .gap(px(12.0))
         .child(
-            div()
-                .w_full()
-                .flex()
-                .items_center()
-                .justify_between()
+            div().w_full().min_w_0().flex().flex_wrap().items_center().justify_between().gap(px(10.0))
                 .child(
-                    div()
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.text)
+                    div().flex_1().min_w_0().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).text_color(theme.text)
                         .child("本地自学习词条（仅存于本机 SQLite）"),
                 )
-                .child(clear_controls),
+                .child(clear_controls.flex_shrink_0()),
         )
         .child(list)
 }

@@ -80,23 +80,19 @@ pub fn render(shell: &StudioAppShell, theme: &FluentTheme, cx: &mut Context<Stud
     };
 
     let summary_strip = div()
-        .w_full()
-        .flex()
-        .gap(px(12.0))
+        .w_full().min_w_0().flex().gap(px(12.0))
         .child(summary_card(
             "推理守护进程",
+            &version_label,
             if online { "在线" } else { "离线" },
-            &format!("版本 {version_label} · {endpoint_label}"),
-            if online {
-                BadgeTone::Signal
-            } else {
-                BadgeTone::Error
-            },
+            &endpoint_label,
+            if online { BadgeTone::Signal } else { BadgeTone::Error },
             theme,
         ))
         .child(summary_card(
             "待处理与告警",
             &format!("{attention_count}"),
+            if err_count > 0 { "有异常" } else if warn_count > 0 { "有提醒" } else { "正常" },
             &format!("异常 {err_count} 项 · 提醒 {warn_count} 项"),
             if err_count > 0 {
                 BadgeTone::Error
@@ -110,25 +106,20 @@ pub fn render(shell: &StudioAppShell, theme: &FluentTheme, cx: &mut Context<Stud
         .child(summary_card(
             "通过检查项",
             &format!("{ok_count}"),
+            "已核验",
             &format!("共检测 {} 个系统依赖与运行时状态", report.checks.len()),
             BadgeTone::Info,
             theme,
         ));
 
-    let mut issues_section = div().w_full().flex().flex_col().gap(px(10.0));
+    let mut issues_section = div().w_full().min_w_0().flex().flex_col().gap(px(10.0));
     if issues.is_empty() {
         issues_section = issues_section.child(
             panel_surface(theme)
-                .w_full()
-                .px(px(16.0))
-                .py(px(14.0))
-                .flex()
-                .items_center()
-                .justify_between()
+                .w_full().min_w_0().px(px(16.0)).py(px(14.0))
+                .flex().items_center().justify_between().gap(px(12.0))
                 .child(
-                    div()
-                        .text_size(px(13.0))
-                        .text_color(theme.text)
+                    div().flex_1().min_w_0().text_size(px(13.0)).text_color(theme.text)
                         .child("当前未发现异常或告警项，本地推理与输入法环境运行正常。"),
                 )
                 .child(status_badge("健康", BadgeTone::Signal, true, theme)),
@@ -139,41 +130,19 @@ pub fn render(shell: &StudioAppShell, theme: &FluentTheme, cx: &mut Context<Stud
         }
     }
 
-    let mut passed_list = div().w_full().flex().flex_col().gap(px(8.0));
+    let mut passed_list = div().w_full().min_w_0().flex().flex_col().gap(px(8.0));
     if passed.is_empty() {
         passed_list = passed_list.child(
-            div()
-                .text_size(px(12.0))
-                .text_color(theme.text_muted)
-                .child("暂无已通过检查项。"),
+            div().text_size(px(12.0)).text_color(theme.text_muted).child("暂无已通过检查项。"),
         );
     } else {
         for check in passed {
             passed_list = passed_list.child(
-                div()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.0))
+                div().w_full().min_w_0().flex().items_center().justify_between().gap(px(12.0))
                     .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(
-                                div()
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme.text)
-                                    .child(check.title.clone()),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(theme.text_muted)
-                                    .child(check.summary.clone()),
-                            ),
+                        div().flex_1().min_w_0().flex().flex_col().gap(px(2.0))
+                            .child(div().w_full().min_w_0().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(theme.text).child(check.title.clone()))
+                            .child(div().w_full().min_w_0().text_size(px(11.5)).text_color(theme.text_muted).child(check.summary.clone())),
                     )
                     .child(status_badge("通过", BadgeTone::Signal, true, theme)),
             );
@@ -217,44 +186,20 @@ pub fn render(shell: &StudioAppShell, theme: &FluentTheme, cx: &mut Context<Stud
 fn summary_card(
     label: &str,
     figure: &str,
+    badge_label: &str,
     detail: &str,
     tone: BadgeTone,
     theme: &FluentTheme,
 ) -> Div {
     panel_surface(theme)
-        .flex_1()
-        .px(px(16.0))
-        .py(px(14.0))
-        .flex()
-        .flex_col()
-        .gap(px(6.0))
+        .flex_1().min_w_0().px(px(16.0)).py(px(14.0)).flex().flex_col().gap(px(6.0))
         .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.text_secondary)
-                        .child(label.to_owned()),
-                )
-                .child(status_badge(figure.to_owned(), tone, true, theme)),
+            div().w_full().min_w_0().flex().items_center().justify_between().gap(px(8.0))
+                .child(div().min_w_0().truncate().text_size(px(12.0)).font_weight(FontWeight::MEDIUM).text_color(theme.text_secondary).child(label.to_owned()))
+                .child(status_badge(badge_label.to_owned(), tone, true, theme)),
         )
-        .child(
-            div()
-                .text_size(px(20.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme.text)
-                .child(figure.to_owned()),
-        )
-        .child(
-            div()
-                .text_size(px(11.5))
-                .text_color(theme.text_muted)
-                .child(detail.to_owned()),
-        )
+        .child(div().w_full().min_w_0().truncate().text_size(px(20.0)).font_weight(FontWeight::SEMIBOLD).text_color(theme.text).child(figure.to_owned()))
+        .child(div().w_full().min_w_0().truncate().text_size(px(11.5)).text_color(theme.text_muted).child(detail.to_owned()))
 }
 
 fn render_check_card(check: &DiagnosticCheck, theme: &FluentTheme) -> Div {
@@ -265,46 +210,21 @@ fn render_check_card(check: &DiagnosticCheck, theme: &FluentTheme) -> Div {
     };
 
     let mut card = panel_surface(theme)
-        .w_full()
-        .p(px(16.0))
-        .flex()
-        .flex_col()
-        .gap(px(10.0))
+        .w_full().min_w_0().p(px(16.0)).flex().flex_col().gap(px(10.0))
         .child(
-            div()
-                .w_full()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(12.0))
+            div().w_full().min_w_0().flex().items_start().justify_between().gap(px(12.0))
                 .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.0))
-                        .child(
-                            div()
-                                .text_size(px(13.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.text)
-                                .child(check.title.clone()),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(12.0))
-                                .text_color(theme.text_secondary)
-                                .child(check.summary.clone()),
-                        ),
+                    div().flex_1().min_w_0().flex().flex_col().gap(px(2.0))
+                        .child(div().w_full().min_w_0().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).text_color(theme.text).child(check.title.clone()))
+                        .child(div().w_full().min_w_0().text_size(px(12.0)).text_color(theme.text_secondary).child(check.summary.clone())),
                 )
                 .child(status_badge(badge_text, tone, true, theme)),
         );
 
     if let Some(suggestion) = &check.suggestion {
         card = card.child(
-            sunken_well(theme).child(
-                div()
-                    .text_size(px(12.0))
-                    .text_color(theme.text_secondary)
+            sunken_well(theme).w_full().min_w_0().child(
+                div().w_full().min_w_0().text_size(px(12.0)).text_color(theme.text_secondary)
                     .child(format!("建议：{suggestion}")),
             ),
         );

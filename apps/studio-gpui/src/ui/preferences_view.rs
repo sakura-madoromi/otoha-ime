@@ -176,6 +176,7 @@ pub fn render(shell: &StudioAppShell, theme: &FluentTheme, cx: &mut Context<Stud
 
     div()
         .w_full()
+        .min_w_0()
         .flex()
         .flex_col()
         .gap(px(22.0))

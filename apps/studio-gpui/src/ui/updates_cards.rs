@@ -22,12 +22,17 @@ pub(super) fn render_consent_card(theme: &FluentTheme, cx: &mut Context<StudioAp
         .gap(px(12.0))
         .child(
             div()
+                .w_full()
+                .min_w_0()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap(px(8.0))
                 .child(status_badge("隐私授权", BadgeTone::Warning, true, theme))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
                         .text_size(px(13.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.text)
@@ -42,7 +47,9 @@ pub(super) fn render_consent_card(theme: &FluentTheme, cx: &mut Context<StudioAp
         )
         .child(
             div()
+                .w_full()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap(px(8.0))
                 .child(
@@ -84,7 +91,12 @@ pub(super) fn render_model_slot_card(
     theme: &FluentTheme,
     cx: &mut Context<StudioAppShell>,
 ) -> Div {
-    let mut actions = div().flex().items_center().gap(px(8.0));
+    let mut actions = div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_end()
+        .gap(px(8.0));
     if updater.pinned_model_id.is_some() {
         actions = actions.child(
             button("upd-unpin-model", "取消钉选", ButtonVariant::Ghost, theme).on_click(
