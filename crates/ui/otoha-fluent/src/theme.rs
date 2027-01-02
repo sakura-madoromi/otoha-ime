@@ -5,7 +5,10 @@
 //! 标准圆角阶梯及 Fluent 2 缓动曲线参数。
 //! 调用方可通过 `cx.set_global(FluentTheme::for_mode(mode))` 注册为全局主题。
 
-use gpui::{BoxShadow, Global, Hsla, Pixels, point, px, rgb, rgba};
+use gpui::{
+    Background, BoxShadow, Global, Hsla, Pixels, linear_color_stop, linear_gradient, point, px,
+    rgb, rgba,
+};
 
 /// 主题明暗模式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -163,6 +166,10 @@ pub struct FluentTheme {
     pub radius: RadiusTokens,
     /// Fluent 2 动效参数令牌。
     pub motion: MotionTokens,
+    /// 是否启用减弱动效（综合系统 `reduce_motion` 与用户偏好）。
+    pub reduced_motion: bool,
+    /// 等宽数字/代码/路径字体族名称。
+    pub font_mono: &'static str,
 }
 
 impl Global for FluentTheme {}
@@ -174,6 +181,21 @@ impl FluentTheme {
             ThemeMode::Dark => Self::dark(),
             ThemeMode::Light => Self::light(),
         }
+    }
+
+    /// 绑定减弱动效标志（系统与用户任一开启即跳过过渡动画）。
+    pub fn with_reduced_motion(mut self, reduced: bool) -> Self {
+        self.reduced_motion = reduced;
+        self
+    }
+
+    /// 返回 `mica_shell` 使用的柔和 135° 环境光微渐变背景。
+    pub fn ambient_gradient(&self) -> Background {
+        let (from, to): (Hsla, Hsla) = match self.mode {
+            ThemeMode::Dark => (rgb(0x21242b).into(), rgb(0x181a1f).into()),
+            ThemeMode::Light => (rgb(0xf5f7fb).into(), rgb(0xebeff4).into()),
+        };
+        linear_gradient(135.0, linear_color_stop(from, 0.0), linear_color_stop(to, 1.0))
     }
 
     /// 构造深色 Graphite 主题令牌（精确匹配 `DESIGN.md`）。
@@ -189,8 +211,8 @@ impl FluentTheme {
             border: rgba(0xffffff16).into(),
             border_strong: rgba(0xffffff25).into(),
             card_highlight: rgba(0xffffff0c).into(),
-            elevation_top: rgba(0xffffff17).into(),
-            elevation_bottom: rgba(0x00000040).into(),
+            elevation_top: rgba(0xffffff1f).into(),
+            elevation_bottom: rgba(0x00000052).into(),
             backdrop: rgba(0x0b0c0fa6).into(),
             text: rgb(0xf2f4f8).into(),
             text_secondary: rgb(0xb5bdc9).into(),
@@ -213,6 +235,8 @@ impl FluentTheme {
             selection_bg: rgba(0x24c4b644).into(),
             radius: RadiusTokens::default(),
             motion: MotionTokens::default(),
+            reduced_motion: false,
+            font_mono: "monospace",
         }
     }
 
@@ -229,8 +253,8 @@ impl FluentTheme {
             border: rgba(0x0f172a16).into(),
             border_strong: rgba(0x0f172a26).into(),
             card_highlight: rgba(0xffffffeb).into(),
-            elevation_top: rgba(0xffffffeb).into(),
-            elevation_bottom: rgba(0x0f172a29).into(),
+            elevation_top: rgba(0xffffffff).into(),
+            elevation_bottom: rgba(0x0f172a36).into(),
             backdrop: rgba(0x0f172a59).into(),
             text: rgb(0x111827).into(),
             text_secondary: rgb(0x4b5563).into(),
@@ -253,14 +277,16 @@ impl FluentTheme {
             selection_bg: rgba(0x0d8a8038).into(),
             radius: RadiusTokens::default(),
             motion: MotionTokens::default(),
+            reduced_motion: false,
+            font_mono: "monospace",
         }
     }
 
     /// 返回卡片与次级按钮的方向性阴影栈（顶部内高光 + 底部压重 + 垂直软投影）。
     pub fn card_shadows(&self) -> Vec<BoxShadow> {
         let drop_color: Hsla = match self.mode {
-            ThemeMode::Dark => rgba(0x00000038).into(),
-            ThemeMode::Light => rgba(0x0f172a12).into(),
+            ThemeMode::Dark => rgba(0x00000045).into(),
+            ThemeMode::Light => rgba(0x0f172a18).into(),
         };
         vec![
             inset_edge(self.elevation_top, 1.0),
@@ -295,52 +321,29 @@ impl FluentTheme {
 }
 
 fn inset_edge(color: Hsla, offset_y: f32) -> BoxShadow {
-    BoxShadow {
-        color,
-        offset: point(px(0.0), px(offset_y)),
-        blur_radius: px(0.0),
-        spread_radius: px(0.0),
-        inset: true,
-    }
+    BoxShadow { color, offset: point(px(0.0), px(offset_y)), blur_radius: px(0.0), spread_radius: px(0.0), inset: true }
 }
 
 fn drop_shadow(color: Hsla, offset_y: f32, blur: f32, spread: f32) -> BoxShadow {
-    BoxShadow {
-        color,
-        offset: point(px(0.0), px(offset_y)),
-        blur_radius: px(blur),
-        spread_radius: px(spread),
-        inset: false,
-    }
+    BoxShadow { color, offset: point(px(0.0), px(offset_y)), blur_radius: px(blur), spread_radius: px(spread), inset: false }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn dark_and_light_surface_layers_are_distinct() {
-        let dark = FluentTheme::dark();
-        assert_eq!(dark.mode, ThemeMode::Dark);
-        assert_ne!(dark.bg_shell, dark.bg_page);
-        assert_ne!(dark.bg_page, dark.bg_panel);
-        assert_ne!(dark.bg_panel, dark.bg_elevated);
-        assert_ne!(dark.bg_panel, dark.bg_sunken);
-
-        let light = FluentTheme::light();
-        assert_eq!(light.mode, ThemeMode::Light);
-        assert_ne!(light.bg_shell, light.bg_page);
-        assert_ne!(light.bg_page, light.bg_panel);
-        assert_ne!(light.bg_panel, light.bg_sunken);
+        let (dark, light) = (FluentTheme::dark(), FluentTheme::light());
+        assert_eq!((dark.mode, light.mode), (ThemeMode::Dark, ThemeMode::Light));
+        assert!(dark.bg_shell != dark.bg_page && dark.bg_page != dark.bg_panel && dark.bg_panel != dark.bg_elevated && dark.bg_panel != dark.bg_sunken);
+        assert!(light.bg_shell != light.bg_page && light.bg_page != light.bg_panel && light.bg_panel != light.bg_sunken);
     }
-
     #[test]
     fn cubic_bezier_matches_fluent_decelerate_shape() {
-        let motion = MotionTokens::default();
-        assert!((MotionTokens::sample_cubic_bezier(motion.decelerate_bezier, 0.0) - 0.0).abs() < 1e-4);
-        assert!((MotionTokens::sample_cubic_bezier(motion.decelerate_bezier, 1.0) - 1.0).abs() < 1e-4);
-        // Decelerate 曲线前半段加速离手，t=0.3 时 y 应远大于 0.5。
-        let early = MotionTokens::sample_cubic_bezier(motion.decelerate_bezier, 0.3);
+        let m = MotionTokens::default();
+        assert!((MotionTokens::sample_cubic_bezier(m.decelerate_bezier, 0.0)).abs() < 1e-4);
+        assert!((MotionTokens::sample_cubic_bezier(m.decelerate_bezier, 1.0) - 1.0).abs() < 1e-4);
+        let early = MotionTokens::sample_cubic_bezier(m.decelerate_bezier, 0.3);
         assert!(early > 0.7, "expected fast-out decelerate > 0.7, got {early}");
     }
 }

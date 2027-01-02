@@ -11,8 +11,8 @@ use gpui::{
     px,
 };
 use otoha_fluent::{
-    BadgeTone, ButtonVariant, FluentTheme, button, page_header, panel_surface, settings_card,
-    settings_group, status_badge, sunken_well, toggle_switch,
+    BadgeTone, ButtonVariant, FluentTheme, IconName, button, page_header, panel_surface,
+    settings_card, settings_group, status_badge, sunken_well, toggle_switch,
 };
 
 use crate::state::{ExtensionPackKind, StudioAction};
@@ -166,7 +166,11 @@ pub fn render(shell: &StudioAppShell, theme: &FluentTheme, cx: &mut Context<Stud
                 ExtensionPackKind::Rule => "ORP 规则包",
             };
             settings_card(
-                Some(if pack.kind == ExtensionPackKind::Lexicon { "▤" } else { "⚡" }.into()),
+                Some(if pack.kind == ExtensionPackKind::Lexicon {
+                    IconName::BookOpen
+                } else {
+                    IconName::Zap
+                }),
                 pack.name,
                 Some(format!("{kind_tag} · v{} · {} 条", pack.version, pack.entry_count).into()),
                 toggle_switch(format!("pack-toggle-{idx}"), pack.enabled, !online, theme)
@@ -295,6 +299,6 @@ fn summary_tile(label: &str, badge: &str, figure: &str, sub: &str, tone: BadgeTo
                 .child(div().min_w_0().truncate().text_size(px(12.0)).font_weight(FontWeight::MEDIUM).text_color(theme.text_secondary).child(label.to_owned()))
                 .child(status_badge(badge.to_owned(), tone, true, theme)),
         )
-        .child(div().w_full().min_w_0().truncate().text_size(px(16.0)).font_weight(FontWeight::SEMIBOLD).text_color(theme.text).child(figure.to_owned()))
+        .child(div().font_family(theme.font_mono).w_full().min_w_0().truncate().text_size(px(16.0)).font_weight(FontWeight::SEMIBOLD).text_color(theme.text).child(figure.to_owned()))
         .child(div().w_full().min_w_0().text_size(px(11.5)).text_color(theme.text_muted).child(sub.to_owned()))
 }

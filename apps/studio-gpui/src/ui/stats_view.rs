@@ -161,12 +161,12 @@ pub fn render(shell: &StudioAppShell, theme: &FluentTheme, cx: &mut Context<Stud
                 div()
                     .flex_1().min_w_0().h_full().flex().flex_col().items_center().justify_end().gap(px(6.0))
                     .child(
-                        div().h(px(14.0)).text_size(px(10.5)).text_color(theme.text_muted)
+                        div().h(px(14.0)).font_family(theme.font_mono).text_size(px(10.5)).text_color(theme.text_muted)
                             .child(if count <= 10 { format!("{}", point.chars) } else { String::new() }),
                     )
                     .child(div().w_full().max_w(px(36.0)).h(px(96.0 * ratio)).rounded(theme.radius.xs).bg(theme.primary))
                     .child(
-                        div().h(px(14.0)).whitespace_nowrap().text_size(px(10.5)).text_color(theme.text_secondary)
+                        div().h(px(14.0)).font_family(theme.font_mono).whitespace_nowrap().text_size(px(10.5)).text_color(theme.text_secondary)
                             .child(if show_label { point.label.clone() } else { String::new() }),
                     ),
             );
@@ -244,7 +244,7 @@ fn kpi_card(label: &str, figure: &str, sub: &str, tone: BadgeTone, theme: &Fluen
                 .child(div().min_w_0().truncate().text_size(px(12.0)).font_weight(FontWeight::MEDIUM).text_color(theme.text_secondary).child(label.to_owned()))
                 .child(div().flex_shrink_0().w(px(7.0)).h(px(7.0)).rounded(px(999.0)).bg(dot_color)),
         )
-        .child(div().w_full().min_w_0().truncate().text_size(px(20.0)).font_weight(FontWeight::SEMIBOLD).text_color(theme.text).child(figure.to_owned()))
+        .child(div().font_family(theme.font_mono).w_full().min_w_0().truncate().text_size(px(20.0)).font_weight(FontWeight::SEMIBOLD).text_color(theme.text).child(figure.to_owned()))
         .child(div().w_full().min_w_0().text_size(px(11.5)).text_color(theme.text_muted).child(sub.to_owned()))
 }
 
@@ -264,7 +264,7 @@ fn render_distribution_card(
                 div().w_full().min_w_0().flex().items_center().justify_between().gap(px(10.0))
                     .child(div().flex_1().min_w_0().truncate().text_size(px(12.5)).text_color(theme.text).child(item.label.clone()))
                     .child(div().flex_shrink_0().child(slider_track(item.ratio, theme)))
-                    .child(div().flex_shrink_0().min_w(px(40.0)).text_size(px(11.5)).text_color(theme.text_muted).child(format!("{:.0}%", item.ratio * 100.0))),
+                    .child(div().flex_shrink_0().font_family(theme.font_mono).min_w(px(40.0)).text_size(px(11.5)).text_color(theme.text_muted).child(format!("{:.0}%", item.ratio * 100.0))),
             );
         }
     }

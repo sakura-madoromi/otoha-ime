@@ -7,7 +7,8 @@ use gpui::{
     px,
 };
 use otoha_fluent::{
-    BadgeTone, ButtonVariant, FluentTheme, button, panel_surface, settings_card, status_badge,
+    BadgeTone, ButtonVariant, FluentTheme, IconName, button, panel_surface, settings_card,
+    status_badge,
 };
 
 use crate::state::{StudioAction, UpdaterSnapshot};
@@ -136,7 +137,7 @@ pub(super) fn render_model_slot_card(
     };
 
     settings_card(
-        Some("◈".into()),
+        Some(IconName::Layers),
         "模型包更新与回滚槽位",
         Some(desc.into()),
         actions.into_any_element(),

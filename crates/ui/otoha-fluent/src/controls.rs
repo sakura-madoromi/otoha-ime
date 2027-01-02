@@ -1,13 +1,10 @@
 //! 通用交互控件原语。
 //!
-//! 实现 `DESIGN.md` 中的核心 Fluent 2 原子控件：
-//! - `button`：四类语义按钮（Primary / Secondary / Ghost / Danger）；
-//! - `toggle_switch`：WinUI 3 `40px × 22px` 胶囊开关；
-//! - `segmented_control`：下沉轨道 + 抬升胶囊的多选项分段控制器；
+//! 实现 `DESIGN.md` 中的核心 Fluent 2 原子控件，并重导出物理弹簧驱动的开关与分段选择器：
+//! - `button` / `icon_button`：四类语义按钮（Primary / Secondary / Ghost / Danger）及矢量图标按钮；
+//! - `toggle_switch` / `segmented_control`：重导出自 `animated_controls`；
 //! - `status_badge`：六种 WCAG AA 语义状态胶囊（可选状态圆点）；
 //! - `slider_row` / `slider_track`：步进数值调节行与可视化进度条。
-
-use std::rc::Rc;
 
 use gpui::{
     App, Div, ElementId, FontWeight, Hsla, InteractiveElement, ParentElement, SharedString,
@@ -15,6 +12,8 @@ use gpui::{
     relative,
 };
 
+pub use crate::animated_controls::{segmented_control, toggle_switch};
+use crate::icons::{IconName, icon};
 use crate::theme::FluentTheme;
 
 /// 按钮语义变体。
@@ -68,39 +67,17 @@ impl SegmentOption {
     }
 }
 
-/// 构造 Fluent 2 按钮元素，调用方可继续链式挂载 `.on_click(...)` 与尺寸覆盖。
-pub fn button(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    variant: ButtonVariant,
-    theme: &FluentTheme,
-) -> Stateful<Div> {
-    let base = div()
-        .id(id.into())
-        .h(px(32.0))
-        .px(px(12.0))
-        .rounded(theme.radius.sm)
-        .flex().flex_shrink_0().whitespace_nowrap()
-        .items_center()
-        .justify_center()
-        .gap(px(6.0))
-        .cursor_pointer()
-        .text_size(px(13.0))
-        .font_weight(FontWeight::MEDIUM)
-        .child(label.into());
-
+fn apply_button_variant(base: Stateful<Div>, variant: ButtonVariant, theme: &FluentTheme) -> Stateful<Div> {
     match variant {
         ButtonVariant::Primary => {
-            let hover_bg = theme.primary_hover;
-            let active_bg = theme.primary_active;
+            let (hover_bg, active_bg) = (theme.primary_hover, theme.primary_active);
             base.bg(theme.primary)
                 .text_color(theme.text_on_color)
                 .hover(move |s| s.bg(hover_bg))
                 .active(move |s| s.bg(active_bg))
         }
         ButtonVariant::Secondary => {
-            let hover_bg = theme.bg_elevated;
-            let hover_border = theme.border_strong;
+            let (hover_bg, hover_border) = (theme.bg_elevated, theme.border_strong);
             base.bg(theme.bg_panel)
                 .text_color(theme.text)
                 .border_1()
@@ -109,8 +86,7 @@ pub fn button(
                 .hover(move |s| s.bg(hover_bg).border_color(hover_border))
         }
         ButtonVariant::Ghost => {
-            let hover_bg = theme.hover_tint;
-            let hover_text = theme.text;
+            let (hover_bg, hover_text) = (theme.hover_tint, theme.text);
             base.text_color(theme.text_secondary)
                 .hover(move |s| s.bg(hover_bg).text_color(hover_text))
         }
@@ -125,100 +101,55 @@ pub fn button(
     }
 }
 
-/// 构造 WinUI 3 风格胶囊开关（`40px × 22px`）。
-///
-/// 返回 `Stateful<Div>` 便于调用方直接绑定 `.on_click(...)` 切换布尔状态；
-/// `disabled` 为 `true` 时降低不透明度并取消手形光标。
-pub fn toggle_switch(
+/// 构造 Fluent 2 文本按钮元素，调用方可继续链式挂载 `.on_click(...)` 与尺寸覆盖。
+pub fn button(
     id: impl Into<ElementId>,
-    checked: bool,
-    disabled: bool,
+    label: impl Into<SharedString>,
+    variant: ButtonVariant,
     theme: &FluentTheme,
 ) -> Stateful<Div> {
-    let track_bg = if checked { theme.primary } else { theme.bg_sunken };
-    let track_border = if checked { theme.primary } else { theme.border_strong };
-    let thumb_color = if checked { theme.text_on_color } else { theme.text_secondary };
-    let hover_bg = if checked { theme.primary_hover } else { theme.bg_elevated };
-
-    div()
+    let base = div()
         .id(id.into())
-        .w(px(40.0))
-        .h(px(22.0)).flex_shrink_0()
-        .px(px(3.0))
-        .rounded(px(999.0))
-        .bg(track_bg)
-        .border_1()
-        .border_color(track_border)
+        .h(px(32.0))
+        .px(px(12.0))
+        .rounded(theme.radius.sm)
         .flex()
+        .flex_shrink_0()
+        .whitespace_nowrap()
         .items_center()
-        .when(checked, |d| d.justify_end())
-        .when(!checked, |d| d.justify_start())
-        .when(disabled, |d| d.opacity(0.45))
-        .when(!disabled, |d| d.cursor_pointer().hover(move |s| s.bg(hover_bg)))
-        .child(div().w(px(14.0)).h(px(14.0)).rounded(px(999.0)).bg(thumb_color))
+        .justify_center()
+        .gap(px(6.0))
+        .cursor_pointer()
+        .text_size(px(13.0))
+        .font_weight(FontWeight::MEDIUM)
+        .child(label.into());
+    apply_button_variant(base, variant, theme)
 }
 
-/// 构造多选项分段选择器（下沉轨道 + 抬升选中胶囊）。
-///
-/// 点击任意未选或已选项后触发 `on_select(option_id, window, cx)`。
-pub fn segmented_control<F>(
-    id_prefix: impl Into<SharedString>,
-    options: &[SegmentOption],
-    selected_id: &str,
+/// 构造轻量矢量 SVG 图标按钮（默认 `28px × 28px`，图标 `15px`）。
+pub fn icon_button(
+    id: impl Into<ElementId>,
+    icon_name: IconName,
+    variant: ButtonVariant,
     theme: &FluentTheme,
-    on_select: F,
-) -> Div
-where
-    F: Fn(SharedString, &mut Window, &mut App) + 'static,
-{
-    let prefix = id_prefix.into();
-    let on_select = Rc::new(on_select);
-
-    let mut track = div().flex_shrink_0()
-        .bg(theme.bg_sunken)
-        .rounded(theme.radius.md)
-        .border_1()
-        .border_color(theme.border_subtle)
-        .p(px(3.0))
+) -> Stateful<Div> {
+    let fg = match variant {
+        ButtonVariant::Primary => theme.text_on_color,
+        ButtonVariant::Danger => theme.error,
+        ButtonVariant::Ghost => theme.text_secondary,
+        ButtonVariant::Secondary => theme.text,
+    };
+    let base = div()
+        .id(id.into())
+        .size(px(28.0))
+        .rounded(theme.radius.sm)
         .flex()
+        .flex_shrink_0()
         .items_center()
-        .gap(px(2.0));
-
-    for opt in options {
-        let is_selected = opt.id.as_ref() == selected_id;
-        let opt_id = opt.id.clone();
-        let cb = Rc::clone(&on_select);
-        let hover_text = theme.text;
-
-        let item = div()
-            .id(ElementId::Name(format!("{prefix}-{}", opt.id).into()))
-            .h(px(26.0))
-            .px(px(10.0))
-            .rounded(theme.radius.sm)
-            .flex().flex_shrink_0().whitespace_nowrap()
-            .items_center()
-            .justify_center()
-            .cursor_pointer()
-            .text_size(px(12.5))
-            .when(is_selected, |d| {
-                d.bg(theme.bg_elevated)
-                    .text_color(theme.text)
-                    .font_weight(FontWeight::MEDIUM)
-                    .shadow(theme.segment_shadows())
-            })
-            .when(!is_selected, |d| {
-                d.text_color(theme.text_secondary)
-                    .hover(move |s| s.text_color(hover_text))
-            })
-            .on_click(move |_ev, window, cx| {
-                cb(opt_id.clone(), window, cx);
-            })
-            .child(opt.label.clone());
-
-        track = track.child(item);
-    }
-
-    track
+        .justify_center()
+        .cursor_pointer()
+        .child(icon(icon_name, px(15.0), fg));
+    apply_button_variant(base, variant, theme)
 }
 
 /// 解析状态胶囊对应的 `(前景文字/圆点色, 浅底背景色)`。
@@ -252,7 +183,9 @@ pub fn status_badge(
         .text_color(fg)
         .text_size(px(11.5))
         .font_weight(FontWeight::MEDIUM)
-        .flex().flex_shrink_0().whitespace_nowrap()
+        .flex()
+        .flex_shrink_0()
+        .whitespace_nowrap()
         .items_center()
         .gap(px(5.0))
         .when(show_dot, |d| {
@@ -283,9 +216,7 @@ pub fn slider_track(ratio: f32, theme: &FluentTheme) -> Div {
         )
 }
 
-/// 构造步进数值调节控件（减号按钮 + 进度条 + 等宽数值 + 加号按钮）。
-///
-/// 适用于候选词数量、字体大小、推理并发等离散或步进参数调节。
+/// 构造步进数值调节控件（减号矢量按钮 + 进度条 + 等宽数值 + 加号矢量按钮）。
 #[allow(clippy::too_many_arguments)]
 pub fn slider_row<FD, FI>(
     id_prefix: impl Into<SharedString>,
@@ -303,25 +234,21 @@ where
 {
     let prefix = id_prefix.into();
 
-    let dec = button(
+    let dec = icon_button(
         ElementId::Name(format!("{prefix}-dec").into()),
-        "−",
+        IconName::Minus,
         ButtonVariant::Secondary,
         theme,
     )
-    .size(px(28.0))
-    .px(px(0.0))
     .when(!can_decrement, |d| d.opacity(0.4))
     .when(can_decrement, |d| d.on_click(move |_, w, cx| on_decrement(w, cx)));
 
-    let inc = button(
+    let inc = icon_button(
         ElementId::Name(format!("{prefix}-inc").into()),
-        "+",
+        IconName::Plus,
         ButtonVariant::Secondary,
         theme,
     )
-    .size(px(28.0))
-    .px(px(0.0))
     .when(!can_increment, |d| d.opacity(0.4))
     .when(can_increment, |d| d.on_click(move |_, w, cx| on_increment(w, cx)));
 
@@ -333,7 +260,8 @@ where
         .child(slider_track(ratio, theme))
         .child(
             div()
-                .min_w(px(40.0))
+                .min_w(px(44.0))
+                .font_family(theme.font_mono)
                 .text_size(px(12.5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.text)

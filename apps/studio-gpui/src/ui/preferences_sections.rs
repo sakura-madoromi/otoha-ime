@@ -9,8 +9,8 @@ use gpui::{
     px,
 };
 use otoha_fluent::{
-    BadgeTone, ButtonVariant, FluentTheme, button, settings_card, settings_group, slider_row,
-    status_badge, sunken_well, toggle_switch,
+    BadgeTone, ButtonVariant, FluentTheme, IconName, button, settings_card, settings_group,
+    slider_row, status_badge, sunken_well, toggle_switch,
 };
 
 use crate::state::{AppModeRule, StudioAction, StudioConfigSummary};
@@ -39,7 +39,7 @@ pub(super) fn render_decoding_group(
         None,
         vec![
             settings_card(
-                Some("◈".into()),
+                Some(IconName::Sparkles),
                 "启用神经整句推理",
                 Some("关闭后退回基础拼音候选，暂停本地模型前向计算".into()),
                 toggle_switch("pref-neural-enabled", enabled, !online, theme)
@@ -55,7 +55,7 @@ pub(super) fn render_decoding_group(
             )
             .into_any_element(),
             settings_card(
-                Some("⋯".into()),
+                Some(IconName::Zap),
                 "未完音节续写预览",
                 Some("拼音尚未输完时实时补全高频词组与整句预览".into()),
                 toggle_switch("pref-partial-completion", partial, !online, theme)
@@ -72,7 +72,7 @@ pub(super) fn render_decoding_group(
             )
             .into_any_element(),
             settings_card(
-                Some("繁".into()),
+                Some(IconName::Languages),
                 "繁体中文输出",
                 Some("将神经推理候选实时转换为繁体中文输出".into()),
                 toggle_switch("pref-traditional", traditional, !online, theme)
@@ -89,7 +89,7 @@ pub(super) fn render_decoding_group(
             )
             .into_any_element(),
             settings_card(
-                Some("▤".into()),
+                Some(IconName::Hash),
                 "每页候选词数量",
                 Some("控制候选栏单页展示条数（范围 3–9）".into()),
                 slider_row(
@@ -120,7 +120,7 @@ pub(super) fn render_decoding_group(
             )
             .into_any_element(),
             settings_card(
-                Some("⑂".into()),
+                Some(IconName::GitBranch),
                 "神经解码束宽（Beam Width）",
                 Some("越大候选质量越高但单步计算量相应增加（范围 2–8）".into()),
                 slider_row(
@@ -256,7 +256,7 @@ pub(super) fn render_app_modes_group(
         None,
         vec![
             settings_card(
-                Some("⊞".into()),
+                Some(IconName::AppWindow),
                 "按应用自动覆盖模式",
                 Some("新规则立即写入本地配置并在切换窗口时生效".into()),
                 status_badge(

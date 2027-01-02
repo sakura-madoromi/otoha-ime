@@ -11,9 +11,9 @@ use gpui::{
     Styled, div, px,
 };
 use otoha_fluent::{
-    BadgeTone, ButtonVariant, FluentTheme, SegmentOption, button, page_header, panel_surface,
-    segmented_control, settings_card, settings_group, slider_track, status_badge, sunken_well,
-    toggle_switch,
+    BadgeTone, ButtonVariant, FluentTheme, IconName, SegmentOption, button, page_header,
+    panel_surface, segmented_control, settings_card, settings_group, slider_track, status_badge,
+    sunken_well, toggle_switch,
 };
 
 use crate::state::{StudioAction, UpdateChannel};
@@ -109,6 +109,7 @@ pub fn render(shell: &StudioAppShell, theme: &FluentTheme, cx: &mut Context<Stud
                                 .gap(px(8.0))
                                 .child(
                                     div()
+                                        .font_family(theme.font_mono)
                                         .text_size(px(16.0))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(theme.text)
@@ -222,7 +223,7 @@ pub fn render(shell: &StudioAppShell, theme: &FluentTheme, cx: &mut Context<Stud
         None,
         vec![
             settings_card(
-                Some("⇄".into()),
+                Some(IconName::ArrowLeftRight),
                 "发布通道",
                 Some("稳定版优先可靠性，测试版提前体验新特性".into()),
                 segmented_control(
@@ -254,7 +255,7 @@ pub fn render(shell: &StudioAppShell, theme: &FluentTheme, cx: &mut Context<Stud
             )
             .into_any_element(),
             settings_card(
-                Some("↻".into()),
+                Some(IconName::RefreshCw),
                 "自动追新首选模型",
                 Some("检测到签名校验通过的新模型时自动更新（已钉选时跳过）".into()),
                 toggle_switch("upd-auto-model", auto_model, false, theme)
@@ -273,7 +274,7 @@ pub fn render(shell: &StudioAppShell, theme: &FluentTheme, cx: &mut Context<Stud
             )
             .into_any_element(),
             settings_card(
-                Some("◎".into()),
+                Some(IconName::Radio),
                 "匿名版本心跳（可选）",
                 Some("每日至多一次上报可重置随机 UUID 与版本号，不含任何输入内容".into()),
                 toggle_switch("upd-telemetry", telemetry, !updater.update_check_enabled, theme)
@@ -294,7 +295,7 @@ pub fn render(shell: &StudioAppShell, theme: &FluentTheme, cx: &mut Context<Stud
             )
             .into_any_element(),
             settings_card(
-                Some("⌘".into()),
+                Some(IconName::Terminal),
                 "自定义 HTTPS 更新镜像",
                 Some(
                     endpoint_cur

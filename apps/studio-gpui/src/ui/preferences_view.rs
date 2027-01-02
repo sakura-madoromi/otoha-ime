@@ -12,7 +12,7 @@ use gpui::{
     div, px,
 };
 use otoha_fluent::{
-    FluentTheme, SegmentOption, ThemeMode, page_header, segmented_control, settings_card,
+    FluentTheme, IconName, SegmentOption, ThemeMode, page_header, segmented_control, settings_card,
     settings_group, toggle_switch,
 };
 
@@ -46,7 +46,7 @@ pub fn render(shell: &StudioAppShell, theme: &FluentTheme, cx: &mut Context<Stud
         None,
         vec![
             settings_card(
-                Some("◐".into()),
+                Some(IconName::Palette),
                 "界面主题",
                 Some("支持中性石墨深色与冷调云白浅色双主题".into()),
                 segmented_control(
@@ -69,7 +69,7 @@ pub fn render(shell: &StudioAppShell, theme: &FluentTheme, cx: &mut Context<Stud
             )
             .into_any_element(),
             settings_card(
-                Some("◧".into()),
+                Some(IconName::PanelLeft),
                 "默认折叠左侧导航栏",
                 Some("也可随时按 Ctrl+B 切换展开与折叠状态".into()),
                 toggle_switch("pref-sidebar-collapsed", prefs.sidebar_collapsed, false, theme)
@@ -94,7 +94,7 @@ pub fn render(shell: &StudioAppShell, theme: &FluentTheme, cx: &mut Context<Stud
         None,
         vec![
             settings_card(
-                Some("⬓".into()),
+                Some(IconName::Tray),
                 "关闭窗口时最小化到系统托盘",
                 Some("关闭主窗后继续在托盘常驻，点击托盘图标可随时重建窗口".into()),
                 toggle_switch("pref-minimize-tray", prefs.minimize_to_tray, false, theme)
@@ -110,7 +110,7 @@ pub fn render(shell: &StudioAppShell, theme: &FluentTheme, cx: &mut Context<Stud
             )
             .into_any_element(),
             settings_card(
-                Some("↻".into()),
+                Some(IconName::RefreshCw),
                 "开机自动最小化驻留托盘",
                 Some("同步当前用户级 ~/.config/autostart/otoha-studio.desktop 自启入口".into()),
                 toggle_switch("pref-autostart-tray", prefs.autostart_tray, false, theme)
@@ -137,7 +137,7 @@ pub fn render(shell: &StudioAppShell, theme: &FluentTheme, cx: &mut Context<Stud
         None,
         vec![
             settings_card(
-                Some("⛨".into()),
+                Some(IconName::Shield),
                 "全局隐私模式（严格无痕 ZDR）",
                 Some("开启后立即停止写入自学习词库、输入统计与历史上下文".into()),
                 toggle_switch("pref-privacy-zdr", privacy_mode, !online, theme)
@@ -154,7 +154,7 @@ pub fn render(shell: &StudioAppShell, theme: &FluentTheme, cx: &mut Context<Stud
             )
             .into_any_element(),
             settings_card(
-                Some("◉".into()),
+                Some(IconName::Lock),
                 "密码与敏感输入框自动无痕（ComposeNoRecord）",
                 Some("检测到敏感输入上下文时自动强制执行单会话零落盘策略".into()),
                 toggle_switch("pref-auto-zdr-pwd", auto_privacy, !online, theme)

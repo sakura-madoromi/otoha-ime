@@ -110,6 +110,15 @@ impl Render for FluentTextInput {
             .cursor_text()
             .overflow_hidden()
             .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .h(px(if is_focused { 2.0 } else { 0.0 }))
+                    .bg(theme.primary),
+            )
+            .child(
                 canvas(
                     |_bounds, _window, _cx| {},
                     move |bounds, _, window, cx| {

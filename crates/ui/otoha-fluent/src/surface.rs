@@ -7,20 +7,26 @@
 //! - `sunken_well`：用于卡片内部次级区块的凹槽容器，避免卡片嵌套卡片；
 //! - `keycap_surface`：双拼键盘与快捷键可视化键帽容器。
 
-use gpui::{Div, InteractiveElement, Styled, div, px};
+use gpui::{Div, InteractiveElement, Styled, div, px, relative};
 
 use crate::theme::FluentTheme;
 
-/// 构造最外层 Mica 壳层容器（`--c-bg-shell`）。
+/// 构造最外层 Mica 壳层容器（`--c-bg-shell` + 柔和 135° 环境微光渐变）。
 ///
-/// 设置窗口基础底色、主前景色及标准正文尺寸（`13.5px`），
+/// 设置窗口基础渐变底色、主前景色、标准正文尺寸（`13.5px`）及阅读行高（`1.55`），
 /// 由调用方在内部组合顶部栏、左侧导航栏与右侧 `page_canvas`。
 pub fn mica_shell(theme: &FluentTheme) -> Div {
     div()
         .size_full()
-        .bg(theme.bg_shell)
+        .bg(theme.ambient_gradient())
         .text_color(theme.text)
         .text_size(px(13.5))
+        .line_height(relative(1.55))
+}
+
+/// 构造等宽数字/版本/路径文本容器（绑定 `theme.font_mono`）。
+pub fn mono_text(theme: &FluentTheme) -> Div {
+    div().font_family(theme.font_mono)
 }
 
 /// 构造内嵌工作区画布容器（`--c-bg-page`）。

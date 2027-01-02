@@ -8,10 +8,12 @@
 //! - `modal_dialog`、`ToastTone`、`toast_banner`（重导出自 `overlay`）。
 
 use gpui::{
-    AnyElement, App, Div, ElementId, FontWeight, InteractiveElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
+    AnimationExt, AnyElement, App, Div, ElementId, FontWeight, InteractiveElement, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
 
+use crate::icons::{IconName, icon, icon_rotated};
+use crate::motion::{disclosure_spring, spring_to};
 pub use crate::overlay::{ToastTone, modal_dialog, toast_banner};
 use crate::surface::panel_surface;
 use crate::theme::FluentTheme;
@@ -139,7 +141,7 @@ pub fn settings_group(
 /// 图标保持轻盈无厚重方框，右侧放置开关/分段选择器/输入框等控件；
 /// 可选 `footer` 以顶部分隔线与柔和凹槽底色挂载附属明细，避免卡片嵌套卡片。
 pub fn settings_card(
-    icon_glyph: Option<SharedString>,
+    icon_name: Option<IconName>,
     title: impl Into<SharedString>,
     description: Option<SharedString>,
     control: AnyElement,
@@ -164,7 +166,7 @@ pub fn settings_card(
     }
 
     let mut left_group = div().flex_1().min_w_0().flex().items_center().gap(px(12.0));
-    if let Some(glyph) = icon_glyph {
+    if let Some(name) = icon_name {
         left_group = left_group.child(
             div()
                 .flex_shrink_0()
@@ -172,9 +174,7 @@ pub fn settings_card(
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_size(px(15.0))
-                .text_color(theme.text_secondary)
-                .child(glyph),
+                .child(icon(name, px(16.0), theme.text_secondary)),
         );
     }
     left_group = left_group.child(text_col);
@@ -231,8 +231,13 @@ pub fn disclosure_section<F>(
 where
     F: Fn(&mut Window, &mut App) + 'static,
 {
+    let id = id.into();
     let hover_bg = theme.hover_tint;
-    let chevron = if expanded { "▾" } else { "▸" };
+    let target = if expanded { 1.0_f32 } else { 0.0_f32 };
+    let reduced = theme.reduced_motion;
+    let chev_color = theme.text_muted;
+    let chev_spring_id = ElementId::Name(format!("otoha-disc-chev-{id}").into());
+    let body_spring_id = ElementId::Name(format!("otoha-disc-body-{id}").into());
 
     let mut title_block = div().flex_1().min_w_0().flex().flex_col().gap(px(2.0)).child(
         div()
@@ -251,19 +256,28 @@ where
         );
     }
 
+    let chevron = div()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .with_spring(
+            chev_spring_id,
+            spring_to(target, disclosure_spring(), reduced),
+            move |el, p| {
+                let rad = p.clamp(0.0, 1.0) * std::f32::consts::PI;
+                el.child(icon_rotated(IconName::ChevronDown, px(15.0), chev_color, rad))
+            },
+        );
+
     let mut right_meta = div().flex_shrink_0().flex().items_center().gap(px(10.0));
     if let Some(badge_el) = badge {
         right_meta = right_meta.child(badge_el);
     }
-    right_meta = right_meta.child(
-        div()
-            .text_size(px(12.0))
-            .text_color(theme.text_muted)
-            .child(chevron),
-    );
+    right_meta = right_meta.child(chevron);
 
     let trigger = div()
-        .id(id.into())
+        .id(id)
         .w_full()
         .px(px(16.0))
         .py(px(12.0))
@@ -277,6 +291,31 @@ where
         .child(title_block)
         .child(right_meta);
 
+    let border_subtle = theme.border_subtle;
+    let bg_sunken = theme.bg_sunken;
+    let body = div().w_full().min_w_0().overflow_hidden().with_spring(
+        body_spring_id,
+        spring_to(target, disclosure_spring(), reduced),
+        move |el, p| {
+            let p = p.clamp(0.0, 1.0);
+            if p <= 0.005 {
+                return el.h(px(0.0)).opacity(0.0);
+            }
+            let inner = div()
+                .w_full()
+                .min_w_0()
+                .px(px(16.0))
+                .py(px(12.0))
+                .bg(bg_sunken)
+                .border_t_1()
+                .border_color(border_subtle)
+                .child(content);
+            el.opacity(p)
+                .when(p < 0.995, |d| d.max_h(px(560.0 * p)))
+                .child(inner)
+        },
+    );
+
     panel_surface(theme)
         .w_full()
         .min_w_0()
@@ -284,17 +323,5 @@ where
         .flex_col()
         .overflow_hidden()
         .child(trigger)
-        .when(expanded, |card| {
-            card.child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .px(px(16.0))
-                    .py(px(12.0))
-                    .bg(theme.bg_sunken)
-                    .border_t_1()
-                    .border_color(theme.border_subtle)
-                    .child(content),
-            )
-        })
+        .child(body)
 }

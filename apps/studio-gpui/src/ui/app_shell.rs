@@ -1,26 +1,30 @@
 //! Otoha Studio 主窗口壳层（`StudioAppShell`）。
 //!
 //! 承载双轨融合的桌面壳层与全 7 个一级路由编排：
-//! - 客户端顶栏（通过 `WindowControlArea::Drag/Min/Max/Close` 完整兼容 Wayland CSD）；
-//! - 左侧 Magpie `sidebar_nav`（支持 `Ctrl+B` 快捷键、折叠切换与深浅主题热切换）；
-//! - 全部 7 个正式视图路由接入、后台离线横幅、浮层 `toast_banner` 与 `ShellController`。
+//! - 顶部轻量工具栏与条件化 CSD 窗口控制（委托 `shell_chrome`）；
+//! - 左侧 Magpie `sidebar_nav`（品牌头、物理滑动主色竖条、神经整句快捷主控卡）；
+//! - `EntranceNavigationTransition` 页面切换入场、统一 `reduce_motion` 门控与 Toast 异步自动消失。
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui::{
-    App, Context, Decorations, Div, ElementId, Entity, FocusHandle, Focusable, FontWeight,
-    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, Styled, Window, WindowControlArea, WindowControls, div,
-    prelude::FluentBuilder, px,
+    App, Context, ElementId, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
+    KeyDownEvent, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Task,
+    Window, div, px,
 };
 use otoha_fluent::{
-    BadgeTone, ButtonVariant, FluentTextInput, FluentTheme, NavItem, NavSection, ThemeMode,
-    button, mica_shell, page_canvas, panel_surface, sidebar_nav, status_badge, toast_banner,
+    ButtonVariant, FluentTextInput, FluentTheme, IconName, NavItem, NavSection, ThemeMode,
+    ToastTone, button, effective_reduced_motion, entrance_transition, mica_shell, page_canvas,
+    sidebar_nav, toast_banner,
 };
 
-use crate::state::{Route, StudioAction};
+use crate::state::Route;
 pub use crate::ui::controller::ShellController;
 use crate::ui::inputs::ShellInputs;
+use crate::ui::shell_chrome::{
+    render_brand_header, render_offline_banner, render_sidebar_footer, render_titlebar,
+};
 use crate::ui::{
     diagnostics_view, lexicon_view, models_view, preferences_view, schemes_view, stats_view,
     updates_view,
@@ -31,30 +35,56 @@ pub struct StudioAppShell {
     controller: Arc<ShellController>,
     focus_handle: FocusHandle,
     inputs: ShellInputs,
+    last_route: Route,
+    route_generation: u64,
+    last_toast_key: Option<(String, ToastTone)>,
+    toast_generation: u64,
+    toast_timer: Option<Task<()>>,
 }
 
 impl StudioAppShell {
     /// 构造主窗口根视图实体。
     pub fn new(controller: Arc<ShellController>, cx: &mut Context<Self>) -> Self {
-        let mode = controller.with_state(|s| s.prefs.theme_mode());
-        let theme = FluentTheme::for_mode(mode);
+        let (route, mode, user_reduced) = controller.with_state(|s| {
+            (
+                s.route,
+                s.prefs.theme_mode(),
+                s.prefs.fcitx5_fluent_ui_reduced_motion,
+            )
+        });
+        let reduced = effective_reduced_motion(cx.reduce_motion(), user_reduced);
+        let theme = FluentTheme::for_mode(mode).with_reduced_motion(reduced);
         let inputs = ShellInputs::new(theme, cx);
         Self {
             controller,
             focus_handle: cx.focus_handle(),
             inputs,
+            last_route: route,
+            route_generation: 0,
+            last_toast_key: None,
+            toast_generation: 0,
+            toast_timer: None,
         }
     }
 
-    /// 响应外部单实例唤醒或托盘命令，切换路由并触发重绘。
+    /// 响应外部单实例唤醒或托盘命令，切换路由并触发入场过渡。
     pub fn open_route(&mut self, route: Route, cx: &mut Context<Self>) {
+        if self.last_route != route {
+            self.last_route = route;
+            self.route_generation = self.route_generation.wrapping_add(1);
+        }
         self.controller.navigate(route);
         cx.notify();
     }
 
     pub(crate) fn set_theme_mode(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
         self.controller.update_prefs(|p| p.theme = mode.into());
-        self.inputs.apply_theme(FluentTheme::for_mode(mode), cx);
+        let user_reduced = self
+            .controller
+            .with_state(|s| s.prefs.fcitx5_fluent_ui_reduced_motion);
+        let reduced = effective_reduced_motion(cx.reduce_motion(), user_reduced);
+        self.inputs
+            .apply_theme(FluentTheme::for_mode(mode).with_reduced_motion(reduced), cx);
         cx.notify();
     }
 
@@ -70,6 +100,38 @@ impl StudioAppShell {
     pub(crate) fn phrase_code_input(&self) -> &Entity<FluentTextInput> { &self.inputs.phrase_code }
     pub(crate) fn phrase_text_input(&self) -> &Entity<FluentTextInput> { &self.inputs.phrase_text }
 
+    fn sync_toast_timer(
+        &mut self,
+        toast: &Option<crate::state::StudioToast>,
+        cx: &mut Context<Self>,
+    ) {
+        let current_key = toast.as_ref().map(|t| (t.message.clone(), t.tone));
+        if current_key == self.last_toast_key {
+            return;
+        }
+        self.last_toast_key = current_key.clone();
+        self.toast_timer = None;
+        let Some((_, tone)) = current_key else {
+            return;
+        };
+        let delay_ms = if tone == ToastTone::Error { 4500 } else { 2600 };
+        self.toast_generation = self.toast_generation.wrapping_add(1);
+        let toast_gen = self.toast_generation;
+        self.toast_timer = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(delay_ms))
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                if shell.toast_generation == toast_gen {
+                    shell.controller.dismiss_toast();
+                    shell.last_toast_key = None;
+                    shell.toast_timer = None;
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let mods = event.keystroke.modifiers;
         if (mods.control || mods.platform) && !mods.alt && event.keystroke.key == "b" {
@@ -80,7 +142,7 @@ impl StudioAppShell {
     }
 
     fn nav_sections(update_badge: Option<String>) -> Vec<NavSection> {
-        let mut updates = NavItem::new(Route::Updates.as_key(), "检查更新", "↻");
+        let mut updates = NavItem::new(Route::Updates.as_key(), "检查更新", IconName::RefreshCw);
         if let Some(ver) = update_badge {
             updates = updates.with_badge(format!("v{ver}"));
         }
@@ -88,81 +150,21 @@ impl StudioAppShell {
             NavSection::titled(
                 "引擎与资源",
                 vec![
-                    NavItem::new(Route::Models.as_key(), "推理引擎", "◈"),
-                    NavItem::new(Route::Schemes.as_key(), "输入方案", "⌨"),
-                    NavItem::new(Route::Lexicon.as_key(), "词库与短语", "▤"),
-                    NavItem::new(Route::Stats.as_key(), "数据统计", "◔"),
+                    NavItem::new(Route::Models.as_key(), "推理引擎", IconName::Cpu),
+                    NavItem::new(Route::Schemes.as_key(), "输入方案", IconName::Keyboard),
+                    NavItem::new(Route::Lexicon.as_key(), "词库与短语", IconName::BookOpen),
+                    NavItem::new(Route::Stats.as_key(), "数据统计", IconName::BarChart),
                 ],
             ),
             NavSection::titled(
                 "配置与维护",
                 vec![
-                    NavItem::new(Route::Preferences.as_key(), "偏好设置", "⚙"),
+                    NavItem::new(Route::Preferences.as_key(), "偏好设置", IconName::Sliders),
                     updates,
-                    NavItem::new(Route::Diagnostics.as_key(), "系统诊断", "✓"),
+                    NavItem::new(Route::Diagnostics.as_key(), "系统诊断", IconName::Activity),
                 ],
             ),
         ]
-    }
-
-    fn render_titlebar(
-        &self,
-        theme: &FluentTheme,
-        decorations: Decorations,
-        controls: WindowControls,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let (mode, collapsed, online) = self.controller.with_state(|s| {
-            (s.prefs.theme_mode(), s.prefs.sidebar_collapsed, s.snapshot.runtime_online)
-        });
-        let is_csd = matches!(decorations, Decorations::Client { .. });
-        let next_mode = if mode == ThemeMode::Dark { ThemeMode::Light } else { ThemeMode::Dark };
-        let icon_btn = |id: &'static str, glyph: &'static str| {
-            button(id, glyph, ButtonVariant::Ghost, theme).size(px(28.0)).px(px(0.0))
-        };
-
-        let mut right = div().flex_shrink_0().flex().items_center().gap(px(4.0))
-            .child(icon_btn("titlebar-sidebar-toggle", if collapsed { "☰" } else { "◧" }).on_click(
-                cx.listener(|this, _ev, _w, cx| {
-                    this.controller.update_prefs(|p| p.sidebar_collapsed = !p.sidebar_collapsed);
-                    cx.notify();
-                }),
-            ))
-            .child(icon_btn("titlebar-theme-toggle", if mode == ThemeMode::Dark { "☀" } else { "☾" })
-                .on_click(cx.listener(move |this, _ev, _w, cx| this.set_theme_mode(next_mode, cx))));
-
-        if is_csd {
-            let minimize_to_tray = self.controller.minimize_to_tray();
-            let ctrl_close = Arc::clone(&self.controller);
-            right = right
-                .when(controls.minimize, |d| {
-                    d.child(icon_btn("csd-min", "—").window_control_area(WindowControlArea::Min)
-                        .on_click(|_ev, window, _cx| window.minimize_window()))
-                })
-                .when(controls.maximize, |d| {
-                    d.child(icon_btn("csd-max", "□").window_control_area(WindowControlArea::Max)
-                        .on_click(|_ev, window, _cx| window.zoom_window()))
-                })
-                .child(icon_btn("csd-close", "✕").window_control_area(WindowControlArea::Close)
-                    .on_click(move |_ev, window, cx| {
-                        if minimize_to_tray { window.remove_window(); }
-                        else { ctrl_close.shutdown_tray(); cx.quit(); }
-                    }));
-        }
-
-        div().h(px(40.0)).w_full().min_w_0().px(px(12.0)).flex().items_center().justify_between().gap(px(8.0))
-            .child(
-                div().flex_1().min_w_0().h_full().flex().items_center().gap(px(10.0))
-                    .when(is_csd, |d| d.window_control_area(WindowControlArea::Drag))
-                    .child(div().flex_shrink_0().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).text_color(theme.text).child("Otoha Studio"))
-                    .child(status_badge(
-                        if online { "守护进程在线" } else { "离线" },
-                        if online { BadgeTone::Signal } else { BadgeTone::Error },
-                        true,
-                        theme,
-                    )),
-            )
-            .child(right)
     }
 }
 
@@ -176,30 +178,37 @@ impl Render for StudioAppShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let decorations = window.window_decorations();
         let controls = window.window_controls();
-        let (route, theme, collapsed, online, update_ver, toast) = self.controller.with_state(|s| {
-            (
-                s.route,
-                FluentTheme::for_mode(s.prefs.theme_mode()),
-                s.prefs.sidebar_collapsed,
-                s.snapshot.runtime_online,
-                s.snapshot.available_update_version.clone(),
-                s.toast.clone(),
-            )
-        });
+        let sys_reduced = cx.reduce_motion();
+        let (route, theme, collapsed, online, neural_enabled, update_ver, toast) =
+            self.controller.with_state(|s| {
+                let reduced = effective_reduced_motion(
+                    sys_reduced,
+                    s.prefs.fcitx5_fluent_ui_reduced_motion,
+                );
+                (
+                    s.route,
+                    FluentTheme::for_mode(s.prefs.theme_mode()).with_reduced_motion(reduced),
+                    s.prefs.sidebar_collapsed,
+                    s.snapshot.runtime_online,
+                    s.snapshot.config.enabled,
+                    s.snapshot.available_update_version.clone(),
+                    s.toast.clone(),
+                )
+            });
+
+        if self.last_route != route {
+            self.last_route = route;
+            self.route_generation = self.route_generation.wrapping_add(1);
+        }
+        self.sync_toast_timer(&toast, cx);
 
         let shell_entity = cx.entity().clone();
         let nav = sidebar_nav(
             &Self::nav_sections(update_ver),
             route.as_key(),
             collapsed,
-            Some(
-                div()
-                    .px(px(6.0))
-                    .text_size(px(11.0))
-                    .text_color(theme.text_muted)
-                    .child(if collapsed { "v0.5" } else { "Otoha Studio v0.5.0" })
-                    .into_any_element(),
-            ),
+            Some(render_brand_header(collapsed, &theme).into_any_element()),
+            Some(render_sidebar_footer(collapsed, online, neural_enabled, &theme, cx).into_any_element()),
             &theme,
             move |id: SharedString, _window, cx| {
                 if let Some(target) = Route::from_key(id.as_ref()) {
@@ -209,14 +218,19 @@ impl Render for StudioAppShell {
         );
 
         let page_body = match route {
-            Route::Models => models_view::render(self, &theme, cx).into_any_element(),
-            Route::Schemes => schemes_view::render(self, &theme, cx).into_any_element(),
-            Route::Lexicon => lexicon_view::render(self, &theme, cx).into_any_element(),
-            Route::Stats => stats_view::render(self, &theme, cx).into_any_element(),
-            Route::Preferences => preferences_view::render(self, &theme, cx).into_any_element(),
-            Route::Updates => updates_view::render(self, &theme, cx).into_any_element(),
-            Route::Diagnostics => diagnostics_view::render(self, &theme, cx).into_any_element(),
+            Route::Models => models_view::render(self, &theme, cx),
+            Route::Schemes => schemes_view::render(self, &theme, cx),
+            Route::Lexicon => lexicon_view::render(self, &theme, cx),
+            Route::Stats => stats_view::render(self, &theme, cx),
+            Route::Preferences => preferences_view::render(self, &theme, cx),
+            Route::Updates => updates_view::render(self, &theme, cx),
+            Route::Diagnostics => diagnostics_view::render(self, &theme, cx),
         };
+        let transitioned = entrance_transition(
+            ElementId::Name(format!("otoha-route-enter-{}", self.route_generation).into()),
+            page_body,
+            &theme,
+        );
 
         let mut workspace_col = div()
             .w_full()
@@ -232,7 +246,7 @@ impl Render for StudioAppShell {
         if !online {
             workspace_col = workspace_col.child(render_offline_banner(&theme, cx));
         }
-        workspace_col = workspace_col.child(page_body);
+        workspace_col = workspace_col.child(transitioned);
 
         let mut root = mica_shell(&theme)
             .relative()
@@ -240,7 +254,7 @@ impl Render for StudioAppShell {
             .on_key_down(cx.listener(Self::on_key_down))
             .flex()
             .flex_col()
-            .child(self.render_titlebar(&theme, decorations, controls, cx))
+            .child(render_titlebar(self, &theme, decorations, controls, cx))
             .child(
                 div()
                     .flex_1()
@@ -262,6 +276,8 @@ impl Render for StudioAppShell {
                 .h(px(26.0))
                 .on_click(cx.listener(|this, _ev, _w, cx| {
                     this.controller.dismiss_toast();
+                    this.last_toast_key = None;
+                    this.toast_timer = None;
                     cx.notify();
                 }))
                 .into_any_element();
@@ -282,41 +298,4 @@ impl Render for StudioAppShell {
 
         root
     }
-}
-
-fn render_offline_banner(theme: &FluentTheme, cx: &mut Context<StudioAppShell>) -> Div {
-    panel_surface(theme)
-        .w_full()
-        .min_w_0()
-        .px(px(16.0))
-        .py(px(12.0))
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(12.0))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .items_center()
-                .gap(px(10.0))
-                .child(status_badge("离线模式", BadgeTone::Error, true, theme))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_size(px(12.5))
-                        .text_color(theme.text_secondary)
-                        .child("后台 OtohaRuntime 守护进程未连接，配置修改暂时不可用。"),
-                ),
-        )
-        .child(
-            button("offline-restart-btn", "重启守护进程", ButtonVariant::Primary, theme).on_click(
-                cx.listener(|this, _ev, _w, cx| {
-                    this.controller.dispatch(StudioAction::RestartRuntime);
-                    cx.notify();
-                }),
-            ),
-        )
 }

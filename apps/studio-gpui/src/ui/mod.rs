@@ -14,6 +14,7 @@ pub mod models_view;
 mod preferences_sections;
 pub mod preferences_view;
 pub mod schemes_view;
+mod shell_chrome;
 pub mod stats_view;
 mod updates_cards;
 pub mod updates_view;

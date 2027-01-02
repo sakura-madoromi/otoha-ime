@@ -198,8 +198,8 @@ fn summary_card(
                 .child(div().min_w_0().truncate().text_size(px(12.0)).font_weight(FontWeight::MEDIUM).text_color(theme.text_secondary).child(label.to_owned()))
                 .child(status_badge(badge_label.to_owned(), tone, true, theme)),
         )
-        .child(div().w_full().min_w_0().truncate().text_size(px(20.0)).font_weight(FontWeight::SEMIBOLD).text_color(theme.text).child(figure.to_owned()))
-        .child(div().w_full().min_w_0().truncate().text_size(px(11.5)).text_color(theme.text_muted).child(detail.to_owned()))
+        .child(div().font_family(theme.font_mono).w_full().min_w_0().truncate().text_size(px(20.0)).font_weight(FontWeight::SEMIBOLD).text_color(theme.text).child(figure.to_owned()))
+        .child(div().font_family(theme.font_mono).w_full().min_w_0().truncate().text_size(px(11.5)).text_color(theme.text_muted).child(detail.to_owned()))
 }
 
 fn render_check_card(check: &DiagnosticCheck, theme: &FluentTheme) -> Div {
