@@ -66,6 +66,88 @@ pub(super) fn prepare_decode_plan(
     }
 }
 
+/// 计算本次请求的 Tab 深搜解码覆写参数：返回 `Some((deep_beam, deep_prune_gap))` 或 `None`（常规窄搜）。
+///
+/// 仅当请求显式声明 `expand_beam == true` 且配置 `tab_beam_width > 0` 时启用深搜：
+/// - 束宽取 `tab_beam_width.max(model.beam_width()).clamp(1, 16)`；
+/// - 同步放宽剪枝门限至 `10.0` nats（原设为 `0.0` 关闭剪枝时保持 `0.0`），防止窄剪枝提前截断备选整句。
+pub(super) fn resolve_tab_deep_search_override(
+    req: &ComposeRequest,
+    cfg: &RuntimeConfig,
+    model: &Model,
+) -> Option<(usize, f32)> {
+    if !req.expand_beam || cfg.tab_beam_width == 0 {
+        return None;
+    }
+    let base_beam = model.beam_width().clamp(1, 16);
+    let deep_beam = cfg.tab_beam_width.max(base_beam).clamp(1, 16);
+    let base_gap = model.beam_prune_gap();
+    let deep_gap = if base_gap <= 0.0 {
+        0.0
+    } else {
+        base_gap.max(10.0)
+    };
+    Some((deep_beam, deep_gap))
+}
+
+/// 将宽束深搜产出按原常规首选锚定在下标 `0`（仅用于每条假说各自对应一条路径的 V2.1 DAG 结果）。
+///
+/// 保持 `hypotheses[0]` 与按 Tab 前屏幕上显示的首选一致，同时把深搜新发现的最高分不同整句紧排在下标 `1`，
+/// 避免用户按 1 次 Tab 仍停留在原句或错过深搜新发现的最优解。
+pub(super) fn anchor_expanded_dag_results(
+    prev_top0: Option<(Hypothesis, Vec<ParsedSyllable>, Vec<f32>)>,
+    hypotheses: &mut Vec<Hypothesis>,
+    paths: &mut Vec<Vec<ParsedSyllable>>,
+    char_margins: &mut Vec<Vec<f32>>,
+) {
+    let Some((prev_h, prev_p, prev_m)) = prev_top0 else {
+        return;
+    };
+    if hypotheses.is_empty() || hypotheses[0].text == prev_h.text {
+        return;
+    }
+    let aligned_paths = paths.len() == hypotheses.len();
+    let aligned_margins = char_margins.len() == hypotheses.len();
+    if let Some(pos) = hypotheses.iter().position(|h| h.text == prev_h.text) {
+        hypotheses[..=pos].rotate_right(1);
+        if aligned_paths {
+            paths[..=pos].rotate_right(1);
+        }
+        if aligned_margins {
+            char_margins[..=pos].rotate_right(1);
+        }
+    } else {
+        hypotheses.insert(0, prev_h);
+        if aligned_paths {
+            paths.insert(0, prev_p);
+        }
+        if aligned_margins {
+            char_margins.insert(0, prev_m);
+        }
+    }
+    for (idx, h) in hypotheses.iter_mut().enumerate() {
+        h.path_index = idx;
+    }
+}
+
+/// 将宽束深搜产出按原常规首选锚定在下标 `0`（V2 链式多路径共享 `path_index`，不改写 `path_index`）。
+pub(super) fn anchor_expanded_v2_hypotheses(
+    prev_top0: Option<Hypothesis>,
+    hypotheses: &mut Vec<Hypothesis>,
+) {
+    let Some(prev_h) = prev_top0 else {
+        return;
+    };
+    if hypotheses.is_empty() || hypotheses[0].text == prev_h.text {
+        return;
+    }
+    if let Some(pos) = hypotheses.iter().position(|h| h.text == prev_h.text) {
+        hypotheses[..=pos].rotate_right(1);
+    } else {
+        hypotheses.insert(0, prev_h);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn predict_cached_path(
     session_id: u64,
@@ -82,24 +164,77 @@ pub(super) fn predict_cached_path(
     is_cancelled: &impl Fn() -> bool,
     out: &mut ComposeOutcome,
 ) -> anyhow::Result<Vec<Hypothesis>> {
+    predict_cached_path_with_overrides(
+        session_id,
+        effective_ctx,
+        ctx_hash,
+        syls,
+        prefix,
+        budget,
+        no_cache,
+        None,
+        model,
+        learning,
+        lru,
+        received_at,
+        is_cancelled,
+        out,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn predict_cached_path_with_overrides(
+    session_id: u64,
+    effective_ctx: Option<&str>,
+    ctx_hash: u64,
+    syls: &[ParsedSyllable],
+    prefix: Option<&str>,
+    budget: Duration,
+    no_cache: bool,
+    deep_override: Option<(usize, f32)>,
+    model: &mut Model,
+    learning: Option<&LearningIndex>,
+    lru: &mut ComposeLruCache,
+    received_at: Instant,
+    is_cancelled: &impl Fn() -> bool,
+    out: &mut ComposeOutcome,
+) -> anyhow::Result<Vec<Hypothesis>> {
     let py_vec: Vec<String> = syls.iter().map(|s| s.pinyin.clone()).collect();
     out.ran_neural = true;
     let bias_plan = learning.and_then(|idx| model.build_beam_bias_plan(idx, &py_vec));
-    let bias_fp = bias_plan.as_ref().map(|p| p.fingerprint).unwrap_or(0);
+    let mut bias_fp = bias_plan.as_ref().map(|p| p.fingerprint).unwrap_or(0);
+    if let Some((bw, gap)) = deep_override {
+        // 将深搜束宽与剪枝门限混入指纹，隔离常规窄搜与 Tab 深搜的 LRU 槽位
+        bias_fp ^= ((bw as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+            ^ (u64::from(gap.to_bits()).rotate_left(19));
+    }
     if !no_cache
         && let Some(hit) = lru.get(bias_fp, ctx_hash, &py_vec, prefix)
     {
         return Ok(hit);
     }
     out.all_cache_hit = false;
-    let res = model.predict_with_context(
-        session_id,
-        effective_ctx,
-        &py_vec,
-        prefix,
-        bias_plan.as_ref(),
-        || is_cancelled() || received_at.elapsed() > budget,
-    )?;
+    let res = if let Some((bw, gap)) = deep_override {
+        model.predict_with_context_and_overrides(
+            session_id,
+            effective_ctx,
+            &py_vec,
+            prefix,
+            bias_plan.as_ref(),
+            Some(bw),
+            Some(gap),
+            || is_cancelled() || received_at.elapsed() > budget,
+        )?
+    } else {
+        model.predict_with_context(
+            session_id,
+            effective_ctx,
+            &py_vec,
+            prefix,
+            bias_plan.as_ref(),
+            || is_cancelled() || received_at.elapsed() > budget,
+        )?
+    };
     out.beam_steps_total += res.beam_steps_total;
     out.beam_steps_pruned += res.beam_steps_pruned;
     if !no_cache && !is_cancelled() {
@@ -121,6 +256,7 @@ fn decode_continuing_suffix(
     abbr_enabled: bool,
     cfg: &RuntimeConfig,
     no_cache: bool,
+    deep_override: Option<(usize, f32)>,
     model: &mut Model,
     lex: LexiconQueryEngine<'_>,
     pinyin: &PinyinEngine,
@@ -140,7 +276,11 @@ fn decode_continuing_suffix(
     } else {
         std::borrow::Cow::Borrowed(&req.confirmed)
     };
-    let mut rem = slice_suffix_hypotheses(&session.full_hypotheses, &confirmed_norm, &rem_lens);
+    let mut rem = if deep_override.is_none() {
+        slice_suffix_hypotheses(&session.full_hypotheses, &confirmed_norm, &rem_lens)
+    } else {
+        Vec::new()
+    };
     if rem.len() >= 2 {
         return rem;
     }
@@ -168,7 +308,7 @@ fn decode_continuing_suffix(
             .filter(|ap| ap.len() > conf_chars && ap.len() <= max_model_len)
             .collect();
         if let Some(first_all) = valid_all.first()
-            && let Ok(full_h) = predict_cached_path(
+            && let Ok(full_h) = predict_cached_path_with_overrides(
                 req.session,
                 effective_ctx,
                 ctx_hash,
@@ -176,6 +316,7 @@ fn decode_continuing_suffix(
                 Some(confirmed_norm.as_ref()),
                 primary_decode_budget(),
                 no_cache,
+                deep_override,
                 model,
                 learning,
                 lru,
@@ -195,7 +336,7 @@ fn decode_continuing_suffix(
     }
 
     if rem.is_empty()
-        && let Ok(fresh) = predict_cached_path(
+        && let Ok(fresh) = predict_cached_path_with_overrides(
             req.session,
             effective_ctx,
             ctx_hash,
@@ -203,6 +344,7 @@ fn decode_continuing_suffix(
             None,
             primary_decode_budget(),
             no_cache,
+            deep_override,
             model,
             learning,
             lru,
@@ -224,6 +366,7 @@ fn decode_full_multipath(
     plan: &DecodePlan,
     cfg: &RuntimeConfig,
     no_cache: bool,
+    deep_override: Option<(usize, f32)>,
     model: &mut Model,
     learning: Option<&LearningIndex>,
     lru: &mut ComposeLruCache,
@@ -232,7 +375,7 @@ fn decode_full_multipath(
     out: &mut ComposeOutcome,
 ) -> Vec<Hypothesis> {
     let p0_t0 = Instant::now();
-    let Ok(primary) = predict_cached_path(
+    let Ok(primary) = predict_cached_path_with_overrides(
         session_id,
         effective_ctx,
         ctx_hash,
@@ -240,6 +383,7 @@ fn decode_full_multipath(
         None,
         primary_decode_budget(),
         no_cache,
+        deep_override,
         model,
         learning,
         lru,
@@ -301,7 +445,7 @@ fn decode_full_multipath(
             break;
         }
         out.ran_multipath = true;
-        if let Ok(mut ah) = predict_cached_path(
+        if let Ok(mut ah) = predict_cached_path_with_overrides(
             session_id,
             effective_ctx,
             ctx_hash,
@@ -309,6 +453,7 @@ fn decode_full_multipath(
             None,
             alt_budget,
             no_cache,
+            deep_override,
             model,
             learning,
             lru,
@@ -337,7 +482,8 @@ fn decode_full_multipath(
     if merged_paths.len() == 1 {
         merged_paths.pop().unwrap().2
     } else {
-        let keep = model.beam_width() + plan.active_paths.len() - 1;
+        let base_keep = deep_override.map(|(bw, _)| bw).unwrap_or_else(|| model.beam_width());
+        let keep = base_keep + plan.active_paths.len() - 1;
         merge_multi_path_hypotheses_with_penalty(merged_paths, keep, extra_penalty)
     }
 }
@@ -370,20 +516,28 @@ pub(super) fn run_neural_decoding(
         req.context_before_cursor.as_deref()
     };
     let ctx_hash = model.context_hash(effective_ctx);
-    // 非隐私阻断上下文时复用会话精确缓存（覆盖 Tab 轮换、低分差提示及退格回退）。
-    let cached_exact_hyps: Option<Vec<Hypothesis>> = if !private {
-        session
-            .find_complete_exact(
-                req.seg_start,
-                &req.raw,
-                active_scheme,
-                &req.confirmed,
-                ctx_hash,
-            )
-            .map(|e| e.hypotheses.clone())
+    let deep_override = resolve_tab_deep_search_override(req, cfg, model);
+    // 非隐私阻断上下文时复用会话精确缓存；若本次要求 Tab 深搜且旧缓存尚未深搜，则保留原首选用于锚定并重跑宽束。
+    let cached_entry = if !private {
+        session.find_complete_exact(
+            req.seg_start,
+            &req.raw,
+            active_scheme,
+            &req.confirmed,
+            ctx_hash,
+        )
     } else {
         None
     };
+    let prev_narrow_hyps: Option<Vec<Hypothesis>> =
+        if deep_override.is_some() && cached_entry.is_some_and(|e| !e.beam_expanded) {
+            cached_entry.map(|e| e.hypotheses.clone())
+        } else {
+            None
+        };
+    let cached_exact_hyps: Option<Vec<Hypothesis>> = cached_entry
+        .filter(|e| deep_override.is_none() || e.beam_expanded)
+        .map(|e| e.hypotheses.clone());
 
     let continuing = req.seg_start > 0
         && !req.confirmed.is_empty()
@@ -407,6 +561,7 @@ pub(super) fn run_neural_decoding(
             abbr_enabled,
             cfg,
             no_cache,
+            deep_override,
             model,
             lex,
             pinyin,
@@ -425,6 +580,7 @@ pub(super) fn run_neural_decoding(
             plan,
             cfg,
             no_cache,
+            deep_override,
             model,
             learning,
             lru,
@@ -433,6 +589,15 @@ pub(super) fn run_neural_decoding(
             out,
         )
     };
+    if deep_override.is_some() && !was_session_hit {
+        if hypotheses.is_empty()
+            && let Some(narrow) = prev_narrow_hyps
+        {
+            hypotheses = narrow;
+        } else if let Some(prev_top0) = prev_narrow_hyps.and_then(|v| v.into_iter().next()) {
+            anchor_expanded_v2_hypotheses(Some(prev_top0), &mut hypotheses);
+        }
+    }
 
     // 若偶发超时无结果，回退到本句最长已缓存前缀，避免候选栏闪烁消失
     let mut final_paths = plan.active_paths.clone();
@@ -452,7 +617,7 @@ pub(super) fn run_neural_decoding(
             fallback_partial = true;
         }
     } else if !hypotheses.is_empty() && !private && !was_session_hit {
-        session.record_complete(
+        session.record_complete_with_margins(
             req.seg_start,
             &req.raw,
             active_scheme,
@@ -460,6 +625,8 @@ pub(super) fn run_neural_decoding(
             ctx_hash,
             plan.active_paths.clone(),
             hypotheses.clone(),
+            Vec::new(),
+            deep_override.is_some(),
         );
         if req.seg_start == 0 {
             session.full_raw = req.raw.clone();
@@ -478,5 +645,76 @@ pub(super) fn run_neural_decoding(
         final_paths,
         final_end,
         fallback_partial,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_hyp(text: &str, score: f32, path_index: usize) -> Hypothesis {
+        Hypothesis {
+            text: text.to_owned(),
+            score,
+            path_index,
+        }
+    }
+
+    fn mk_path(py: &str) -> Vec<ParsedSyllable> {
+        vec![ParsedSyllable {
+            pinyin: py.to_owned(),
+            lex_id: 1,
+            start: 0,
+            end: py.len(),
+        }]
+    }
+
+    #[test]
+    fn anchor_expanded_dag_keeps_prev_top0_first_and_promotes_best_new_to_second() {
+        let prev = (mk_hyp("原首选", -1.2, 0), mk_path("yuan"), vec![0.4]);
+        let mut hyps = vec![
+            mk_hyp("深搜更优", -0.8, 0),
+            mk_hyp("原首选", -1.2, 1),
+            mk_hyp("备选三", -1.5, 2),
+        ];
+        let mut paths = vec![mk_path("shen"), mk_path("yuan"), mk_path("bei")];
+        let mut margins = vec![vec![0.9], vec![0.4], vec![0.2]];
+
+        anchor_expanded_dag_results(Some(prev), &mut hyps, &mut paths, &mut margins);
+
+        let texts: Vec<&str> = hyps.iter().map(|h| h.text.as_str()).collect();
+        assert_eq!(texts, vec!["原首选", "深搜更优", "备选三"]);
+        assert_eq!(hyps.iter().map(|h| h.path_index).collect::<Vec<_>>(), vec![0, 1, 2]);
+        assert_eq!(paths[0][0].pinyin, "yuan");
+        assert_eq!(paths[1][0].pinyin, "shen");
+        assert_eq!(margins[0], vec![0.4]);
+        assert_eq!(margins[1], vec![0.9]);
+    }
+
+    #[test]
+    fn anchor_expanded_dag_inserts_missing_prev_top0_without_dropping_deep_top1() {
+        let prev = (mk_hyp("原首选", -2.0, 0), mk_path("yuan"), vec![0.3]);
+        let mut hyps = vec![mk_hyp("新最优", -0.7, 0), mk_hyp("新次优", -1.1, 1)];
+        let mut paths = vec![mk_path("xin1"), mk_path("xin2")];
+        let mut margins = vec![vec![0.8], vec![0.6]];
+
+        anchor_expanded_dag_results(Some(prev), &mut hyps, &mut paths, &mut margins);
+
+        let texts: Vec<&str> = hyps.iter().map(|h| h.text.as_str()).collect();
+        assert_eq!(texts, vec!["原首选", "新最优", "新次优"]);
+        assert_eq!(hyps.iter().map(|h| h.path_index).collect::<Vec<_>>(), vec![0, 1, 2]);
+        assert_eq!(paths[0][0].pinyin, "yuan");
+        assert_eq!(paths[1][0].pinyin, "xin1");
+    }
+
+    #[test]
+    fn anchor_expanded_v2_preserves_shared_path_index() {
+        let prev = mk_hyp("原首选", -1.2, 1);
+        let mut hyps = vec![mk_hyp("深搜更优", -0.8, 0), mk_hyp("原首选", -1.2, 1)];
+        anchor_expanded_v2_hypotheses(Some(prev), &mut hyps);
+        assert_eq!(hyps[0].text, "原首选");
+        assert_eq!(hyps[0].path_index, 1);
+        assert_eq!(hyps[1].text, "深搜更优");
+        assert_eq!(hyps[1].path_index, 0);
     }
 }

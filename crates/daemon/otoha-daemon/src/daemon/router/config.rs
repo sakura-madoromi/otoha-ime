@@ -135,6 +135,7 @@ pub(super) fn handle_update_config<W: Write + Send + 'static>(
                 shared.reload_extension_stacks();
             }
             if cfg.beam_width != prev.beam_width
+                || cfg.tab_beam_width != prev.tab_beam_width
                 || cfg.effective_beam_width != prev.effective_beam_width
                 || cfg.beam_prune_gap_auto != prev.beam_prune_gap_auto
                 || (cfg.beam_prune_gap - prev.beam_prune_gap).abs() > 1e-5

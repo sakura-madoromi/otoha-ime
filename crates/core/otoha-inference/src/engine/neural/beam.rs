@@ -892,5 +892,48 @@ impl Model {
         let h = self.predict(py, || false)?;
         Ok((h, start.elapsed().as_secs_f64() * 1000.))
     }
+
+    /// 临时按次覆写束宽与剪枝门限执行 V2 链式推理，返回后立即恢复持久化解码超参。
+    #[allow(clippy::too_many_arguments)]
+    pub fn predict_with_context_and_overrides(
+        &mut self,
+        session_id: u64,
+        context_text: Option<&str>,
+        py: &[String],
+        prefix: Option<&str>,
+        bias_plan: Option<&BeamBiasPlan>,
+        beam_width_override: Option<usize>,
+        prune_gap_override: Option<f32>,
+        cancelled: impl FnMut() -> bool,
+    ) -> Result<PredictOutput> {
+        let prev_bw = self.beam_width;
+        let prev_gap = self.beam_prune_gap;
+        if let Some(bw) = beam_width_override {
+            let clamped = bw.clamp(1, 16);
+            if clamped != self.beam_width {
+                self.beam_width = clamped;
+                let cap = if self.backend.is_v21_dag() {
+                    clamped * 2
+                } else {
+                    clamped
+                };
+                self.backend.ensure_beam_capacity(cap);
+            }
+        }
+        if let Some(gap) = prune_gap_override.filter(|v| v.is_finite()) {
+            self.beam_prune_gap = gap.clamp(0.0, 20.0);
+        }
+        let res = self.predict_with_context(
+            session_id,
+            context_text,
+            py,
+            prefix,
+            bias_plan,
+            cancelled,
+        );
+        self.beam_width = prev_bw;
+        self.beam_prune_gap = prev_gap;
+        res
+    }
 }
 

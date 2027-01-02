@@ -95,20 +95,20 @@ fn shift_paths_offset(
         .collect()
 }
 
-/// 生成 V2.1 全局 LRU 的解码配置指纹（覆盖开关、模糊/纠错位图、beam 宽度与剪枝门限）。
+/// 生成 V2.1 全局 LRU 的解码配置指纹（覆盖开关、模糊/纠错位图、实际生效束宽与剪枝门限）。
 #[inline]
 fn build_dag_lru_flags_fp(
     abbr_enabled: bool,
     partial_tail_enabled: bool,
     user_bitmap: u16,
-    cfg: &RuntimeConfig,
+    eff_beam: usize,
+    eff_prune_gap: f32,
 ) -> u64 {
     let mut fp = u64::from(abbr_enabled)
         | (u64::from(partial_tail_enabled) << 1)
         | ((u64::from(user_bitmap) & 0x0FFF) << 2)
-        | (((cfg.beam_width as u64) & 0xFF) << 16)
-        | (u64::from(cfg.beam_prune_gap_auto) << 24);
-    fp ^= u64::from(cfg.beam_prune_gap.to_bits()).rotate_left(29);
+        | (((eff_beam as u64) & 0xFF) << 16);
+    fp ^= u64::from(eff_prune_gap.to_bits()).rotate_left(29);
     fp
 }
 
@@ -542,22 +542,43 @@ pub(super) fn try_run_v21_dag_compose(
 
     let budget = super::decode::primary_decode_budget();
     let raw_lower = req.raw.to_ascii_lowercase();
-    let lru_flags_fp = build_dag_lru_flags_fp(abbr_enabled, partial_tail_enabled, user_bitmap, cfg);
-
-    // 2. 依次查询会话精确缓存 -> 全局跨句 LRU 缓存；存在 pinned_spans 或矩阵请求缺 margin 时绕过旧缓存执行约束/完整解码
-    let cached_hit = if !has_pins {
-        session
-            .find_complete_exact(
-                req.seg_start,
-                &req.raw,
-                active_scheme,
-                &req.confirmed,
-                ctx_hash,
-            )
-            .filter(|e| !req.want_matrix || e.char_margins.len() == e.hypotheses.len())
+    let deep_override = if !has_pins {
+        super::decode::resolve_tab_deep_search_override(req, cfg, model)
     } else {
         None
     };
+    let (eff_beam, eff_prune_gap) = deep_override.unwrap_or((model.beam_width(), model.beam_prune_gap()));
+    let lru_flags_fp = build_dag_lru_flags_fp(
+        abbr_enabled,
+        partial_tail_enabled,
+        user_bitmap,
+        eff_beam,
+        eff_prune_gap,
+    );
+
+    // 2. 依次查询会话精确缓存 -> 全局跨句 LRU 缓存；存在 pinned_spans、矩阵请求缺 margin 或首次 Tab 深搜时绕过窄束缓存
+    let session_exact = if !has_pins {
+        session.find_complete_exact(
+            req.seg_start,
+            &req.raw,
+            active_scheme,
+            &req.confirmed,
+            ctx_hash,
+        )
+    } else {
+        None
+    };
+    let prev_narrow_backup = if deep_override.is_some()
+        && session_exact.is_some_and(|e| !e.beam_expanded)
+    {
+        session_exact.map(|e| (e.hypotheses.clone(), e.paths.clone(), e.char_margins.clone()))
+    } else {
+        None
+    };
+    let cached_hit = session_exact.filter(|e| {
+        (!req.want_matrix || e.char_margins.len() == e.hypotheses.len())
+            && (deep_override.is_none() || e.beam_expanded)
+    });
     let (mut hypotheses, mut final_paths, mut char_margins_by_hyp, was_session_hit, was_lru_hit) =
         if let Some(hit) = cached_hit {
             (
@@ -595,6 +616,17 @@ pub(super) fn try_run_v21_dag_compose(
                     &req.pinned_spans,
                     || is_cancelled() || received_at.elapsed() > budget,
                 )
+            } else if let Some((bw, gap)) = deep_override {
+                model.predict_dag_with_options(
+                    req.session,
+                    effective_ctx,
+                    &dag,
+                    user_bitmap,
+                    Some(bw),
+                    Some(gap),
+                    None,
+                    || is_cancelled() || received_at.elapsed() > budget,
+                )
             } else {
                 model.predict_dag_with_context(
                     req.session,
@@ -625,6 +657,29 @@ pub(super) fn try_run_v21_dag_compose(
                 Err(_) => (Vec::new(), Vec::new(), Vec::new(), false, false),
             }
         };
+
+    // Tab 宽束深搜后锚定原常规首选在下标 0，超时/取消时平滑回退到常规缓存避免弹窗闪烁
+    let mut deep_fell_back_to_narrow = false;
+    if deep_override.is_some() && !was_session_hit {
+        if hypotheses.is_empty() {
+            if let Some((nh, np, nm)) = prev_narrow_backup {
+                hypotheses = nh;
+                final_paths = np;
+                char_margins_by_hyp = nm;
+                deep_fell_back_to_narrow = true;
+            }
+        } else if let Some((nh, np, nm)) = prev_narrow_backup
+            && let (Some(h0), Some(p0)) = (nh.into_iter().next(), np.into_iter().next())
+        {
+            let m0 = nm.into_iter().next().unwrap_or_default();
+            super::decode::anchor_expanded_dag_results(
+                Some((h0, p0, m0)),
+                &mut hypotheses,
+                &mut final_paths,
+                &mut char_margins_by_hyp,
+            );
+        }
+    }
 
     // 若偶发超时无结果，回退至本句最长已缓存前缀防弹窗闪烁
     let mut final_end = target_end;
@@ -657,7 +712,7 @@ pub(super) fn try_run_v21_dag_compose(
             return false;
         }
     } else if !no_cache && !has_pins {
-        if !was_session_hit {
+        if !was_session_hit && !deep_fell_back_to_narrow {
             session.record_complete_with_margins(
                 req.seg_start,
                 &req.raw,
@@ -667,6 +722,7 @@ pub(super) fn try_run_v21_dag_compose(
                 final_paths.clone(),
                 hypotheses.clone(),
                 char_margins_by_hyp.clone(),
+                deep_override.is_some(),
             );
             if req.seg_start == 0 {
                 session.full_raw = req.raw.clone();
@@ -675,7 +731,7 @@ pub(super) fn try_run_v21_dag_compose(
                 session.full_hypotheses = hypotheses.clone();
             }
         }
-        if !was_session_hit && !was_lru_hit && !is_cancelled() {
+        if !was_session_hit && !was_lru_hit && !deep_fell_back_to_narrow && !is_cancelled() {
             lru.insert_dag(
                 lru_flags_fp,
                 ctx_hash,

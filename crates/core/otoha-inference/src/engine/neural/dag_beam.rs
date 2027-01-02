@@ -284,6 +284,33 @@ impl Model {
             dag,
             user_bitmap,
             beam_width_override,
+            None,
+            prefix,
+            &[],
+            cancelled,
+        )
+    }
+
+    /// V2.1 核心 DAG 约束束搜索扩展入口（支持按次覆写束宽与剪枝门限，供 Tab 宽束深搜复用编码器缓存）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn predict_dag_with_options(
+        &mut self,
+        session_id: u64,
+        context_text: Option<&str>,
+        dag: &DagGraph,
+        user_bitmap: u16,
+        beam_width_override: Option<usize>,
+        prune_gap_override: Option<f32>,
+        prefix: Option<&str>,
+        cancelled: impl FnMut() -> bool,
+    ) -> Result<DagPredictOutput> {
+        self.predict_dag_inner(
+            session_id,
+            context_text,
+            dag,
+            user_bitmap,
+            beam_width_override,
+            prune_gap_override,
             prefix,
             &[],
             cancelled,
@@ -313,6 +340,7 @@ impl Model {
                 user_bitmap,
                 beam_width_override,
                 None,
+                None,
                 &[],
                 cancelled,
             );
@@ -323,6 +351,7 @@ impl Model {
             dag,
             user_bitmap,
             beam_width_override,
+            None,
             None,
             pinned_spans,
             cancelled,
@@ -337,6 +366,7 @@ impl Model {
         dag: &DagGraph,
         user_bitmap: u16,
         beam_width_override: Option<usize>,
+        prune_gap_override: Option<f32>,
         prefix: Option<&str>,
         pinned_spans: &[PinnedChunkSpan],
         mut cancelled: impl FnMut() -> bool,
@@ -356,6 +386,10 @@ impl Model {
         let k_beam = beam_width_override
             .unwrap_or(self.beam_width)
             .clamp(1, 16);
+        let effective_prune_gap = prune_gap_override
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 20.0))
+            .unwrap_or(self.beam_prune_gap);
         let typo_penalty = self.recommended_typo_logit_penalty();
         let use_frontier = self
             .manifest
@@ -442,10 +476,12 @@ impl Model {
             node_edge_pen.push(if et == EDGE_TYPO { typo_penalty } else { 0.0 });
         }
         // 严格单链（全图最大出度 <= 1，含单链评测与无切分歧义全拼/无重码双拼）在开启在线剪枝时收窄 active_cap = k_beam；
-        // 关闭剪枝（beam_prune_gap == 0.0）时保持 k_beam * 2 与 PyTorch 逐位对齐。
+        // 非单链开启剪枝时将活跃束上限压在 24 以内控制 Tab 深搜尾延迟；关闭剪枝（0.0）时保持 k_beam * 2 与 PyTorch 逐位对齐。
         let is_strict_chain = out_edges_map.values().all(|oe| oe.len() <= 1);
-        let active_cap = if is_strict_chain && self.beam_prune_gap > 0.0 {
+        let active_cap = if is_strict_chain && effective_prune_gap > 0.0 {
             k_beam
+        } else if effective_prune_gap > 0.0 {
+            (k_beam * 2).min(24).max(k_beam)
         } else {
             (k_beam * 2).max(k_beam)
         };
@@ -817,13 +853,13 @@ impl Model {
                 }
 
                 if !pair_bi.is_empty() {
-                    // 在线模式（beam_prune_gap > 0 且无锁定约束）下于 LateNodeFusion + LM Head 之前过滤极低概率死边
+                    // 在线模式（effective_prune_gap > 0 且无锁定约束）下于 LateNodeFusion + LM Head 之前过滤极低概率死边
                     if !has_pins
-                        && self.beam_prune_gap > 0.0
+                        && effective_prune_gap > 0.0
                         && pair_bi.len() > 1
                         && best_upper.is_finite()
                     {
-                        let edge_floor = best_upper - (self.beam_prune_gap + 6.0).max(10.0);
+                        let edge_floor = best_upper - (effective_prune_gap + 6.0).max(10.0);
                         let mut w = 0usize;
                         for p_i in 0..pair_bi.len() {
                             let ni = pair_ni[p_i];
@@ -1002,11 +1038,11 @@ impl Model {
             next_active.sort_unstable_by(|a, b| b.score.total_cmp(&a.score));
             next_active.truncate(active_cap);
 
-            // 可选自适应 Beam 剪枝（无锁定约束且 beam_prune_gap > 0 时剪掉落后最优过大的活跃分支）
+            // 可选自适应 Beam 剪枝（无锁定约束且 effective_prune_gap > 0 时剪掉落后最优过大的活跃分支）
             let unpruned = next_active.len();
             beam_steps_total += unpruned as u64;
-            if !has_pins && self.beam_prune_gap > 0.0 && unpruned > 1 {
-                let floor = next_active[0].score - self.beam_prune_gap;
+            if !has_pins && effective_prune_gap > 0.0 && unpruned > 1 {
+                let floor = next_active[0].score - effective_prune_gap;
                 let mut kept_n = 1usize;
                 while kept_n < unpruned && next_active[kept_n].score >= floor {
                     kept_n += 1;
@@ -1229,6 +1265,7 @@ impl Model {
                     &sd,
                     user_bitmap,
                     beam_width_override,
+                    None,
                     None,
                     &[],
                     &mut *cancelled,

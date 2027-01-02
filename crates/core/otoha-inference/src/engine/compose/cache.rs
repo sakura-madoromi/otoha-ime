@@ -22,6 +22,8 @@ pub(super) struct CompleteCacheEntry {
     pub(super) paths: Vec<Vec<ParsedSyllable>>,
     pub(super) hypotheses: Vec<Hypothesis>,
     pub(super) char_margins: Vec<Vec<f32>>,
+    /// 该缓存项是否已经过 Tab 宽束深搜扩展。
+    pub(super) beam_expanded: bool,
 }
 
 /// 每个输入上下文的轻量组句会话状态（仅存内存，隐私态或失焦时立刻清零擦除）。
@@ -75,29 +77,6 @@ impl SessionComposeState {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn record_complete(
-        &mut self,
-        seg_start: usize,
-        seg_raw: &str,
-        scheme: &str,
-        confirmed: &str,
-        ctx_hash: u64,
-        paths: Vec<Vec<ParsedSyllable>>,
-        hypotheses: Vec<Hypothesis>,
-    ) {
-        self.record_complete_with_margins(
-            seg_start,
-            seg_raw,
-            scheme,
-            confirmed,
-            ctx_hash,
-            paths,
-            hypotheses,
-            Vec::new(),
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn record_complete_with_margins(
         &mut self,
         seg_start: usize,
@@ -108,6 +87,7 @@ impl SessionComposeState {
         paths: Vec<Vec<ParsedSyllable>>,
         hypotheses: Vec<Hypothesis>,
         char_margins: Vec<Vec<f32>>,
+        beam_expanded: bool,
     ) {
         if let Some(pos) = self.complete_history.iter().position(|e| {
             e.seg_start == seg_start
@@ -133,6 +113,7 @@ impl SessionComposeState {
             paths,
             hypotheses,
             char_margins,
+            beam_expanded,
         });
     }
 
@@ -416,8 +397,8 @@ mod tests {
             score: -1.0,
             path_index: 0,
         }];
-        st.record_complete(4, "kaifa", "full_pinyin", "软件", 77, vec![], hyp_a);
-        st.record_complete(4, "kai", "full_pinyin", "硬件", 77, vec![], hyp_b);
+        st.record_complete_with_margins(4, "kaifa", "full_pinyin", "软件", 77, vec![], hyp_a, vec![], false);
+        st.record_complete_with_margins(4, "kai", "full_pinyin", "硬件", 77, vec![], hyp_b, vec![], false);
 
         // 更换已锁定前缀后，不能错命中旧前缀下更长的缓存项
         let hit_hw = st
